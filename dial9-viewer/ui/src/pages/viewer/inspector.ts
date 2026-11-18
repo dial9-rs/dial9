@@ -85,6 +85,7 @@ import {
 import { meanLifetimeNs, spawnFamilyStats } from "./task-scope-model.js";
 import { pollFlamegraphCacheSignature } from "./analysis-cache-signature.js";
 import type { CustomEventStore } from "../../trace_parser.js";
+import { DESELECT_PATCH, inspectorEscapePinPatch } from "./deselect.js";
 
 /** Clamp bounds for the resize drag ([200px, 92vw]). */
 const MIN_WIDTH = 200;
@@ -1505,13 +1506,9 @@ export function mountInspector(
 
   function clearSelection(): void {
     // Explicit clear affordance - reset the inspector to its resting state.
+    // DESELECT_PATCH drops the "All from spawn" pin too (#938).
     store.update("selection", {
-      selectedTaskId: null,
-      spanFocus: null,
-      focusedSpanId: null,
-      pinnedEvent: null,
-      pollDetail: null,
-      taskDump: null,
+      ...DESELECT_PATCH,
       sidebarRange: null,
       highlight: null,
       spawnedTasksRange: null,
@@ -1597,6 +1594,7 @@ export function mountInspector(
       );
     },
     close: () => {
+      const sel = state().selection;
       store.update("selection", {
         pinnedEvent: null,
         pollDetail: null,
@@ -1605,6 +1603,7 @@ export function mountInspector(
         highlight: null,
         spawnedTasksRange: null,
         spawnedTasksRuntime: null,
+        ...inspectorEscapePinPatch(sel),
       });
     },
   });
