@@ -33,6 +33,34 @@ declare module "*/flamegraph_export.js" {
     }
   ): string;
 
+  /** The Inspect (butterfly) view of one frame, as built by flamegraph.js. */
+  export interface InspectExport {
+    focusName: string;
+    focusFullName?: string | null;
+    /** Rooted at the focus; code called by it. */
+    callees: FlamegraphNode;
+    /** Rooted at the focus; inverted caller chains into it. */
+    callers: FlamegraphNode;
+    /** The focus frame's inclusive weight (the export's 100%). */
+    total: number;
+    self?: number;
+    rootTotal?: number;
+    occurrences?: number;
+  }
+
+  /**
+   * Render the Inspect view as a standalone interactive SVG laid out like
+   * the viewer: callees grow up above a focus band, callers grow down below.
+   */
+  export function inspectToInteractiveSvg(
+    inspect: InspectExport | null | undefined,
+    opts?: {
+      title?: string;
+      width?: number;
+      formatValue?: (count: number) => string;
+    }
+  ): string;
+
   /**
    * Merge panels into one single-rooted tree (the panel tree itself for one
    * panel; a synthesized root wrapping labeled panels for several). Null
