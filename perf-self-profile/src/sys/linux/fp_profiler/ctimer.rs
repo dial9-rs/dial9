@@ -21,7 +21,8 @@
 //! 3. `disable` and `enable` pause sampling without disarming the timers, so resuming
 //!    doesn't require re-registration.
 //! 4. Teardown: `disarm_all_timers` disarms timers globally (called automatically on
-//!    `CtimerSampler` drop). A subsequent `start` is required to sample again.
+//!    `CtimerSampler` drop). A subsequent `start` is required to sample again, and
+//!    each thread must call `register_thread` again, which re-arms the timer it kept.
 
 use std::cell::Cell;
 use std::io;
@@ -33,7 +34,7 @@ use std::time::Duration;
 use crate::sys::linux::gettid;
 use dial9_core::rate_limited;
 
-use libc::{timer_create, timer_delete, timer_settime};
+use libc::{timer_create, timer_delete, timer_gettime, timer_settime};
 
 static INTERVAL_NS: AtomicI64 = AtomicI64::new(0);
 /// Whether sampling is currently enabled. Toggled by `disable`/`enable`.
@@ -124,16 +125,70 @@ pub fn current_thread_timer_id() -> Option<libc::timer_t> {
     THREAD_TIMER.with(|c| c.get())
 }
 
+/// The `itimerspec` that fires every `interval_ns` of thread CPU time.
+fn interval_spec(interval_ns: i64) -> libc::itimerspec {
+    let period = libc::timespec {
+        tv_sec: interval_ns / 1_000_000_000,
+        tv_nsec: interval_ns % 1_000_000_000,
+    };
+    libc::itimerspec {
+        it_interval: period,
+        it_value: period,
+    }
+}
+
+/// Whether `timerid` is armed and fires every `interval_ns`. A failed query
+/// reads as `false`, so the caller re-arms and reports any error from that.
+///
+/// # Safety
+///
+/// `timerid` must be a live timer from `timer_create`.
+unsafe fn is_armed_at(timerid: libc::timer_t, interval_ns: i64) -> bool {
+    // SAFETY: zero-filled `libc::itimerspec` is a valid out-parameter.
+    let mut cur: libc::itimerspec = unsafe { mem::zeroed() };
+    // SAFETY: the caller guarantees `timerid` is live, `cur` is a stack local.
+    if unsafe { timer_gettime(timerid, &mut cur) } != 0 {
+        return false;
+    }
+    let want = interval_spec(interval_ns).it_interval;
+    let armed = cur.it_value.tv_sec != 0 || cur.it_value.tv_nsec != 0;
+    armed && cur.it_interval.tv_sec == want.tv_sec && cur.it_interval.tv_nsec == want.tv_nsec
+}
+
+/// Arm `timerid` to fire every `interval_ns`, unless it already does, so a
+/// repeated registration does not restart the countdown.
+///
+/// # Safety
+///
+/// `timerid` must be a live timer from `timer_create`.
+unsafe fn ensure_armed(timerid: libc::timer_t, interval_ns: i64) -> io::Result<()> {
+    // SAFETY: the caller guarantees `timerid` is live.
+    if unsafe { is_armed_at(timerid, interval_ns) } {
+        return Ok(());
+    }
+    let spec = interval_spec(interval_ns);
+    // SAFETY: as above, `spec` is a stack local, `old_value` is null (allowed).
+    if unsafe { timer_settime(timerid, 0, &spec, ptr::null_mut()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Create and arm a per-thread CPU timer for the *calling* thread.
+///
+/// A thread that kept its timer from an earlier session gets it re-armed: that
+/// session's teardown lets the SIGPROF handler disarm it, and the session may
+/// have used another interval.
 pub fn register_thread() -> Result<(), io::Error> {
     if !RUNNING.load(Ordering::Acquire) {
         return Err(io::Error::other("ctimer is not running (call start first)"));
     }
     let interval = INTERVAL_NS.load(Ordering::Acquire);
 
-    let existing = THREAD_TIMER.with(|c| c.get());
-    if existing.is_some() {
-        return Ok(());
+    if let Some(timerid) = THREAD_TIMER.with(|c| c.get()) {
+        // SAFETY: `THREAD_TIMER` holds the timer this thread created; only
+        // `unregister_thread` deletes it, and it clears the slot first.
+        return unsafe { ensure_armed(timerid, interval) };
     }
 
     let tid = gettid();
@@ -153,18 +208,7 @@ pub fn register_thread() -> Result<(), io::Error> {
         return Err(io::Error::last_os_error());
     }
 
-    let sec = interval / 1_000_000_000;
-    let nsec = interval % 1_000_000_000;
-    let spec = libc::itimerspec {
-        it_interval: libc::timespec {
-            tv_sec: sec,
-            tv_nsec: nsec,
-        },
-        it_value: libc::timespec {
-            tv_sec: sec,
-            tv_nsec: nsec,
-        },
-    };
+    let spec = interval_spec(interval);
 
     // SAFETY: `timerid` is from successful `timer_create`, `spec` is a stack-local reference,
     // `old_value` is null (allowed).
@@ -253,6 +297,60 @@ mod tests {
         THREAD_TIMER.with(|c| c.set(None));
         unregister_thread();
         assert!(THREAD_TIMER.with(|c| c.get()).is_none());
+    }
+
+    /// The interval `t` fires at, or `None` if it is disarmed.
+    fn armed_interval_ns(t: libc::timer_t) -> Option<i64> {
+        let mut cur: libc::itimerspec = unsafe { mem::zeroed() };
+        assert_eq!(unsafe { libc::timer_gettime(t, &mut cur) }, 0);
+        if cur.it_value.tv_sec == 0 && cur.it_value.tv_nsec == 0 {
+            return None;
+        }
+        Some(cur.it_interval.tv_sec * 1_000_000_000 + cur.it_interval.tv_nsec)
+    }
+
+    /// A thread CPU timer that delivers no signal, so a test can arm it without
+    /// a SIGPROF handler and without the engine's process-wide state, which
+    /// other tests in this binary also drive.
+    fn silent_thread_timer() -> libc::timer_t {
+        let mut sev: libc::sigevent = unsafe { mem::zeroed() };
+        sev.sigev_notify = libc::SIGEV_NONE;
+        let mut t: libc::timer_t = ptr::null_mut();
+        assert_eq!(
+            unsafe { timer_create(libc::CLOCK_THREAD_CPUTIME_ID, &mut sev, &mut t) },
+            0
+        );
+        t
+    }
+
+    /// A thread keeps its timer across sessions, so registering it in the next
+    /// session must leave that timer firing at the next session's interval,
+    /// even after the SIGPROF handler disarmed it on the first one's teardown.
+    #[rstest::rstest]
+    #[case::still_armed(false, 1_000_000)]
+    #[case::disarmed_by_teardown(true, 1_000_000)]
+    #[case::new_interval(false, 2_000_000)]
+    fn ensure_armed_rearms_a_kept_timer(#[case] disarmed: bool, #[case] next_interval_ns: i64) {
+        let t = silent_thread_timer();
+        // Armed as `register_thread` arms a new timer.
+        let first = interval_spec(1_000_000);
+        assert_eq!(unsafe { timer_settime(t, 0, &first, ptr::null_mut()) }, 0);
+        if disarmed {
+            // What the SIGPROF handler does after `disarm_all_timers`.
+            let zero: libc::itimerspec = unsafe { mem::zeroed() };
+            assert_eq!(unsafe { timer_settime(t, 0, &zero, ptr::null_mut()) }, 0);
+        }
+
+        let rearmed = unsafe { ensure_armed(t, next_interval_ns) };
+        let armed = armed_interval_ns(t);
+        assert_eq!(unsafe { timer_delete(t) }, 0);
+
+        rearmed.expect("re-arm");
+        assert_eq!(
+            armed,
+            Some(next_interval_ns),
+            "the kept timer must fire at the new session's interval"
+        );
     }
 
     static SAMPLE_COUNT: AtomicU64 = AtomicU64::new(0);
