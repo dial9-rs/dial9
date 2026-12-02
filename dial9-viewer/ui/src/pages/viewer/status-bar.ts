@@ -12,7 +12,7 @@ import type { ViewerStore } from "../../store/store.js";
 import type { StoreState, SegmentsSlice } from "../../types/state.js";
 import { formatHumanDuration } from "../../lib/trace/index.js";
 import { cursorPrecisionNs, fmtDuration } from "./axis.js";
-import { mountCopyLink } from "../../lib/url/index.js";
+import { mountCopyLink, mountCopySessionId } from "../../lib/url/index.js";
 import type { CopyLinkHandle } from "../../lib/url/index.js";
 
 /** Selection descriptor for the status line. */
@@ -178,6 +178,11 @@ export function createStatusBar(
   if (deps.copy !== undefined) copyOptions.copy = deps.copy;
   const copyLink: CopyLinkHandle = mountCopyLink(region, copyOptions);
   if (deps.copyLinkVisible === false) copyLink.el.style.display = "none";
+  // Beside it, this tab's session ID for problem reports (issue #832).
+  const copySessionId: CopyLinkHandle = mountCopySessionId(
+    region,
+    deps.copy !== undefined ? { copy: deps.copy } : {},
+  );
 
   const unsubscribe = store.subscribe(
     ["trace", "viewport", "selection", "segments"],
@@ -189,6 +194,7 @@ export function createStatusBar(
     dispose(): void {
       unsubscribe();
       copyLink.dispose();
+      copySessionId.dispose();
       textHost.remove();
     },
   };
