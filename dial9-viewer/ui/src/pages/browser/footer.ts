@@ -3,6 +3,7 @@
 // .bin in the viewer. The browser entry is served from the origin root, so
 // its relative targets resolve to the root viewer routes.
 
+import { mountCopySessionId } from "../../lib/url/index.js";
 import { assertInScheduledRender } from "../../store/store.js";
 import type { PageCtx } from "./ctx.js";
 
@@ -17,6 +18,9 @@ export function mountFooter({ store, els }: PageCtx): void {
   els.exploreDemoSpansBtn.addEventListener("click", () => {
     window.open("span_explorer.html?trace=demo-trace.bin", "_blank");
   });
+
+  // This tab's session ID for problem reports (#832), after the drop hint.
+  mountCopySessionId(els.footerDrop);
 
   // Global drag-and-drop -> open viewer; footer border highlights purple
   // while dragging (transient channel).

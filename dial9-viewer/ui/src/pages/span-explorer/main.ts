@@ -46,7 +46,7 @@ import type {
   SpanTypeStats,
   StreamMode,
 } from "../../lib/trace/index.js";
-import { mountBrowserLink } from "../../lib/url/index.js";
+import { mountBrowserLink, mountCopySessionId } from "../../lib/url/index.js";
 import { pageEls } from "./dom.js";
 import {
   renderCatalog,
@@ -89,6 +89,8 @@ const tailAnalysis = new SpanTailAnalysis();
 // URL params are read ONCE: the load scope is fixed for the page's lifetime.
 const params = new URLSearchParams(window.location.search);
 mountBrowserLink(els.header, window.location.search);
+// This tab's session ID for problem reports (#832).
+mountCopySessionId(els.header, { pushRight: true });
 const scope = readScope(params, sourceScopeFromStored("", Dial9Creds.get()));
 const aggregate = isAggregateMode(params, scope);
 const rawMode = scope.trace != null;

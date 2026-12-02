@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { render } from "lit-html";
 import { SpanTailAnalysis } from "./tail-analysis.js";
 import { readScope, readTailView } from "./scope.js";
-import type { SpanTypeStats } from "../../lib/trace/index.js";
+import { Dial9Session, type SpanTypeStats } from "../../lib/trace/index.js";
 import type { TailReport, TailResponse } from "../../lib/trace/span-tail-analysis.js";
 
 vi.mock("lit-html", async (original) => ({
@@ -117,6 +117,30 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("automatic selected-span analysis", () => {
+  it("posts a raw trace with the page's session ID but no credentials", async () => {
+    const pending = deferred<Response>();
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(new Response(new Uint8Array([0x54, 0x52, 0x43, 0])))
+      .mockReturnValueOnce(pending.promise);
+    vi.stubGlobal("fetch", fetch);
+    const { analysis, context, container } = setup({ mount: false });
+    analysis.mount(container, {
+      ...context,
+      scope: readScope(new URLSearchParams("trace=/demo-trace.bin")),
+      headers: { "x-dial9-aws-access-key-id": "AKIDEXAMPLE" },
+    });
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    const [url, init] = fetch.mock.calls[1]! as [URL, RequestInit];
+    expect(url.pathname).toBe("/api/span-tail");
+    expect(init.method).toBe("POST");
+    // The session header lets the server logs be matched (#832).
+    expect(init.headers).toEqual({
+      "content-type": "application/octet-stream",
+      "x-dial9-session-id": Dial9Session.get(),
+    });
+    pending.resolve(response(report()));
+  });
+
   it("starts once with deep-linked bounds and preserves scroll when the report arrives", async () => {
     const pending = deferred<Response>();
     const fetch = vi.fn().mockReturnValue(pending.promise);

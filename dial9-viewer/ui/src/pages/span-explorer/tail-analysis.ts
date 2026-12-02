@@ -13,6 +13,7 @@ import type {
 } from "../../lib/trace/span-tail-analysis.js";
 import { buildApiUrl, type PageScope, type TailViewState, type ViewState } from "./scope.js";
 import { fetchRawTraceBytes } from "./raw.js";
+import { Dial9Session } from "../../lib/trace/session.js";
 import { renderPropertyHistograms } from "./categorical-histograms.js";
 import { correlationLabel } from "./correlation-label.js";
 import { tailDifferenceLabel } from "./tail-difference-label.js";
@@ -155,7 +156,8 @@ export class SpanTailAnalysis {
         // A raw trace has its own complete scope. Its bytes are decoded by Rust.
         url.searchParams.delete("start_ns");
         url.searchParams.delete("end_ns");
-        options = { method: "POST", headers: { "content-type": "application/octet-stream" }, body: rawBytes, signal: request.signal };
+        // Keep the session header (#832); the posted bytes need no credentials.
+        options = { method: "POST", headers: Dial9Session.headers({ "content-type": "application/octet-stream" }), body: rawBytes, signal: request.signal };
       }
       const response = await fetch(url, options);
       if (!response.ok) {

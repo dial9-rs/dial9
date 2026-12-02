@@ -1851,8 +1851,8 @@ body {
     color: var(--d9-fg-muted);
 }
 /* Status-bar text row: the shell host also holds the imperative
-   copy-link button as a sibling, so this stays flex:1 and the button sits at
-   the far right. */
+   copy-link and copy-session-ID buttons as siblings, so this stays flex:1 and
+   the buttons sit at the far right. */
 .d9-status-main {
     display: flex;
     align-items: center;
@@ -2167,6 +2167,11 @@ body {
 .d9-load-layer.modal { pointer-events: auto; }
 .d9-load-layer:not(.modal) { pointer-events: none; }
 .d9-load-render { height: 100%; }
+/* The layer's own "Copy session ID" (#832): the layer covers the status bar,
+   so a hung or failed load still offers the ID. Chooser / loading view only,
+   inside the drop zone's corner so it never sits over the status bar. */
+.d9-load-layer > .d9-copy-session-id { position: absolute; right: 40px; bottom: 40px; }
+.d9-load-layer:not(.modal) > .d9-copy-session-id { display: none; }
 
 /* Drop zone (chooser) and loading view both fill the layer, centered. */
 .d9-drop-zone,

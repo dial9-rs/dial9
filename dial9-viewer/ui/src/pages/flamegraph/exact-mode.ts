@@ -24,7 +24,7 @@ import {
 } from "../../lib/trace/index.js";
 import type { ParsedTrace, TraceSliceStore } from "../../lib/trace/index.js";
 import { createFlamegraph, filterCpuSamples } from "../../lib/canvas/index.js";
-import { mountCopyLink } from "../../lib/url/index.js";
+import { mountCopyLink, mountCopySessionId } from "../../lib/url/index.js";
 import type { PageEls } from "./dom.js";
 import { closeHelpOnEscape, mountFlamegraphKeys } from "./fg-keys.js";
 import type { FgKeys } from "./fg-keys.js";
@@ -51,6 +51,8 @@ export async function runExactMode(
     },
   });
   copyLink.el.style.display = isSourceShareable(source) ? "" : "none";
+  // Right-aligned beside Copy link, or on its own when that is hidden (#832).
+  mountCopySessionId(els.headerEl, { pushRight: !isSourceShareable(source) });
 
   // `trace` is repeatable - each value is a separate (possibly gzipped)
   // component to fetch and concatenate.

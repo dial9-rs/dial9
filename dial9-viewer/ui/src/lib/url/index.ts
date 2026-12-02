@@ -30,6 +30,8 @@ export type {
 
 export { copyText, mountCopyLink } from "./copy-link.js";
 export type { CopyLinkOptions, CopyLinkHandle } from "./copy-link.js";
+export { mountCopySessionId } from "./copy-session-id.js";
+export type { CopySessionIdOptions } from "./copy-session-id.js";
 
 export {
   browserHref,

@@ -33,7 +33,7 @@ import type {
   FlamegraphStreamEvent,
 } from "../../lib/trace/index.js";
 import { createFlamegraph, diffSearch, fullScopeQuery } from "../../lib/canvas/index.js";
-import { mountCopyLink } from "../../lib/url/index.js";
+import { mountCopyLink, mountCopySessionId } from "../../lib/url/index.js";
 import { mountDiffTray, type DiffTray } from "./diff-tray.js";
 import type { PageEls } from "./dom.js";
 import { closeHelpOnEscape, mountFlamegraphKeys } from "./fg-keys.js";
@@ -76,6 +76,8 @@ export function runApiMode(params: URLSearchParams, els: PageEls): void {
   // built-in share targets. The private account-ID userscript owns that flow.
   const copyLink = mountCopyLink(els.headerEl);
   copyLink.el.style.display = isSourceShareable(source) ? "" : "none";
+  // Right-aligned beside Copy link, or on its own when that is hidden (#832).
+  mountCopySessionId(els.headerEl, { pushRight: !isSourceShareable(source) });
 
   // Filter toolbar. The facet controls are built from the backend's reported
   // metadata facets (see renderFacets), so only dimensions with data appear;
