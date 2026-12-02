@@ -161,7 +161,7 @@ list escaping. Previously emitted comma/pre-encoded list values remain readable.
 | `stack-view` | `list` \| `flame` | Poll/blocking stack presentation. |
 | `inspector` | `task` \| `span` \| `poll` \| `event` \| `related` \| `stack` | Visible inspector tab. |
 | `poll-section` | `cpu` \| `sched` | Poll flamegraph sample family. |
-| `task-scope` | spawn location | The pinned spawn location. Filters the rail's task list to tasks spawned there, tints their polls in the worker lanes, and folds their samples in the Task tab. Omitted when nothing is pinned. |
+| `task-scope` | spawn location | The pinned spawn location. Filters the rail's task list to tasks spawned there, tints their polls in the worker lanes, and folds their samples in the Task tab. Cleared when a deselect leaves no task, span or event selected (for example an empty lane or spans-track click, Escape, or a clear button); selecting another task, span or event keeps it. Omitted when nothing is pinned. |
 | `poll-expanded` | `v1:` + TAB-joined group ids | Expanded poll list groups. |
 | `poll-worker-zoom` | TAB-joined frame path | Poll worker-tree flamegraph zoom. |
 | `poll-offworker-zoom` | same | Poll off-worker-tree flamegraph zoom. |

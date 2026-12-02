@@ -67,6 +67,7 @@ import { buildSearchIndex, searchWindow } from "./search-model.js";
 import type { SearchResult } from "./search-model.js";
 import { poiJump } from "./poi.js";
 import { createViewerReconstruction } from "./viewer-reconstruction.js";
+import { STATUS_CLEAR_PATCH, escapeDeselectPatch } from "./deselect.js";
 import { mountFieldChartDialog } from "./field-chart-dialog.js";
 
 boot();
@@ -317,13 +318,7 @@ function boot(): void {
   const statusBar = createStatusBar(shell.statusRegion, store, {
     copyLinkVisible: isSourceShareable(credentialSource),
     clearSelection: () => {
-      store.update("selection", {
-        selectedTaskId: null,
-        spanFocus: null,
-        focusedSpanId: null,
-        pinnedEvent: null,
-        taskDump: null,
-      });
+      store.update("selection", STATUS_CLEAR_PATCH);
     },
     // Flush the debounced URL write so copy-link copies the live state. Local
     // files/demo loads have no reproducible source encoded in the URL, so do
@@ -365,14 +360,9 @@ function boot(): void {
       key: "Escape",
       onKey: () => {
         if (esc.handle()) return true;
-        const sel = store.getState().selection;
-        if (sel.selectedTaskId !== null || sel.spanFocus !== null || sel.focusedSpanId !== null) {
-          store.update("selection", {
-            selectedTaskId: null,
-            spanFocus: null,
-            focusedSpanId: null,
-          });
-        }
+        // Escape deselects, and deselecting drops the spawn pin (#938).
+        const patch = escapeDeselectPatch(store.getState().selection);
+        if (patch !== null) store.update("selection", patch);
         shell.trackColumn.focus();
         return true;
       },

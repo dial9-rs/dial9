@@ -33,6 +33,7 @@ import type {
 import type { ViewerStore } from "../../store/store.js";
 import type { StoreState } from "../../types/state.js";
 import { deriveAxisInputs, fmtAxisTick } from "./axis.js";
+import { eventToggleOffPatch } from "./deselect.js";
 import type { TrackSpec } from "../../lib/canvas/track-layout.js";
 import {
   buildEventRenderModel,
@@ -459,9 +460,10 @@ export function dispatchEventPin(
   lanes: Record<number, LaneSpans>,
   workerIds: readonly number[],
 ): void {
-  const prior = store.getState().selection.pinnedEvent;
+  const sel = store.getState().selection;
+  const prior = sel.pinnedEvent;
   if (isSameCluster(prior, bucket)) {
-    store.update("selection", { pinnedEvent: null });
+    store.update("selection", eventToggleOffPatch(sel));
     return;
   }
   store.update("selection", {

@@ -537,6 +537,58 @@ describe("resolveLaneClick", () => {
     expect(r.toggledOff).toBe(true);
   });
 
+  // Issue #938: a click that leaves nothing selected also drops the
+  // "All from spawn" pin; a click that selects a task keeps it.
+  it("asks to clear the spawn pin when the click selects nothing", () => {
+    const empty = resolveLaneClick({
+      workerId: 0,
+      ns: 150,
+      polls,
+      allSpans: [],
+      spanById: new Map(),
+      currentSelectedTaskId: 42,
+    });
+    expect(empty.selectedTaskId).toBeNull();
+    expect(empty.clearSpawnPin).toBe(true);
+
+    const toggledOff = resolveLaneClick({
+      workerId: 0,
+      ns: 50,
+      polls,
+      allSpans,
+      spanById,
+      currentSelectedTaskId: 42,
+    });
+    expect(toggledOff.toggledOff).toBe(true);
+    expect(toggledOff.clearSpawnPin).toBe(true);
+
+    const other = resolveLaneClick({
+      workerId: 0,
+      ns: 250,
+      polls,
+      allSpans: [],
+      spanById: new Map(),
+      currentSelectedTaskId: 42,
+    });
+    expect(other.selectedTaskId).toBe(7);
+    expect(other.clearSpawnPin).toBe(false);
+  });
+
+  it("keeps the spawn pin when a poll gap still focuses a containing span", () => {
+    // ns 150 is between the polls (no task) but inside span "p" on worker 0.
+    const gap = resolveLaneClick({
+      workerId: 0,
+      ns: 150,
+      polls,
+      allSpans: [span("p", 0, 200, 0, null)],
+      spanById: new Map([["p", span("p", 0, 200, 0, null)]]),
+      currentSelectedTaskId: 42,
+    });
+    expect(gap.selectedTaskId).toBeNull();
+    expect(gap.spanFocus?.spanId).toBe("p");
+    expect(gap.clearSpawnPin).toBe(false);
+  });
+
   it("opens Poll Detail only when the poll carries CPU or sched samples", () => {
     const withSamples = poll(0, 100, 42);
     withSamples.cpuSamples = [{ timestamp: 50 } as never];

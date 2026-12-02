@@ -33,6 +33,7 @@ import { isTextEntryTarget } from "../../lib/interact/keyboard.js";
 import type { KeyBinding } from "../../lib/interact/keyboard.js";
 import type { Announcer } from "../../lib/interact/announce.js";
 import { deriveLaneData, resolveLaneClick } from "../../components/canvas/lanes/index.js";
+import { DESELECT_PATCH } from "./deselect.js";
 import type { LaneData } from "../../components/canvas/lanes/index.js";
 import { createViewportActions } from "./viewport-actions.js";
 import type { ViewportActions } from "./viewport-actions.js";
@@ -283,14 +284,7 @@ export function mountLaneInteraction(
     const mouseXCol = e.clientX - geom.rectLeft;
     // Any lanes click clears the pinned custom-event marker.
     if (mouseXCol < geom.layout.labelW || mouseXCol > geom.layout.labelW + geom.drawW) {
-      store.update("selection", {
-        selectedTaskId: null,
-        spanFocus: null,
-        focusedSpanId: null,
-        pinnedEvent: null,
-        pollDetail: null,
-        taskDump: null,
-      });
+      store.update("selection", DESELECT_PATCH);
       return;
     }
     // A click on a runtime header band folds/unfolds that runtime - never a
@@ -334,14 +328,7 @@ export function mountLaneInteraction(
     }
     const workerId = workerAtClientY(e.clientY, data);
     if (workerId === null) {
-      store.update("selection", {
-        selectedTaskId: null,
-        spanFocus: null,
-        focusedSpanId: null,
-        pinnedEvent: null,
-        pollDetail: null,
-        taskDump: null,
-      });
+      store.update("selection", DESELECT_PATCH);
       return;
     }
     const polls = data.workerSpans[workerId]?.polls ?? [];
@@ -365,6 +352,7 @@ export function mountLaneInteraction(
       // dispatch doubles as the close.
       pollDetail: result.openStackFor,
       taskDump: null,
+      ...(result.clearSpawnPin ? { scopedSpawnLoc: null } : {}),
     });
   }
 
