@@ -57,7 +57,7 @@ async fn main() -> anyhow::Result<()> {
     let app = app.layer(axum::middleware::from_fn(add_server_header));
 
     // 5. Bind and serve — the embedder owns the listener/port/TLS.
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:3000").await?;
     tracing::info!("embedded viewer listening on http://localhost:3000");
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
