@@ -176,7 +176,7 @@ async fn main() -> anyhow::Result<()> {
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(3000);
-    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     tracing::info!("dial9-viewer dev server listening on http://localhost:{port}");
     tracing::info!(
         "bucket={bucket}, prefix={}",

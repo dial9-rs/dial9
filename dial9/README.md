@@ -1055,6 +1055,8 @@ dial9 serve --simulator --local
 
 Open `http://localhost:3000` to browse traces. Enter a search prefix (e.g. `2026-04-09/1910/checkout-api`), select one or more segments, and click "View Selected" to open them in the viewer.
 
+The server has no authentication and listens on `127.0.0.1` by default. Pass `--host 0.0.0.0` to accept connections from other machines, on a trusted network only.
+
 #### Simulator mode
 
 Simulator mode exposes lazily generated traces through the same S3-shaped keys
