@@ -201,8 +201,7 @@ pub async fn upload_trace(
         ));
     }
 
-    // Routes are only mounted when uploads are enabled, so this is always
-    // `Some` in practice; treat a missing store as the feature being off.
+    // The routes are always mounted; a missing store means the feature is off.
     let store = state
         .uploads
         .as_ref()

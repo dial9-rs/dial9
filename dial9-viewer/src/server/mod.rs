@@ -219,7 +219,7 @@ pub struct AppState {
     /// against these backends instead of reading a pre-aggregated local dir.
     pub agg: Option<crate::ingest::aggregate::AggContext>,
     /// In-memory store of temporary, POSTed traces. `None` (the default) means
-    /// the trace-upload feature is disabled and its routes are not registered.
+    /// the trace-upload feature is disabled: its routes refuse every request.
     pub uploads: Option<Arc<UploadStore>>,
     /// Whether the UI should offer the bring-your-own-credentials panel and
     /// whether handlers honor `x-dial9-aws-*` headers. True for S3 backends,
@@ -356,7 +356,8 @@ impl AppState {
     }
 
     /// Enable the temporary trace-upload feature with the given caps. Without
-    /// this, `POST /api/upload` and `GET /api/uploaded/{id}` are not registered.
+    /// this, `POST /api/upload` and `GET /api/uploaded/{id}` refuse every request
+    /// and send no CORS headers.
     pub fn with_uploads(mut self, limits: UploadLimits) -> Self {
         self.uploads = Some(Arc::new(UploadStore::new(limits)));
         self
@@ -556,8 +557,23 @@ fn api_router(state: AppState) -> Router {
     // absent. (Registering unconditionally keeps the status deterministic
     // regardless of the static-file fallback, which 405s POSTs in dev mode.)
     let upload_route = Router::new()
-        .route("/upload", axum::routing::post(upload::upload_trace))
-        .layer(DefaultBodyLimit::max(upload_body_limit));
+        .route(
+            "/upload",
+            axum::routing::post(upload::upload_trace)
+                .route_layer(DefaultBodyLimit::max(upload_body_limit)),
+        )
+        .route("/uploaded/{id}", axum::routing::get(upload::get_uploaded));
+    // CORS is limited to the upload routes, and only while uploads are enabled:
+    // another site POSTs a trace and reads the response with fetch(), and the
+    // single-use trace URL it gets back stays readable from that site. The
+    // layer also answers their OPTIONS preflight. Every other API route serves
+    // the viewer's own pages, so it sends no CORS headers and browsers keep
+    // other origins from reading it.
+    let upload_route = if state.uploads.is_some() {
+        upload_route.layer(CorsLayer::permissive())
+    } else {
+        upload_route
+    };
     let raw_span_stats_post = axum::routing::post(span_stats::post_raw_span_stats)
         .route_layer(DefaultBodyLimit::max(span_stats::RAW_SPAN_STATS_BODY_LIMIT))
         // Acquire capacity before Bytes extraction buffers the request body.
@@ -594,16 +610,12 @@ fn api_router(state: AppState) -> Router {
         .route(
             "/tokio-stats",
             axum::routing::get(tokio_stats::get_tokio_stats),
-        )
-        .route("/uploaded/{id}", axum::routing::get(upload::get_uploaded));
+        );
     let router = s3::add_routes(router);
     router
         .merge(upload_route)
         .merge(span_stats_route)
         .merge(span_tail_route)
-        // Permissive CORS so a page on another origin can POST a trace and read
-        // it back via fetch(); also answers the OPTIONS preflight automatically.
-        .layer(CorsLayer::permissive())
         // Per-request metrics, dial9 API spans, and shared Metrique/dial9 UX
         // phases for SSE APIs. Layered on the API router (not the outer one) so
         // it sees the populated `MatchedPath` and covers API requests, not
