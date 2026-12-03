@@ -1989,6 +1989,7 @@ async fn credentials_check_assume_role_failure_maps_to_401() {
 
 #[cfg(test)]
 mod skills_unpack_tests {
+    use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
@@ -2123,6 +2124,49 @@ mod skills_unpack_tests {
             skill_count >= 6,
             "expected at least 6 skills, got {skill_count}"
         );
+    }
+
+    /// The unpack and a copy of `skills/` (what Symposium and the crate
+    /// packages deliver) must hand out the same skills with the same content.
+    #[test]
+    fn unpack_matches_source_skills() {
+        let source = files_under(&Path::new(env!("CARGO_MANIFEST_DIR")).join("skills"));
+        let unpacked_dir = unpack_skills();
+        let unpacked = files_under(unpacked_dir.path());
+        assert_eq!(
+            source.keys().collect::<Vec<_>>(),
+            unpacked.keys().collect::<Vec<_>>(),
+            "skills/ and the unpack hold different files"
+        );
+        for (path, content) in &source {
+            assert!(
+                &unpacked[path] == content,
+                "{path} differs between skills/ and the unpack"
+            );
+        }
+    }
+
+    fn files_under(skills_root: &Path) -> BTreeMap<String, Vec<u8>> {
+        fn walk(dir: &Path, prefix: &str, out: &mut BTreeMap<String, Vec<u8>>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let name = format!("{prefix}{}", path.file_name().unwrap().to_string_lossy());
+                if path.is_dir() {
+                    walk(&path, &format!("{name}/"), out);
+                } else {
+                    out.insert(name, std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut files = BTreeMap::new();
+        for entry in std::fs::read_dir(skills_root).unwrap() {
+            let skill = entry.unwrap().path();
+            if skill.is_dir() {
+                let name = skill.file_name().unwrap().to_string_lossy().to_string();
+                walk(&skill, &format!("{name}/"), &mut files);
+            }
+        }
+        files
     }
 
     /// Validates that `agents toolkit <dir>` produces the expected JS files.

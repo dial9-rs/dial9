@@ -14,8 +14,6 @@ fn main() {
 
     println!("cargo::rerun-if-changed=skills");
     println!("cargo::rerun-if-changed=ui");
-    println!("cargo::rerun-if-changed=skill-source.md");
-    println!("cargo::rerun-if-changed=tracing-layer-skill-source.md");
 
     let skills_dir = manifest_dir.join("skills");
     let mut skills: Vec<SkillInfo> = Vec::new();
@@ -46,7 +44,7 @@ fn main() {
             let body = strip_frontmatter(&skill_md);
 
             // Collect all files in the skill directory (recursively)
-            let mut files: Vec<(String, RelReference)> = Vec::new(); // (relative_path, src_rel)
+            let mut files: Vec<(String, PathBuf)> = Vec::new(); // (relative_path, src_rel)
             let base_relative_to_manifest_dir = Path::new("skills").join(entry.file_name());
             collect_files(
                 &manifest_dir,
@@ -63,16 +61,6 @@ fn main() {
             });
         }
     }
-
-    // Generate the setup skill from the facade and integration READMEs.
-    let setup_body = generate_setup_from_sources(&manifest_dir, &out_dir);
-    skills.push(SkillInfo {
-        name: "dial9-setup".to_string(),
-        description: "How to instrument your app with dial9 and dial9-utils. Covers prerequisites, macro and manual setup, the tracing layer, and wake event tracking.".to_string(),
-        body: setup_body,
-        files: vec![("SKILL.md".to_string(), RelReference::OutRel(PathBuf::from("dial9-setup-SKILL.md")))],
-    });
-    skills.sort_by(|a, b| a.name.cmp(&b.name));
 
     // Generate the header from skill descriptions
     let header = generate_header(&skills);
@@ -119,7 +107,7 @@ fn main() {
             code.push_str(&format!(
                 "            ({:?}, {}),\n",
                 rel,
-                rel_ref_include_str(src_rel)
+                env_dir_include_str("CARGO_MANIFEST_DIR", src_rel)
             ));
         }
         code.push_str("        ],\n");
@@ -144,7 +132,7 @@ fn main() {
             code.push_str(&format!(
                 "    ({:?}, {}),\n",
                 filename,
-                rel_ref_include_str(src_rel)
+                env_dir_include_str("CARGO_MANIFEST_DIR", src_rel)
             ));
         }
     }
@@ -153,16 +141,11 @@ fn main() {
     fs::write(dest, code).unwrap();
 }
 
-enum RelReference {
-    SrcRel(PathBuf),
-    OutRel(PathBuf),
-}
-
 struct SkillInfo {
     name: String,
     description: String,
     body: String,
-    files: Vec<(String, RelReference)>, // (relative_path, rel_src)
+    files: Vec<(String, PathBuf)>, // (relative_path, rel_src)
 }
 
 fn env_dir_include_str(env: &str, path: impl AsRef<Path>) -> String {
@@ -172,19 +155,12 @@ fn env_dir_include_str(env: &str, path: impl AsRef<Path>) -> String {
     format!("include_str!(concat!(env!(\"{env}\"), \"/{path}\"))")
 }
 
-fn rel_ref_include_str(src_rel: &RelReference) -> String {
-    match src_rel {
-        RelReference::SrcRel(path) => env_dir_include_str("CARGO_MANIFEST_DIR", path),
-        RelReference::OutRel(path) => env_dir_include_str("OUT_DIR", path),
-    }
-}
-
 /// Recursively collect all files in a directory, resolving symlinks.
 fn collect_files(
     manifest_dir: &Path,
     base: &Path,
     nested_dir: &Path,
-    out: &mut Vec<(String, RelReference)>,
+    out: &mut Vec<(String, PathBuf)>,
 ) {
     let abs_dir = manifest_dir.join(base).join(nested_dir);
     let mut entries: Vec<_> = fs::read_dir(abs_dir)
@@ -203,7 +179,7 @@ fn collect_files(
             // Forward slashes: this string is both the archive key and what
             // `TOOLKIT_FILES` prefix-matches on, so it must not vary by host OS.
             let key = rel.to_string_lossy().replace('\\', "/");
-            out.push((key, RelReference::SrcRel(base.join(rel))));
+            out.push((key, base.join(rel)));
         }
     }
 }
@@ -306,61 +282,4 @@ fn generate_header(skills: &[SkillInfo]) -> String {
     out.push_str("| `agents toolkit <dir>` | Extract JS analysis scripts to a directory |\n");
     out.push_str("| `agents skills <dir>` | Unpack all skills (Agent Skills spec layout) |\n");
     out
-}
-
-/// Sections from the dial9 facade README to include in the setup skill.
-const DIAL9_SETUP_SECTIONS: &[&str] = &["Quick Start", "Tokio events"];
-
-/// Sections from the dial9-utils README to include in the setup skill.
-const UTILS_SETUP_SECTIONS: &[&str] = &["Tracing span events (opt-in)"];
-
-/// Generate the setup skill from the facade and integration READMEs.
-fn generate_setup_from_sources(manifest_dir: &Path, out_dir: &Path) -> String {
-    let dial9_readme_path = manifest_dir.join("skill-source.md");
-    let dial9_readme = fs::read_to_string(&dial9_readme_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", dial9_readme_path.display()));
-    let utils_readme_path = manifest_dir.join("tracing-layer-skill-source.md");
-    let utils_readme = fs::read_to_string(&utils_readme_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", utils_readme_path.display()));
-
-    let mut body = String::from("# Instrumenting your app with dial9\n\n");
-
-    for (readme, sections) in [
-        (&dial9_readme, DIAL9_SETUP_SECTIONS),
-        (&utils_readme, UTILS_SETUP_SECTIONS),
-    ] {
-        for &heading in sections {
-            let section = extract_section(readme, heading)
-                .unwrap_or_else(|| panic!("README section '{heading}' not found; was it renamed?"));
-            body.push_str(&section);
-            body.push('\n');
-        }
-    }
-
-    // Write the full SKILL.md (with frontmatter) for the unpack command
-    let mut full = String::from(
-        "---\nname: dial9-setup\ndescription: How to instrument your app with dial9 and dial9-utils. Covers quick start, Tokio events, and the tracing layer.\n---\n\n",
-    );
-    full.push_str(&body);
-
-    let dest = out_dir.join("dial9-setup-SKILL.md");
-    fs::write(&dest, &full).unwrap();
-
-    body
-}
-
-/// Extract a markdown section by heading text.
-fn extract_section(markdown: &str, heading: &str) -> Option<String> {
-    let lines: Vec<&str> = markdown.lines().collect();
-    let start = lines.iter().position(|l| {
-        let trimmed = l.trim();
-        trimmed.starts_with('#') && trimmed.trim_start_matches('#').trim_start() == heading
-    })?;
-    let level = lines[start].chars().take_while(|&c| c == '#').count();
-    let end = lines[start + 1..]
-        .iter()
-        .position(|l| l.starts_with('#') && l.chars().take_while(|&c| c == '#').count() <= level)
-        .map(|i| start + 1 + i)
-        .unwrap_or(lines.len());
-    Some(lines[start..end].join("\n"))
 }
