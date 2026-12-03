@@ -5,6 +5,8 @@
 //! timestamps remain monotonic until [`PollTimeline::resolved`] creates the
 //! public Parquet-facing rows.
 
+use std::rc::Rc;
+
 use rustc_hash::FxHashMap;
 
 use super::attribution::AttributionInterval;
@@ -28,7 +30,7 @@ pub(crate) struct PollRecord {
     pub(crate) end: MonoNs,
     pub(crate) worker_id: u64,
     pub(crate) task_id: u64,
-    pub(crate) spawn_loc: Option<String>,
+    pub(crate) spawn_loc: Option<Rc<str>>,
     /// Direct scheduled-to-poll measurement from Tokio's `TaskMeta`.
     pub(crate) scheduling_delay_ns: Option<u64>,
     /// Readiness evidence for this poll, when the segment could prove it.
@@ -169,7 +171,7 @@ struct OpenPoll {
     start: MonoNs,
     worker_id: u64,
     task_id: u64,
-    spawn_loc: Option<String>,
+    spawn_loc: Option<Rc<str>>,
     scheduling_delay_ns: Option<u64>,
     readiness: Option<ReadyEvidence>,
     task_instrumented: Option<bool>,
@@ -489,7 +491,7 @@ impl PollTimeline {
         (
             worker,
             Some(poll.end.saturating_sub(poll.start).raw()),
-            poll.spawn_loc.clone(),
+            poll.spawn_loc.as_deref().map(str::to_owned),
         )
     }
 
@@ -522,6 +524,9 @@ impl PollTimeline {
         service: &str,
         date: &str,
     ) -> Vec<ResolvedPoll> {
+        let host: Rc<str> = host.into();
+        let service: Rc<str> = service.into();
+        let date: Rc<str> = date.into();
         self.records
             .iter()
             .zip(&self.sample_counts)
@@ -550,9 +555,9 @@ impl PollTimeline {
                     spawn_loc: poll.spawn_loc.clone(),
                     cpu_sample_count,
                     sched_sample_count,
-                    host: host.to_string(),
-                    service: service.to_string(),
-                    date: date.to_string(),
+                    host: host.clone(),
+                    service: service.clone(),
+                    date: date.clone(),
                     ready_at_ns: readiness
                         .map(|ready| ready.timestamp.to_wall_or_raw(clock_offset).raw()),
                     scheduling_delay_ns: readiness
@@ -706,7 +711,7 @@ mod tests {
             timestamp_ns,
             worker_id: 0,
             task_id,
-            spawn_loc: Some("src/test.rs:1".to_string()),
+            spawn_loc: Some("src/test.rs:1".into()),
             scheduling_delay_ns: None,
         }
     }
@@ -723,7 +728,7 @@ mod tests {
             timestamp_ns,
             worker_id,
             task_id,
-            spawn_loc: Some("src/test.rs:1".to_string()),
+            spawn_loc: Some("src/test.rs:1".into()),
             scheduling_delay_ns: None,
         }
     }

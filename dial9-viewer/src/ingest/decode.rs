@@ -707,6 +707,117 @@ mod tests {
         );
     }
 
+    /// A segment has far more polls than spawn locations, so polls from one
+    /// location share one string, and host, service and date are one each.
+    #[test]
+    fn polls_share_spawn_location_and_segment_strings() {
+        use dial9_trace_format::encoder::Encoder;
+        use dial9_trace_format::{InternedString, TraceEvent};
+        use std::rc::Rc;
+
+        #[derive(TraceEvent)]
+        struct PollStartEvent {
+            #[traceevent(timestamp)]
+            timestamp_ns: u64,
+            worker_id: u64,
+            task_id: u64,
+            spawn_loc: InternedString,
+        }
+
+        #[derive(TraceEvent)]
+        struct PollEndEvent {
+            #[traceevent(timestamp)]
+            timestamp_ns: u64,
+            worker_id: u64,
+        }
+
+        let mut encoder = Encoder::new();
+        let main_rs = encoder.intern_string("src/main.rs:10").unwrap();
+        let lib_rs = encoder.intern_string("src/lib.rs:20").unwrap();
+        for (i, spawn_loc) in [main_rs, main_rs, lib_rs].into_iter().enumerate() {
+            let start = 100 * (i as u64 + 1);
+            encoder
+                .write(&PollStartEvent {
+                    timestamp_ns: start,
+                    worker_id: 1,
+                    task_id: i as u64,
+                    spawn_loc,
+                })
+                .unwrap();
+            encoder
+                .write(&PollEndEvent {
+                    timestamp_ns: start + 10,
+                    worker_id: 1,
+                })
+                .unwrap();
+        }
+
+        let key = "dial9-traces/version=1/date=2026-12-03/service=svc/time=0900/instance=host-a/boot=b-1/1-1.bin";
+        let (_, _, polls, _) = decode_samples(&encoder.into_inner(), key).unwrap();
+
+        let spawn_locs: Vec<_> = polls.iter().map(|p| p.spawn_loc.as_deref()).collect();
+        assert_eq!(
+            spawn_locs,
+            [
+                Some("src/main.rs:10"),
+                Some("src/main.rs:10"),
+                Some("src/lib.rs:20")
+            ]
+        );
+        let spawn_loc = |i: usize| polls[i].spawn_loc.as_ref().unwrap();
+        assert!(Rc::ptr_eq(spawn_loc(0), spawn_loc(1)));
+        assert_eq!(
+            (&*polls[0].host, &*polls[0].service, &*polls[0].date),
+            ("host-a", "svc", "2026-12-03")
+        );
+        assert!(Rc::ptr_eq(&polls[0].host, &polls[2].host));
+        assert!(Rc::ptr_eq(&polls[0].service, &polls[2].service));
+        assert!(Rc::ptr_eq(&polls[0].date, &polls[2].date));
+    }
+
+    /// A `spawn_loc` that is not a string fails to decode, so its poll is
+    /// dropped, as when serde deserialized the field.
+    #[test]
+    fn poll_start_with_non_string_spawn_loc_is_dropped() {
+        use dial9_trace_format::TraceEvent;
+        use dial9_trace_format::encoder::Encoder;
+
+        #[derive(TraceEvent)]
+        struct PollStartEvent {
+            #[traceevent(timestamp)]
+            timestamp_ns: u64,
+            worker_id: u64,
+            task_id: u64,
+            spawn_loc: u64,
+        }
+
+        #[derive(TraceEvent)]
+        struct PollEndEvent {
+            #[traceevent(timestamp)]
+            timestamp_ns: u64,
+            worker_id: u64,
+        }
+
+        let mut encoder = Encoder::new();
+        encoder
+            .write(&PollStartEvent {
+                timestamp_ns: 10,
+                worker_id: 1,
+                task_id: 7,
+                spawn_loc: 3,
+            })
+            .unwrap();
+        encoder
+            .write(&PollEndEvent {
+                timestamp_ns: 20,
+                worker_id: 1,
+            })
+            .unwrap();
+
+        let (_, _, polls, _) = decode_samples(&encoder.into_inner(), "test").unwrap();
+        assert!(polls.is_empty());
+    }
+
     #[test]
     fn invalid_clock_sync_is_ignored_instead_of_clamped() {
         use dial9_trace_format::TraceEvent;
