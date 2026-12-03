@@ -9,8 +9,9 @@ use dial9_trace_format::decoder::{Decoder, RawEvent};
 use dial9_trace_format::schema::SchemaEntry;
 use dial9_trace_format::types::{FieldType, FieldValueRef};
 use lasso::{Rodeo, Spur};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
+use std::rc::Rc;
 
 use super::clock::{ClockOffset, MonoNs};
 use dial9_core::schema_extensions::{self, roles};
@@ -105,10 +106,36 @@ pub(crate) struct PollStart {
     pub(crate) timestamp_ns: u64,
     pub(crate) worker_id: u64,
     pub(crate) task_id: u64,
-    #[serde(default)]
-    pub(crate) spawn_loc: Option<String>,
+    /// Set by [`decode_trace`] from the raw field, not by serde, so that every
+    /// poll from one spawn location shares one string.
+    #[serde(skip)]
+    pub(crate) spawn_loc: Option<Rc<str>>,
     #[serde(default)]
     pub(crate) scheduling_delay_ns: Option<u64>,
+}
+
+/// The `spawn_loc` field as deserializing it into `Option<String>` would read
+/// it, but borrowed. `Err` where that deserialization fails, so such an event
+/// is still dropped.
+fn spawn_loc_field<'f>(ev: &RawEvent<'_, 'f>) -> Result<Option<&'f str>, ()> {
+    let Some(index) = ev.field_names().position(|name| name == "spawn_loc") else {
+        return Ok(None);
+    };
+    match &ev.fields[index] {
+        FieldValueRef::None => Ok(None),
+        FieldValueRef::String(spawn_loc) => Ok(Some(*spawn_loc)),
+        FieldValueRef::PooledString(id) => ev.string_pool.get(*id).map(Some).ok_or(()),
+        _ => Err(()),
+    }
+}
+
+fn intern_spawn_loc(spawn_locs: &mut FxHashSet<Rc<str>>, spawn_loc: &str) -> Rc<str> {
+    if let Some(shared) = spawn_locs.get(spawn_loc) {
+        return shared.clone();
+    }
+    let shared: Rc<str> = spawn_loc.into();
+    spawn_locs.insert(shared.clone());
+    shared
 }
 
 #[derive(Debug, Deserialize)]
@@ -791,6 +818,8 @@ pub(crate) fn decode_trace(data: &[u8], source_key: &str) -> anyhow::Result<Deco
     let mut interner = Rodeo::default();
     let mut addr_to_keys: FxHashMap<u64, Vec<(u64, Spur)>> = FxHashMap::default();
     let mut events: Vec<TraceEvent> = Vec::new();
+    // A segment has far more polls than spawn locations.
+    let mut spawn_locs: FxHashSet<Rc<str>> = FxHashSet::default();
     let mut clock_offset: Option<ClockOffset> = None;
     let mut first_clock_sync_mono: Option<MonoNs> = None;
     // Authoritative boot_id decoded from SegmentMetadata entries. When the
@@ -907,7 +936,11 @@ pub(crate) fn decode_trace(data: &[u8], source_key: &str) -> anyhow::Result<Deco
                     }
                 }
                 "PollStartEvent" => {
-                    if let Ok(p) = ev.deserialize::<PollStart>() {
+                    if let Ok(mut p) = ev.deserialize::<PollStart>()
+                        && let Ok(spawn_loc) = spawn_loc_field(&ev)
+                    {
+                        p.spawn_loc =
+                            spawn_loc.map(|spawn_loc| intern_spawn_loc(&mut spawn_locs, spawn_loc));
                         events.push(TraceEvent::PollStart(p));
                     }
                 }
