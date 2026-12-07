@@ -50,12 +50,14 @@ beforeEach(async () => {
   await page.waitForFunction(() => document.getElementById("details")?.firstChild != null);
 });
 
-// The state of every frame, keyed by the frame name in its hover text.
-async function frames(p: Page): Promise<Record<string, { sec: string; cls: string; width: number }>> {
-  return p.evaluate(() => {
-    const out: Record<string, { sec: string; cls: string; width: number }> = {};
+interface FrameState { sec: string; cls: string; width: number }
+
+// The state of every frame, looked up by the frame name in its hover text.
+async function frames(p: Page): Promise<(name: string) => FrameState> {
+  const all = await p.evaluate(() => {
+    const out: Record<string, FrameState> = {};
     for (const g of Array.from(document.getElementById("frames")!.children)) {
-      const name = g.querySelector("title")!.textContent!.split(" ")[0];
+      const name = g.querySelector("title")!.textContent!.split(" ")[0]!;
       out[name] = {
         sec: g.getAttribute("data-sec")!,
         cls: g.getAttribute("class") || "",
@@ -64,6 +66,11 @@ async function frames(p: Page): Promise<Record<string, { sec: string; cls: strin
     }
     return out;
   });
+  return (name) => {
+    const frame = all[name];
+    if (!frame) throw new Error(`no frame named ${name} in the exported SVG`);
+    return frame;
+  };
 }
 const click = (p: Page, name: string) =>
   p.locator("#frames > g", { has: p.locator(`title:text-matches("^${name} ")`) }).click();
@@ -75,20 +82,20 @@ const search = (p: Page, term: string) => p.evaluate((t) => {
 it("zooming a callee hides the callers and keeps the focus band as context", async () => {
   await click(page, "leaf");
   const f = await frames(page);
-  expect(f.a.cls).toContain("hide");
-  expect(f.b.cls).toContain("hide");
-  expect(f.mid.cls).toContain("parent");
-  expect(f.other.cls).toContain("hide");
-  expect(f.leaf.width).toBeGreaterThan(f.mid.width - 1);
+  expect(f("a").cls).toContain("hide");
+  expect(f("b").cls).toContain("hide");
+  expect(f("mid").cls).toContain("parent");
+  expect(f("other").cls).toContain("hide");
+  expect(f("leaf").width).toBeGreaterThan(f("mid").width - 1);
 });
 
 it("zooming a caller works in the inverted direction", async () => {
   await click(page, "a");
   const f = await frames(page);
-  expect(f.leaf.cls).toContain("hide");
-  expect(f.b.cls).toContain("hide");
-  expect(f.a.cls).not.toContain("hide");
-  expect(f.a.width).toBeGreaterThan(f.mid.width - 1);
+  expect(f("leaf").cls).toContain("hide");
+  expect(f("b").cls).toContain("hide");
+  expect(f("a").cls).not.toContain("hide");
+  expect(f("a").width).toBeGreaterThan(f("mid").width - 1);
 });
 
 it("clicking the focus band resets the zoom", async () => {
@@ -96,8 +103,8 @@ it("clicking the focus band resets the zoom", async () => {
   await click(page, "mid");
   const f = await frames(page);
   for (const name of ["a", "b", "leaf", "other", "mid"]) {
-    expect(f[name].cls).not.toContain("hide");
-    expect(f[name].cls).not.toContain("parent");
+    expect(f(name).cls).not.toContain("hide");
+    expect(f(name).cls).not.toContain("parent");
   }
 });
 
