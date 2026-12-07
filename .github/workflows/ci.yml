@@ -110,16 +110,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Its cache (0.8 GB) saves ~1.4 min per hit, so it is not saved;
-          # the repository cache is kept for the jobs where it saves more.
+          # No Rust cache: it (0.8 GB) saves ~1.4 min per hit, and the 10 GB
+          # repository cache is kept for the jobs where it saves more.
           - tokio: "1.51.0"
             manifest: tests/min-versions/Cargo.toml
-            save-cache: false
+            cache: false
           # Task dumps require Tokio 1.53.2 and schedule latency requires 1.54;
           # exercise the full workspace at 1.54.1 to cover both.
           - tokio: "1.54.1"
             manifest: ""
-            save-cache: true
+            cache: true
     env:
       RUST_BACKTRACE: 1
       CARGO_TARGET_DIR: target
@@ -130,7 +130,8 @@ jobs:
           toolchain: ${{ env.STABLE_TOOLCHAIN }}
           tokio-version: ${{ matrix.tokio }}
           test-manifest: ${{ matrix.manifest }}
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.save-cache }}
+          cache: ${{ matrix.cache }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
   freebsd:
     name: FreeBSD 15.1

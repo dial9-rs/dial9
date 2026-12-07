@@ -4,6 +4,10 @@ inputs:
     toolchain:
         required: true
         description: "the Rust toolchain to use"
+    cache:
+        required: false
+        description: "whether to restore and save the Rust cache at all"
+        default: "true"
     save-if:
         required: false
         description: "whether to save the cache (e.g. only on main)"
@@ -62,6 +66,7 @@ runs:
               cargo update "${manifest_args[@]}" -p tokio --precise "$TOKIO_VERSION"
               cargo tree "${manifest_args[@]}" --locked -p tokio --depth 0
         - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+          if: inputs.cache == 'true'
           with:
               save-if: ${{ inputs.save-if }}
               cache-bin: "false"
@@ -120,12 +125,14 @@ runs:
                   # default to `bench = true`), and `--bench '*'` errors on a
                   # bench whose required-features are off (perf-self-profile's
                   # `unwind` on macOS) where `--all-targets` skips it.
+                  # `json-render-diagnostics` keeps compiler errors on stderr.
                   artifacts="$RUNNER_TEMP/all-targets-artifacts.jsonl"
-                  cargo test --all-targets --no-run "${feature_args[@]}" --message-format json > "$artifacts"
+                  cargo test --all-targets --no-run "${feature_args[@]}" --message-format json-render-diagnostics > "$artifacts"
+                  benches=$(jq -r 'select(.reason == "compiler-artifact" and .target.kind == ["bench"]) | .target.name' "$artifacts" | sort -u)
                   bench_args=()
-                  while IFS= read -r bench; do
+                  for bench in $benches; do
                       bench_args+=(--bench "$bench")
-                  done < <(jq -r 'select(.reason == "compiler-artifact" and .target.kind == ["bench"]) | .target.name' "$artifacts" | sort -u)
+                  done
                   if [ "${#bench_args[@]}" -eq 0 ]; then
                       echo "::error::no bench targets found in $artifacts"
                       exit 1
