@@ -1,6 +1,6 @@
 ---
 name: dial9-toolkit
-description: JavaScript analysis toolkit for parsing and analyzing dial9 Tokio runtime traces. Always start trace diagnosis with analyzeTraces() from analyze.js, then use parseTrace() and lower-level helpers only to confirm assumptions or drill into raw events.
+description: Analyze dial9 traces to find out why a Tokio or async Rust service is slow, stalls, hangs or has latency spikes (long polls, blocking calls, scheduling delays, starved or idle workers, CPU hotspots). Use whenever there is a dial9 trace to look at (a trace.*.bin or .bin.gz file, or a directory of them such as traces/), when the user asks to analyze or explain a dial9 trace, or asks why their Tokio service is slow, stalling or has p99 latency spikes. Start every trace diagnosis here with scripts/analyze.js (analyzeTraces()), which also checks the recording setup, then use parseTrace() and the lower-level helpers only to confirm assumptions or drill into raw events. With no trace yet, record one first with dial9-setup.
 ---
 
 # dial9 Analysis Toolkit
