@@ -4,6 +4,7 @@
 //! fields are the output/Parquet seam.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use serde::Serialize;
 
@@ -80,14 +81,16 @@ pub(crate) struct ResolvedPoll {
     pub(crate) duration_ns: u64,
     pub(crate) worker_id: u32,
     pub(crate) task_id: u64,
-    pub(crate) spawn_loc: Option<String>,
+    /// Shared by every poll from the same spawn location.
+    pub(crate) spawn_loc: Option<Rc<str>>,
     /// CPU profile samples that landed inside this poll.
     pub(crate) cpu_sample_count: u32,
     /// Off-CPU / scheduler samples that landed inside this poll.
     pub(crate) sched_sample_count: u32,
-    pub(crate) host: String,
-    pub(crate) service: String,
-    pub(crate) date: String,
+    // `host`, `service` and `date` are shared by every poll of the segment.
+    pub(crate) host: Rc<str>,
+    pub(crate) service: Rc<str>,
+    pub(crate) date: Rc<str>,
     /// Wall-clock time when the task became runnable, measured directly or
     /// proven from a spawn or wake event in this trace segment.
     pub(crate) ready_at_ns: Option<u64>,
