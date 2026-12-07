@@ -928,6 +928,34 @@ mod worker_pipeline_tests {
         check!(bytes.capacity() == bytes.len());
     }
 
+    /// Production segments compress to 0.47-0.51 of their size with zlib-rs,
+    /// the flate2 backend that Linux builds with dial9-perf-self-profile get
+    /// through blazesym. Output just over half must fit the reservation
+    /// instead of doubling it.
+    #[test]
+    fn gzip_output_just_over_half_fits_reservation() {
+        // 51% incompressible bytes, then zeros: 0.52 of the input with
+        // miniz_oxide and 0.54 with zlib-rs.
+        let len = 64 * 1024;
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let raw: Vec<u8> = (0..len)
+            .map(|i| {
+                if i >= len * 51 / 100 {
+                    return 0;
+                }
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+
+        let out = crate::worker::processors::gzip(&Payload::from(raw)).unwrap();
+        check!(out.len() > len / 2);
+        // Doubling any reservation of at least half the input reaches `len`.
+        check!(out.capacity() < len);
+    }
+
     /// WriteBackProcessor writes to the original path when no
     /// `write_back_extension` metadata is set.
     #[tokio::test]

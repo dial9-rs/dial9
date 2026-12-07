@@ -35,20 +35,9 @@ impl SegmentProcessor for GzipCompressor {
             }
             let raw = data.take_payload();
             let compressed = tokio::task::spawn_blocking(move || {
-                use flate2::write::GzEncoder;
-                use std::io::Write;
-                // Segments compress to a bit under half, so reserve that up
-                // front instead of growing by doubling.
-                let mut encoder = GzEncoder::new(
-                    Vec::with_capacity(raw.len() / 2),
-                    flate2::Compression::fast(),
-                );
-                for chunk in raw.chunks() {
-                    encoder.write_all(chunk)?;
-                }
                 // The payload holds this buffer through the upload, so give
                 // back what the reservation over-estimated.
-                encoder.finish().map(|mut out| {
+                gzip(&raw).map(|mut out| {
                     out.shrink_to_fit();
                     out
                 })
@@ -69,6 +58,24 @@ impl SegmentProcessor for GzipCompressor {
             }
         })
     }
+}
+
+/// Gzips `raw` into a buffer reserved up front, so the output does not grow
+/// by doubling.
+pub(super) fn gzip(raw: &Payload) -> std::io::Result<Vec<u8>> {
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+    // Segments compress to about half: 0.46 with flate2's default
+    // miniz_oxide backend and 0.47-0.51 with zlib-rs, which blazesym enables
+    // in Linux builds with dial9-perf-self-profile. 9/16 fits either.
+    let mut encoder = GzEncoder::new(
+        Vec::with_capacity(raw.len() / 2 + raw.len() / 16),
+        flate2::Compression::fast(),
+    );
+    for chunk in raw.chunks() {
+        encoder.write_all(chunk)?;
+    }
+    encoder.finish()
 }
 
 /// Writes the current payload bytes back to disk. If a
