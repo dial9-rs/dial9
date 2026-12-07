@@ -16,7 +16,7 @@ import {
   readPlainSourceScope,
   sourceScopeFromStored,
 } from "../../lib/trace/index.js";
-import { mountCopyLink } from "../../lib/url/index.js";
+import { mountCopyLink, mountCopySessionId } from "../../lib/url/index.js";
 import { sideBCheckRequest, sideBHeaders, type SideBCreds } from "./diff-creds.js";
 import type { PageEls } from "./dom.js";
 import { readDiffState, writeDiffState } from "./diff-state.js";
@@ -50,6 +50,8 @@ export function runDiffMode(params: URLSearchParams, els: PageEls): void {
   // The diff view persists onChange synchronously, so the URL is always current.
   const copyLink = mountCopyLink(els.headerEl);
   copyLink.el.style.display = isSourceShareable(source) ? "" : "none";
+  // Right-aligned beside Copy link, or on its own when that is hidden (#832).
+  mountCopySessionId(els.headerEl, { pushRight: !isSourceShareable(source) });
 
   // Per-side credentials: both default to this tab's session creds; `credsB`
   // overrides B once supplied (held in memory for this tab only).

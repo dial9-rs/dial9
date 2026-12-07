@@ -26,7 +26,11 @@ import type {
   TraceSliceStore,
 } from "../../lib/trace/index.js";
 import type { ViewerStore } from "../../store/store.js";
-import { BROWSER_LINK_LABEL, BROWSER_LINK_TITLE } from "../../lib/url/index.js";
+import {
+  BROWSER_LINK_LABEL,
+  BROWSER_LINK_TITLE,
+  mountCopySessionId,
+} from "../../lib/url/index.js";
 import type { EscCascade } from "./esc-cascade.js";
 import type { LoadedTraceKind } from "./viewer-reconstruction.js";
 import {
@@ -127,6 +131,10 @@ export function mountLoadChrome(options: LoadChromeOptions): LoadChrome {
   const renderTarget = doc.createElement("div");
   renderTarget.className = "d9-load-render";
   container.appendChild(renderTarget);
+  // The modal layer covers the status bar, so a hung or failed load would
+  // otherwise hide the session ID a problem report needs (#832). CSS shows
+  // it only while the chooser / loading view is up.
+  const copySessionId = mountCopySessionId(container);
 
   const deps: LoadControllerDeps = {
     hasTrace: () => store.getState().trace.trace !== null,
@@ -342,6 +350,7 @@ export function mountLoadChrome(options: LoadChromeOptions): LoadChrome {
     },
     scopeFailed: () => controller.cancel(),
     dispose(): void {
+      copySessionId.dispose();
       controller.dispose();
       unregisterEsc();
       doc.removeEventListener("dragenter", onDragEnter);

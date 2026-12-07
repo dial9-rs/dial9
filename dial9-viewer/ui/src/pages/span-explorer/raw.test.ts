@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
+import { Dial9Session } from "../../lib/trace/session.js";
 import { fetchRawTraceBytes, rawStatsSummary, requestRawSpanStats } from "./raw";
 
 describe("fetchRawTraceBytes", () => {
@@ -66,6 +67,10 @@ describe("requestRawSpanStats", () => {
       headers: { "content-type": "application/octet-stream" },
       body: traceBytes,
     });
+    // The page's session ID, so the server logs can be matched (#832).
+    expect((init?.headers as Record<string, string>)["x-dial9-session-id"]).toBe(
+      Dial9Session.get(),
+    );
   });
 
   it("surfaces backend decode errors", async () => {

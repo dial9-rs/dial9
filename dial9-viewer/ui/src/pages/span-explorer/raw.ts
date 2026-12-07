@@ -1,4 +1,5 @@
 import type { SpanStatsResponse } from "../../lib/trace/index.js";
+import { Dial9Session } from "../../lib/trace/session.js";
 
 type FetchFn = typeof fetch;
 
@@ -29,7 +30,8 @@ export async function requestRawSpanStats(
 ): Promise<SpanStatsResponse> {
   const response = await request(new URL("/api/span-stats", origin), {
     method: "POST",
-    headers: { "content-type": "application/octet-stream" },
+    // Same-origin /api: tag it like every other page request (#832).
+    headers: Dial9Session.headers({ "content-type": "application/octet-stream" }),
     body: traceBytes,
   });
   if (!response.ok) {
