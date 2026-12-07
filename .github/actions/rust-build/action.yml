@@ -112,9 +112,12 @@ runs:
                   # runs the libtest targets in parallel, one process per test.
                   # The `harness = false` benches (overhead_bench, the iai
                   # benches, ...) do not implement nextest's `--list` protocol,
-                  # so they keep their `cargo test` smoke run.
+                  # so they keep their `cargo test` smoke run. `--bench '*'`
+                  # selects bench targets only; `--benches` would also re-run
+                  # every library's unit tests (libraries default to
+                  # `bench = true`).
                   cargo nextest run --lib --bins --tests --examples "${feature_args[@]}"
-                  cargo test --benches "${feature_args[@]}"
+                  cargo test --bench '*' "${feature_args[@]}"
               fi
               # dial9-core alone: `test-util` is off here, so the single-recorder
               # guard is enforced. Plain `cargo test` shares one process across
