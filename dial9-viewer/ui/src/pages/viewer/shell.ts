@@ -32,8 +32,10 @@ import {
 import type { KeyBinding } from "../../lib/interact/keyboard.js";
 import { BROWSER_LINK_LABEL, BROWSER_LINK_TITLE } from "../../lib/url/index.js";
 
-/** Callbacks the shell chrome needs from the page entry. */
-export interface ShellDeps extends ToolbarDeps {
+/** Callbacks the shell chrome needs from the page entry. The toolbar's
+ *  issues-rail hooks are wired here, to the rail the shell owns. */
+export interface ShellDeps
+  extends Omit<ToolbarDeps, "onShowInRail" | "onJumpToOccurrence"> {
   /** Toggle the help overlay (bound to the `?` button and key). */
   toggleHelp(): void;
   /**
@@ -177,30 +179,33 @@ function shellTemplate(
         dial9<br /><span class="d9-app-title-sub">Trace Viewer</span>
       </h1>
       ${toolbar.fileInfoTemplate(state, deps.sourceLabel())}
-      <span class="d9-toolbar-slot" role="group" aria-label="Analysis actions">
-        ${toolbar.analysisTemplate(state, deps.sourceLabel())}
-      </span>
-      <span class="d9-toolbar-spacer"></span>
-      <span class="d9-toolbar-slot" role="group" aria-label="Time display">
-        ${toolbar.timeTemplate(state)}
-      </span>
-      ${vm.hasTrace && deps.onNewFile !== undefined
-        ? html`<button
+      <span class="d9-toolbar-controls">
+        <span class="d9-toolbar-slot" role="group" aria-label="Analysis actions">
+          ${toolbar.analysisTemplate(state, deps.sourceLabel())}
+        </span>
+        <span class="d9-toolbar-end">
+          <span class="d9-toolbar-slot" role="group" aria-label="Time display">
+            ${toolbar.timeTemplate(state)}
+          </span>
+          ${vm.hasTrace && deps.onNewFile !== undefined
+            ? html`<button
+                type="button"
+                class="d9-new-file-btn"
+                @click=${deps.onNewFile}
+              >
+                New File
+              </button>`
+            : nothing}
+          <button
             type="button"
-            class="d9-new-file-btn"
-            @click=${deps.onNewFile}
+            class="d9-help-btn"
+            aria-label="Help"
+            @click=${deps.toggleHelp}
           >
-            New File
-          </button>`
-        : nothing}
-      <button
-        type="button"
-        class="d9-help-btn"
-        aria-label="Help"
-        @click=${deps.toggleHelp}
-      >
-        ?
-      </button>
+            ?
+          </button>
+        </span>
+      </span>
     </header>
 
     <!-- Overview minimap: an empty, focusable host that mountMinimap
@@ -311,8 +316,12 @@ export function mountShell(
   const fieldChartTrack = createFieldChartTrack(store);
   // Toolbar (file info / analysis / time) and the issues rail: store-wired
   // controllers filling the toolbar slots + the body's left column.
-  const toolbar = createToolbar(store, deps);
   const rail = createIssuesRail(store);
+  const toolbar = createToolbar(store, {
+    ...deps,
+    onShowInRail: (type) => rail.showInRail(type),
+    onJumpToOccurrence: (type, poi) => rail.jumpToOccurrence(type, poi),
+  });
   // Track management: collapse/reorder dispatchers the caret + grip in the
   // track column bind to. Persistence (hydrate on boot + save on change) is
   // wired at the page entry (main.ts) so the store itself stays pure.

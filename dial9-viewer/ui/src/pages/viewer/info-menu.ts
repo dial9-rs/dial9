@@ -27,6 +27,12 @@ export const createInfoMenu = () => {
     const view = details.ownerDocument.defaultView;
     if (panel === null || view === null) return;
     const position = (): void => {
+      // Removed while open (no toggle fires): let go of the panel and the
+      // listeners. The observer reports the removal as a resize.
+      if (!details.isConnected) {
+        dispose();
+        return;
+      }
       const { left, top } = infoMenuPosition(
         details.getBoundingClientRect(),
         panel.getBoundingClientRect(),

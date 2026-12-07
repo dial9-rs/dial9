@@ -16,6 +16,14 @@ import {
   clampRailWidth,
   createIssuesRail,
 } from "./issues-rail.js";
+import {
+  derivePoiViewModel,
+  poiAnchor,
+  poiIndexForAnchor,
+  poiJump,
+  poiSourceFor,
+  poisForFilter,
+} from "./poi.js";
 
 let trace: ParsedTrace;
 
@@ -163,6 +171,121 @@ describe("issues-rail n/p stepping", () => {
     const sel = store.getState().selection;
     expect(sel.focusedSpanId).toBeNull();
     expect(sel.spanFocus).toBeNull();
+  });
+});
+
+/** The rail's list in display order, as it renders for `state`. */
+function railList(state: ReturnType<ViewerStore["getState"]>) {
+  return derivePoiViewModel(trace, state.poi, state.viewport.minTs).sorted;
+}
+
+describe("issues-rail jumps from the toolbar's red flags", () => {
+  it("lists the detector in the rail's own sort and frames + selects one occurrence", () => {
+    const store = loadedStore();
+    store.update("poi", { railTab: "tasks", filter: "sched", sortKey: "time", sortDir: "asc" });
+    const rail = createIssuesRail(store);
+    const occurrences = poisForFilter(poiSourceFor(trace), "long-poll");
+    const target = occurrences[2]!;
+
+    rail.jumpToOccurrence("long-poll", target);
+
+    const st = store.getState();
+    // A rail-row click never re-sorts, so neither does this.
+    expect(st.poi).toMatchObject({
+      railTab: "issues",
+      filter: "long-poll",
+      sortKey: "time",
+      sortDir: "asc",
+    });
+    expect(railList(st)[st.poi.index]).toBe(target);
+    const jump = poiJump(target, st.viewport);
+    expect(st.viewport.viewStart).toBe(jump.viewStart);
+    expect(st.viewport.viewEnd).toBe(jump.viewEnd);
+    expect(st.viewport.viewStart).toBeLessThanOrEqual(target.span.start);
+    expect(st.viewport.viewEnd).toBeGreaterThanOrEqual(target.span.end);
+    expect(st.selection.selectedTaskId).toBe(jump.selectedTaskId);
+  });
+
+  it("finds the occurrence by its anchor when the rail holds a different-length list", () => {
+    const store = loadedStore();
+    // A worst-10 rail is its own detector run, so its entries are different
+    // objects from the toolbar's worst-50 ones.
+    store.update("poi", { worstN: 10 });
+    const rail = createIssuesRail(store);
+    const target = poisForFilter(poiSourceFor(trace), "long-poll", undefined, 50)[3]!;
+    expect(railList(store.getState()).includes(target)).toBe(false);
+
+    rail.jumpToOccurrence("long-poll", target);
+
+    const st = store.getState();
+    const selected = railList(st)[st.poi.index]!;
+    expect(selected).toMatchObject({
+      type: target.type,
+      worker: target.worker,
+      time: target.time,
+    });
+    expect(selected.span.start).toBe(target.span.start);
+  });
+
+  it("only lists the detector when the occurrence is not in the rail", () => {
+    const store = loadedStore();
+    const rail = createIssuesRail(store);
+    // A real current selection and view, from an earlier jump.
+    rail.jumpToOccurrence("wake-delay", poisForFilter(poiSourceFor(trace), "wake-delay")[0]!);
+    store.update("poi", { sortKey: "time", sortDir: "asc" });
+    const before = store.getState();
+    expect(before.selection.selectedTaskId).not.toBeNull();
+    const stray = { ...poisForFilter(poiSourceFor(trace), "long-poll")[0]!, time: -1 };
+
+    rail.jumpToOccurrence("long-poll", stray);
+
+    const st = store.getState();
+    expect(poiIndexForAnchor(railList(st), poiAnchor(stray))).toBe(-1);
+    expect(st.poi).toMatchObject({
+      railTab: "issues",
+      filter: "long-poll",
+      sortKey: "time",
+      sortDir: "asc",
+      index: -1,
+    });
+    expect(st.viewport).toEqual(before.viewport);
+    expect(st.selection.selectedTaskId).toBe(before.selection.selectedTaskId);
+    expect(st.selection.pollDetail).toBe(before.selection.pollDetail);
+  });
+
+  it("showInRail lists the detector (worst first by default) without moving the view", () => {
+    const store = loadedStore();
+    store.update("poi", { railTab: "tasks", filter: "sched", index: 3 });
+    const rail = createIssuesRail(store);
+    const before = store.getState().viewport;
+
+    rail.showInRail("wake-delay");
+
+    const st = store.getState();
+    expect(st.poi).toMatchObject({
+      railTab: "issues",
+      filter: "wake-delay",
+      sortKey: "duration",
+      sortDir: "desc",
+      index: -1,
+    });
+    expect(st.viewport).toEqual(before);
+    const worst = poisForFilter(poiSourceFor(trace), "wake-delay", undefined, 1)[0]!;
+    expect(railList(st)[0]).toMatchObject({ time: worst.time, worker: worst.worker });
+  });
+
+  it("showInRail keeps the rail's sort", () => {
+    const store = loadedStore();
+    store.update("poi", { sortKey: "time", sortDir: "asc" });
+    const rail = createIssuesRail(store);
+
+    rail.showInRail("wake-delay");
+
+    const st = store.getState();
+    expect(st.poi).toMatchObject({ filter: "wake-delay", sortKey: "time", sortDir: "asc" });
+    const times = railList(st).map((p) => p.time);
+    expect(times.length).toBeGreaterThan(1);
+    expect(times).toEqual([...times].sort((a, b) => a - b));
   });
 });
 

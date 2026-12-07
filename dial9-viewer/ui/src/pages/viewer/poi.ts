@@ -100,7 +100,7 @@ export function filterLabel(type: PointOfInterestType): string {
   }
 }
 
-/** The short "what" label shown in a rail row + the red-flags chip. */
+/** The short "what" label shown in a rail row + the red-flags summary. */
 export function kindLabel(type: PointOfInterestType): string {
   switch (type) {
     case "sched":
@@ -307,8 +307,8 @@ export function poiMatchCount(
   return detectorResult(source, filter, spawnThresholdUs, worstN).matched;
 }
 
-/** Per-detector counts for the red-flags summary chip. Zero-count detectors
- *  are included; the chip filters them out. */
+/** Per-detector counts. Zero-count detectors are included; callers filter
+ *  them out. */
 export function redFlagCounts(
   source: PoiSource,
   spawnThresholdUs: number = DEFAULT_SPAWN_DELAY_THRESHOLD_US,
@@ -352,7 +352,7 @@ export function showsTotal(
   return isPredicateFilter(filter) && total > worstN;
 }
 
-/** One detector's line in the red-flags chip. */
+/** One detector in the red-flags summary and its panel. */
 export interface RedFlag {
   type: PointOfInterestType;
   /** True when `count` stands on its own (a predicate detector). */
@@ -387,7 +387,7 @@ export function redFlagSummary(
   return out;
 }
 
-/** The chip's text for one detector. */
+/** One detector as text (the red-flags tooltip, and a counted detector's panel row). */
 export function redFlagLabel(flag: RedFlag): string {
   if (flag.counted) {
     return `${flag.count} ${kindLabel(flag.type)}${flag.count === 1 ? "" : "s"}`;
@@ -786,7 +786,7 @@ export interface PoiViewModel {
   showTotal: boolean;
   /** True when "all" was asked for and the population exceeded the ceiling. */
   cappedAtCeiling: boolean;
-  /** Per-detector counts for the red-flags summary chip. */
+  /** Per-detector counts (nonzero only). */
   redFlags: { type: PointOfInterestType; count: number }[];
   spawnThresholdUs: number;
   /** Whether the trace carries spawn timestamps at all, so the rail can say why
