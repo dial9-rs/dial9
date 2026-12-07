@@ -151,10 +151,16 @@ jobs:
           # No prepared-image cache: it is a 1.7 GB entry in the 10 GB
           # repository cache, which evicted the Rust caches of gating jobs.
           envs: "RUST_BACKTRACE RUSTFLAGS CARGO_INCREMENTAL"
+          # FreeBSD has no nextest package; use the project's prebuilt
+          # x86_64-unknown-freebsd release, pinned and checksum-verified.
           prepare: |
-            pkg install -y rustup-init gmake cargo-nextest
+            pkg install -y rustup-init gmake
             rustup-init -y --profile minimal --default-toolchain "${{ env.STABLE_TOOLCHAIN }}"
             . "$HOME/.cargo/env"
+            nextest=cargo-nextest-0.9.152-x86_64-unknown-freebsd.tar.gz
+            fetch -o "/tmp/$nextest" "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/$nextest"
+            sha256 -c 0b2bcb3ad7887140e6ca7a42a0277c14eaa2931aad080b5ca3796ce917c346df "/tmp/$nextest"
+            tar -xzf "/tmp/$nextest" -C "$HOME/.cargo/bin"
           run: |
             . "$HOME/.cargo/env"
             freebsd-version
