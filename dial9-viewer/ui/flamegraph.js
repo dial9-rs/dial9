@@ -479,8 +479,9 @@
 
     // ── Export: turn the rendered tree into a downloadable artifact ──
     // The export reflects the CURRENT view — the active spawn-location/runtime
-    // filters (workerTree/offworkerTree are rebuilt by applyFilters) — but always
-    // the full (un-zoomed) trees, since an exported file should stand alone.
+    // filters (workerTree/offworkerTree are rebuilt by applyFilters) and, while
+    // inspecting, the inspected frame's butterfly — but never the zoom, since an
+    // exported file should stand alone.
     let exportTitle = "dial9 flamegraph";
     // Formats a node's weight for SVG hover text. Defaults to CPU samples; the
     // heap views override it via setData so bytes/allocs render correctly.
@@ -501,6 +502,50 @@
       if (workerTree) panels.push({ label: workerLabelPrefix, tree: workerTree });
       if (offworkerTree) panels.push({ label: offworkerLabelPrefix, tree: offworkerTree });
       return panels;
+    }
+
+    // Folded-stacks form of the Inspect view (#956): the callees of the focus
+    // and its callers (frames ordered focus-first, i.e. inverted). Each section
+    // starts with its own "[label]" frame so the two never merge under the
+    // focus when the file is loaded into inferno / flamegraph.pl / speedscope.
+    function inspectFoldedPanels(res) {
+      // Inspect nodes do not carry exact self weights for this walk: callers
+      // only accumulate `count`, and the callees root's `self` also counts
+      // nested recursive focus frames that stay in the subtree. Re-derive every
+      // node's self as the weight of the paths that end at it.
+      function pathWeights(node) {
+        const children = new Map();
+        let childTotal = 0;
+        for (const [k, c] of node.children) {
+          children.set(k, pathWeights(c));
+          childTotal += c.count;
+        }
+        return Object.assign({}, node, { self: node.count - childTotal, children: children });
+      }
+      function section(label, tree) {
+        const name = "[" + label + "]";
+        const head = {
+          name: name, fullName: name, location: null, count: tree.count, self: 0,
+          children: new Map([[res.focusKey, pathWeights(tree)]]),
+        };
+        return {
+          label: label,
+          tree: {
+            name: "", fullName: "", location: null, count: tree.count, self: 0,
+            children: new Map([[name, head]]),
+          },
+        };
+      }
+      return [
+        section("Callees of " + res.focusName, res.callees),
+        section("Callers of " + res.focusName + " (inverted)", res.callers),
+      ];
+    }
+
+    function exportTitleForView() {
+      return inspectActive && inspectResult
+        ? exportTitle + " (inspect " + inspectResult.focusName + ")"
+        : exportTitle;
     }
 
     function hasExportableData() {
@@ -535,11 +580,13 @@
       });
 
       exportSvgBtn.addEventListener("click", function () {
-        const svg = FE.treeToInteractiveSvg(exportPanels(), {
-          title: exportTitle,
-          formatValue: exportFormatValue,
-        });
-        downloadFile(FE.filenameStem(exportTitle) + ".svg", svg, "image/svg+xml");
+        const title = exportTitleForView();
+        const svgOpts = { title: title, formatValue: exportFormatValue };
+        // While inspecting, export the butterfly laid out as on screen (#956).
+        const svg = inspectActive && inspectResult
+          ? FE.inspectToInteractiveSvg(inspectResult, svgOpts)
+          : FE.treeToInteractiveSvg(exportPanels(), svgOpts);
+        downloadFile(FE.filenameStem(title) + ".svg", svg, "image/svg+xml");
         closeExportMenu();
       });
 
@@ -548,12 +595,13 @@
         // with a comment header per section so a single file round-trips. Skip
         // panels whose folded output is empty so we never emit a dangling
         // header (and so the join doesn't insert a blank section).
-        const folded = exportPanels()
+        const panels = inspectActive && inspectResult ? inspectFoldedPanels(inspectResult) : exportPanels();
+        const folded = panels
           .map((p) => ({ label: p.label, body: FE.treeToFolded(p.tree) }))
           .filter((s) => s.body.length > 0)
           .map((s) => "# " + s.label + "\n" + s.body)
           .join("\n");
-        downloadFile(FE.filenameStem(exportTitle) + ".folded.txt", folded, "text/plain");
+        downloadFile(FE.filenameStem(exportTitleForView()) + ".folded.txt", folded, "text/plain");
         closeExportMenu();
       });
 
