@@ -1,4 +1,5 @@
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -38,6 +39,12 @@ enum Commands {
         /// Port to listen on
         #[arg(long, default_value = "3000")]
         port: u16,
+
+        /// Address to listen on. The server has no authentication, so it
+        /// defaults to loopback. Pass `0.0.0.0` to accept connections from
+        /// other hosts, on a trusted network only.
+        #[arg(long, default_value = "127.0.0.1")]
+        host: IpAddr,
 
         /// S3 bucket name
         #[arg(long)]
@@ -246,6 +253,11 @@ enum AgentsAction {
 /// The name this binary was run as. The `dial9` and `dial9-viewer` binaries
 /// share this CLI, so commands printed for the reader must name the one they
 /// have, the way clap's usage line does.
+/// Binds the `serve` listener on `host:port`.
+async fn bind_serve_listener(host: IpAddr, port: u16) -> std::io::Result<tokio::net::TcpListener> {
+    tokio::net::TcpListener::bind(SocketAddr::new(host, port)).await
+}
+
 fn invoked_bin_name() -> String {
     std::env::args_os()
         .next()
@@ -356,6 +368,7 @@ pub async fn run() -> anyhow::Result<()> {
         },
         Commands::Serve {
             port,
+            host,
             bucket,
             prefix,
             simulator,
@@ -436,9 +449,16 @@ pub async fn run() -> anyhow::Result<()> {
                 .await?
             };
 
-            let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
-            tracing::info!(port, "dial9-viewer listening");
-            println!("\n  → http://localhost:{port}\n");
+            let listener = bind_serve_listener(host, port).await?;
+            let addr = listener.local_addr()?;
+            tracing::info!(%addr, "dial9-viewer listening");
+            // An unspecified bind address (`0.0.0.0`) is not one a browser can open.
+            let url = if addr.ip().is_unspecified() {
+                format!("http://localhost:{}", addr.port())
+            } else {
+                format!("http://{addr}")
+            };
+            println!("\n  → {url}\n");
             axum::serve(listener, app)
                 .with_graceful_shutdown(crate::shutdown_signal())
                 .await?;
@@ -493,6 +513,34 @@ fn build_simulator_features(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rstest::rstest;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[rstest]
+    #[case::loopback_by_default(&[], IpAddr::V4(Ipv4Addr::LOCALHOST))]
+    #[case::all_ipv4_interfaces(&["--host", "0.0.0.0"], IpAddr::V4(Ipv4Addr::UNSPECIFIED))]
+    #[case::ipv6_loopback(&["--host", "::1"], IpAddr::V6(Ipv6Addr::LOCALHOST))]
+    fn serve_listen_address(#[case] extra: &[&str], #[case] expected: IpAddr) {
+        let args = ["dial9", "serve"].iter().chain(extra.iter());
+        let cli = Cli::try_parse_from(args).unwrap();
+        let Commands::Serve { host, .. } = cli.command else {
+            panic!("expected serve command");
+        };
+        assert_eq!(host, expected);
+    }
+
+    #[tokio::test]
+    async fn serve_binds_loopback_by_default() {
+        let cli = Cli::try_parse_from(["dial9", "serve", "--port", "0"]).unwrap();
+        let Commands::Serve { host, port, .. } = cli.command else {
+            panic!("expected serve command");
+        };
+        let listener = bind_serve_listener(host, port).await.unwrap();
+        assert_eq!(
+            listener.local_addr().unwrap().ip(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+    }
 
     #[test]
     fn serve_without_simulator_still_parses() {

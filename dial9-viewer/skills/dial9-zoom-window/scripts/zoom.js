@@ -89,13 +89,20 @@ function argVal(flag, def) {
 /**
  * Counts, by name, the `tracing` spans that ran during the poll `[start, end]`
  * on worker `w`, including ones entered before it and still open. Returns null
- * when the trace has no `tracing` spans at all.
+ * when the trace has no `tracing` spans at all, or when its span records cannot
+ * be read (a warning says why), so the rest of the window report still prints.
  */
 function innerSpanCounts(trace, workerSpans, { w, start, end }) {
   if (!trace.customEvents || trace.customEvents.length === 0) return null;
   // The worker spans let buildSpanData place each span on the workers whose
   // polls ran it. Without them, spans from current producers carry no worker.
-  const { allSpans } = buildSpanData(trace.customEvents, workerSpans, trace.tidBindings, trace.blockInPlaceGaps);
+  let allSpans;
+  try {
+    ({ allSpans } = buildSpanData(trace.customEvents, workerSpans, trace.tidBindings, trace.blockInPlaceGaps));
+  } catch (e) {
+    console.warn(`warning: skipping inner tracing spans, span records could not be read: ${e instanceof Error ? e.message : String(e)}`);
+    return null;
+  }
   // Single-event spans (`spanType` set) are records, not `tracing` spans.
   const tracingSpans = allSpans.filter((s) => s.spanType == null);
   if (tracingSpans.length === 0) return null;

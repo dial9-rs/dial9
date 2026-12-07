@@ -1,6 +1,6 @@
 // Tests for the dial9-zoom-window skill's zoom.js.
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 
@@ -83,5 +83,20 @@ describe("zoom.js inner spans", () => {
     const customEvents = [record, ...span(1, "parse", 1300, 1400)];
     expect(innerSpanCounts({ customEvents }, { 0: { polls } }, dominant)).toEqual({ parse: 1 });
     expect(innerSpanCounts({ customEvents: [record] }, { 0: { polls } }, dominant)).toBeNull();
+  });
+
+  it("returns null instead of throwing when the span records cannot be read", () => {
+    const malformed = {
+      name: "SpanEnter:app::parse:src/main.rs:1",
+      timestamp: 1100,
+      fields: null,
+    } as unknown as CustomEvent;
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(innerSpanCounts({ customEvents: [malformed] }, { 0: { polls } }, dominant)).toBeNull();
+      expect(warn).toHaveBeenCalledOnce();
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
