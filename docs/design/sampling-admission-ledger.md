@@ -2,6 +2,35 @@
 
 Status: proposed
 
+## Glossary
+
+| Term | Meaning |
+|---|---|
+| Pool | Processes that share one set of sampling dimensions. Admission, census, and trimming are per pool. |
+| Arrival | One process startup that reaches the admission decision. |
+| `T` | Target number of profilers per pool (`num_target_profilers`). |
+| `N` | True number of live processes in the pool. |
+| `N̂` | The roster's estimate of `N`, published by the leader from the census of the last completed window. |
+| `p` | Today's startup probability, `min(1, T / N̂)`. |
+| Inclusion probability (`π`) | The probability that a given process is admitted. Today `π = p`. |
+| Expansion weight | `1/π`, written to trace metadata as `dial9.sampling.weight`. A profiler with weight 50 stands in for 50 processes in a fleet flamegraph. |
+| Today's draw | The current independent admission: admit iff the process's hash is below `p · 2^64`. Every fallback in this design uses it. |
+| Roster | `v3/pools/<pool>/roster.json`. Holds the leader lease, `N̂`, the census reporting cutoff, and any trim. |
+| Leader, census | One elected process per pool lists each window's census reports and publishes `N̂` to the roster. |
+| Profiler channel | Per-window reports written by every profiling process. The leader counts them to decide trims. |
+| Trim | Random thinning that the leader publishes when the profiler count exceeds `T + ⌈3√T⌉` (the overshoot). It removes profilers and never adds them. |
+| Window | The census period, one minute by default. |
+| Admission ledger | The new per-pool object `admission-v1.json`, updated by each arrival with one conditional write. |
+| Micro lock | That conditional write. A commit serializes the arrival with every other committed arrival. |
+| Block | A run of consecutive arrivals in the ledger. Exactly one arrival per block is admitted. |
+| `m` | Block length, about `N̂ / T`. Each arrival in a block has `π = 1/m`, so a profiler admitted from it has weight `m`. |
+| `chosen` | The position in the block that is admitted, drawn uniformly from `[0, m)` when the block opens. |
+| `K` | Rate gate threshold. Above about `K` arrivals per second, processes skip the ledger. |
+| `d` | Read-to-commit time of a ledger update: one GET plus one conditional PUT. |
+| `ε` | Headroom in the fill alternative: admit while fewer than `T + ε` profilers are live. |
+| In-place restart | Each host stops its old process before starting the new one. |
+| Surge deployment | New processes start before old ones stop. *Full*: the whole new fleet starts first, as in blue/green. *One at a time*: start one new process, then stop one old one. *Fast*: starts happen in parallel, and the rate gate catches them. *Slow*: starts are spread out below `K`. |
+
 ## Summary
 
 Today every process in a pool makes an independent startup draw with probability
@@ -34,11 +63,13 @@ position chosen when the block opens. This gives:
   ledger can make the result more precise but can never make it worse than
   today.
 
-The obvious rule to apply under the lock, "profile if fewer than `T` profilers
-are live", is exact for stop-then-start restarts. It is rejected as the
-default because it leaves zero profilers after surge deployments, never
-profiles scale-out capacity, and profiles the same hosts forever
-([Rejected alternatives](#rejected-alternatives)).
+An alternative rule under the same lock is to admit while fewer than `T + ε`
+profilers are live, falling back to today's draw on fast bursts. It needs no
+`N̂` and is exact for in-place and one-at-a-time restarts. It leaves zero
+profilers after a slow full surge, gives no profilers to scale-out capacity,
+and needs an exact set of live profilers.
+[Alternative: fill to `T + ε`](#alternative-fill-to-t--ε) compares the two
+rules. Which one to adopt is open question 1.
 
 ## Problem
 
@@ -110,7 +141,7 @@ startup ─┬─ GET roster.json ───────────┐
             PUT admission-v1.json If-Match(etag)
               ├─ stored ───────────────► decision from the ledger, weight m
               ├─ precondition failed ──► one jittered retry, else today's draw
-              └─ outcome unknown ──────► readback; own entry found? use it : today's draw
+              └─ outcome unknown ──────► readback; still our revision? use it : today's draw
 ```
 
 ### The micro lock is a conditional write on the state
@@ -139,16 +170,16 @@ admissions would contend with leader passes.
 
 Key: `v3/pools/<pool>/admission-v1.json`, next to the roster. The schema
 version is part of the key, so processes on different ledger schemas never
-overwrite each other's blocks. Size is about 2 KB.
+overwrite each other's blocks. Size is about 200 bytes.
 
 ```json
 {
   "revision": "01JF…",
   "arrivals": 1834,
-  "block": { "salt": "01JF…", "length": 50, "position": 17, "chosen": 31 },
-  "recent": [
-    { "id": "01JF…", "at_ms": 1765000000000, "length": 50, "position": 16, "admitted": false }
-  ]
+  "block": { "length": 50, "position": 17, "chosen": 31 },
+  "last_writer": "01JF…",
+  "last_at_ms": 1765000000000,
+  "gap_ms": 2400
 }
 ```
 
@@ -159,8 +190,11 @@ overwrite each other's blocks. Size is about 2 KB.
 - `block`: the open block. `length` is `m`. `position` is the number of
   committed arrivals in this block. `chosen ∈ [0, m)` is the position that
   will be admitted.
-- `recent`: the last 16 committed arrivals. Used to reconcile uncertain writes
-  and to enforce the rate gate.
+- `last_writer`: the invocation that committed this revision. Used to
+  reconcile an uncertain write.
+- `last_at_ms`, `gap_ms`: the time of the last commit and an exponentially
+  weighted mean of the gap between commits, with weight 1/4 on the newest gap.
+  They drive the rate gate.
 
 ### Admission rule
 
@@ -169,17 +203,18 @@ roster's fresh estimate.
 
 ```text
 step(ledger, x, id, now):
+  revision = ulid()
   if ledger.block is absent
      or block.position == block.length                       # exhausted
      or block.length > 2·x or 2·block.length < x:            # stale size
-      m      = floor(x) + Bernoulli(frac(x))                 # randomized rounding
-      block  = { salt: ulid(), length: m, position: 0,
-                 chosen: uniform[0, m) from hash(id, "admission-block", salt) }
+      m     = floor(x) + Bernoulli(frac(x))                  # randomized rounding
+      block = { length: m, position: 0,
+                chosen: uniform[0, m) from hash(id, "admission-block", revision) }
   admitted = block.position == block.chosen
   weight   = block.length
   block.position += 1
-  push_front(recent, { id, at_ms: now, length, position, admitted }); truncate(recent, 16)
-  arrivals += 1; revision = ulid()
+  gap_ms      = (3·gap_ms + (now − last_at_ms)) / 4          # absent on the first commit
+  last_at_ms  = now; last_writer = id; arrivals += 1
 ```
 
 Properties:
@@ -241,8 +276,11 @@ admission cutoff (today's `Roster` / `OutsideCutoff` reasons):
 5. `PreconditionFailed`: after 0–50 ms of jitter, do one GET + `step` + PUT if
    the budget remains. Otherwise use today's draw.
 6. `WriteOutcomeUnknown`, `Unavailable`, or a deadline cancellation: one
-   readback GET within the budget. If `recent` contains this invocation's
-   entry, use it. Otherwise use today's draw.
+   readback GET within the budget. If the ledger still carries the revision
+   this process wrote, with `last_writer` set to its invocation, the write
+   committed: use its decision. Otherwise use today's draw. If another arrival
+   committed after the uncertain write, the process cannot tell whether its own
+   write landed. In the worst case that block loses its one admission.
 7. A malformed ledger is treated as absent: `step` opens a fresh block, and the
    CAS targets the malformed object's ETag. This is safe because the ledger
    holds no lease, and past arrivals' inclusion probabilities do not depend on
@@ -260,12 +298,20 @@ this without measuring rates out of band:
   Poisson arrivals at rate `λ` and a read-to-commit window `d` (about one S3
   round trip plus one PUT), P(conflict) ≈ `λ·d`. At `λ = 1/s` and
   `d ≈ 100 ms` that is about 10%, and about 1% after one retry.
-- **Explicit gate.** If the 8th entry in `recent` is less than 2 s old by the
-  reader's clock (more than about 4 arrivals per second), skip the CAS and use
-  today's draw. Gated processes do not write, so the attempted write rate stays
-  near `K` even during a herd start. This protects the pool prefix from S3
-  throttling that would also slow roster reads. Clock skew only makes this
-  advisory gate more or less permissive. It never affects correctness.
+- **Explicit gate.** Skip the CAS and use today's draw when
+  `gap_ms < 1000 / K` and, by the reader's clock, `now − last_at_ms < 2 s`.
+  The second condition reopens the gate once the ledger goes quiet, because
+  gated processes do not write and `gap_ms` does not change while the gate is
+  closed. The attempted write rate therefore stays near `K` even during a herd
+  start. This protects the pool prefix from S3 throttling that would also slow
+  roster reads. Clock skew only makes this advisory gate more or less
+  permissive. It never affects correctness.
+
+**Choosing `K`.** With one retry, a process falls back when both attempts
+conflict, which happens with probability about `(λ·d)²`. Accepting a fallback
+fraction `f` gives `K ≈ √f / d`. The proposed `K = 4/s` assumes `d ≈ 100 ms`
+and `f` between 10% and 25%. It is a placeholder until `d` is measured
+in-region. At `d = 200 ms` the same reasoning gives about 2/s.
 
 Precision degrades smoothly as the fallback fraction rises. With `T = 4` the
 standard deviation of the end-of-restart count is 0.53 with no fallback, 0.84
@@ -333,6 +379,64 @@ Notes on the table:
   `N̂` lags. Trimming brings it back to `T` once the census catches up, as
   today.
 
+## Alternative: fill to `T + ε`
+
+Under the same lock, admit iff fewer than `T + ε` profilers are live, and use
+today's draw when arrivals exceed the rate gate. The headroom `ε` leaves
+vacancies to fill when new processes start shortly before old ones stop.
+
+The table below comes from the same kind of simulation, with `ε = ⌈√T⌉`. The
+script is the second one in the [appendix](#appendix-simulation). The
+"unpaired fallback" variant counts arrivals that find no vacancy. After
+`2·N̂/T` such arrivals in a row, it takes today's draw for each further arrival.
+Fast full surges are omitted because every rule falls back to today's draw and
+matches today. `T = 10` follows the same pattern.
+
+| T | Scenario | Rule | Profilers at end p5/p50/p95 | P(0 at end) | New-capacity share |
+|---|---|---|---|---|---|
+| 4 | in-place, slow | ledger block | 3/4/5 | 0.0% | – |
+| 4 | in-place, slow | fill to T+2 | 6/6/6 | 0.0% | – |
+| 4 | in-place, slow | fill to T+2, unpaired fallback | 6/6/6 | 0.0% | – |
+| 4 | surge one at a time, slow | ledger block | 3/4/5 | 0.0% | – |
+| 4 | surge one at a time, slow | fill to T+2 | 6/6/6 | 0.0% | – |
+| 4 | surge one at a time, slow | fill to T+2, unpaired fallback | 6/6/6 | 0.0% | – |
+| 4 | full surge, slow | ledger block | 3/4/5 | 0.0% | – |
+| 4 | full surge, slow | fill to T+2 | 0/0/0 | 100.0% | – |
+| 4 | full surge, slow | fill to T+2, unpaired fallback | 0/2/6 | 8.9% | – |
+| 4 | scale-out 2x, slow | ledger block | 7/8/9 | 0.0% | 50% |
+| 4 | scale-out 2x, slow | fill to T+2 | 6/6/6 | 0.0% | 0% |
+| 4 | scale-out 2x, slow | fill to T+2, unpaired fallback | 6/9/12 | 0.0% | 28% |
+
+Where fill is better than the ledger block:
+
+- **The count does not depend on `N̂`.** In-place and one-at-a-time restarts
+  end at exactly `T + ε` (6/6/6 at `T = 4`), against 3/4/5 for the block rule.
+- **Profilers stay on the same hosts across in-place restarts.** This makes
+  before/after comparisons like-for-like. The block rule picks new hosts every
+  deployment. Neither is clearly better.
+
+Where it is worse:
+
+- **Slow full surges end with zero profilers.** Old profilers stay live until
+  the whole new fleet has started, so no arrival finds a vacancy. The arrivals
+  are too slow to trip the rate gate. The unpaired fallback recovers part of
+  this: 0/2/6 with 8.9% zero at `T = 4`, and 4/9/14 at `T = 10`.
+- **Scale-out capacity gets no profilers.** The unpaired fallback gives it
+  28–37% of profilers. The block rule gives it 50%, its share of the fleet.
+- **It needs the exact live set.** The ledger must hold one slot per profiler.
+  Each profiler releases its slot on clean exit, which is one extra write.
+  Crashed or SIGKILLed holders are reaped from the profiler channel about two
+  windows later. Until then, and for any vacancy left after a deployment's last
+  arrival, the pool is short.
+- **There is no design probability.** Admission depends on arrival order, so
+  weights become ratio weights, `N̂ / live profilers`, refreshed every window,
+  instead of `1/π`. This is unbiased only if profiled processes resemble the
+  rest. Fallback-admitted processes, which carry `π`-based weights, would need
+  the same ratio treatment.
+- **The count sits at `T + ε`, not `T`.** Trims act only above `T + ⌈3√T⌉`.
+  Reaching exactly `T` needs either `ε = 0`, which loses surge headroom, or a
+  deterministic trim down to `T`.
+
 ## Failure modes
 
 | Condition | Behavior |
@@ -343,7 +447,7 @@ Notes on the table:
 | Ledger malformed | Treated as absent: `step` opens a fresh block, and the CAS targets the malformed object's ETag. |
 | CAS conflict | One jittered retry, then today's draw. |
 | Rate gate closed | Today's draw, with no write. |
-| PUT outcome unknown | Readback through `recent`. If its entry is not found, today's draw. A committed but unseen admission can cost one profiler for that block. This is rare: it needs an uncertain write and no budget left for a readback. |
+| PUT outcome unknown | Readback. If the ledger still carries this process's revision, use its decision. Otherwise, today's draw. A committed admission that the readback cannot confirm costs that block its profiler. This needs an uncertain write followed by another arrival's commit before the readback. |
 | Startup budget nearly spent | Today's draw. |
 | Ledger-admitted process crashes | The admission is spent, and the count is one lower until future arrivals. Same as today. |
 | Scale-in or crashes with no later arrivals | The count falls in proportion. Profiling is never enabled late. Same as today. |
@@ -356,7 +460,7 @@ Notes on the table:
   - the rate gate (8 entries / 2 s);
   - `ledger_min_budget` (200 ms).
 - **`SamplingStore`:** no change.
-- **Storage:** one new 2 KB object per pool under the roster's prefix. Existing
+- **Storage:** one new object of about 200 bytes per pool, under the roster's prefix. Existing
   IAM grants for the roster cover it. On versioned buckets each arrival leaves
   a noncurrent version, as roster writes already do, so a noncurrent-version
   expiration rule is advisable for `v3/pools/`.
@@ -372,34 +476,6 @@ Notes on the table:
   it `undefined` in the JS decoder.
 
 ## Rejected alternatives
-
-### Fill to target: admit iff fewer than `T` profilers are live
-
-This is the literal micro-lock rule. It is exact for stop-then-start restarts on
-the same host. It is rejected as the default for these reasons:
-
-- **Surge deployments end with zero profilers.** Examples are ECS
-  `maximumPercent = 200` and Kubernetes `maxSurge`. New processes arrive while
-  every old profiler is still live, so none is admitted. Then the old ones
-  exit. Profiling cannot be enabled late, so the pool stays empty until the
-  next deployment.
-- **Scale-out capacity is never profiled.** The fleet profile then depends on
-  old and new hosts behaving alike. Cold caches and traffic ramp-up on new
-  capacity are exactly what that hides.
-- **Sticky.** In an in-place restart, the host whose profiler just exited is
-  the next arrival, so the same `T` hosts profile forever: 100% overlap in the
-  table, versus 2–5%. Host effects such as hardware, noisy neighbors, and load
-  balancer skew are never averaged out.
-- **It needs an exact live set.** That requires slot release on clean exit,
-  plus reaping crashed or SIGKILLed holders from the profiler channel, which
-  lags by about two windows. A late vacancy at the end of a deployment stays
-  unfilled.
-- **Weights become ratio weights.** `N̂ / live` is an assumption about
-  exchangeability, not a design probability.
-
-Variants with headroom (admit while fewer than `T + H` are live, evict the
-oldest) fix surge but steer profiling toward the newest processes and keep
-restarting recorders.
 
 ### Mutex object with a lease
 
@@ -446,7 +522,7 @@ The independent draw contributes ±2.
 - **`step` unit tests (`rstest`):**
   - block creation, exhaustion, and early closure in both directions;
   - randomized rounding and `m = 1` when `N̂ ≤ T`;
-  - `recent` truncation;
+  - `gap_ms` updates and the gate reopening after a quiet period;
   - `chosen` never influences closure.
 - **Seeded statistical tests:**
   - per-position admission frequency ≈ `1/m` across seeds;
@@ -454,8 +530,9 @@ The independent draw contributes ±2.
 - **Engine tests** (paused time, `MemoryStore`):
   - sequential startups admit one process per block, with weight `m`;
   - a conflict leads to one retry and then today's draw;
-  - `lose_write_acknowledgements` triggers a readback that finds the
-    process's own entry;
+  - `lose_write_acknowledgements` triggers a readback that recognizes the
+    process's own revision, and a later commit by another arrival makes it
+    fall back;
   - the rate gate and the low-budget skip both apply;
   - an unsettled roster never touches the ledger;
   - `operation_log` shows that arrivals never write `roster.json`.
@@ -470,19 +547,22 @@ The independent draw contributes ±2.
 
 ## Open questions
 
-1. **Gate threshold `K`.** The proposal is about 4/s (8 arrivals within 2 s).
+1. **Admission rule: ledger block or fill to `T + ε`?** The answer depends on
+   how often target fleets run slow full surges or scale out, weighed against
+   fill's exact count and its independence from `N̂`.
+2. **Gate threshold `K`.** The proposal is about 4/s (8 arrivals within 2 s).
    Contention already degrades gracefully, so the gate mainly protects S3
    during herd starts. Is 1/s, as originally suggested, preferable?
-2. **S3 409 `ConditionalRequestConflict`.** It currently maps to
+3. **S3 409 `ConditionalRequestConflict`.** It currently maps to
    `WriteOutcomeUnknown` and is reconciled. If S3 guarantees no commit on 409,
    mapping it to `PreconditionFailed` saves a readback. The change would also
    affect roster writes.
-3. **Phase 2 trim-deferral rule.** Is the `arrivals` delta over two windows
+4. **Phase 2 trim-deferral rule.** Is the `arrivals` delta over two windows
    the right signal?
-4. **Bootstrap.** Once the ledger exists, should a new pool admit its first `T`
+5. **Bootstrap.** Once the ledger exists, should a new pool admit its first `T`
    arrivals (unknown weight, like the creator) instead of the creator plus
    `if_failed`?
-5. **Default-on, or a public builder opt-in?** It adds a PUT to every startup,
+6. **Default-on, or a public builder opt-in?** It adds a PUT to every startup,
    inside the existing timeout.
 
 ## Appendix: simulation
@@ -554,6 +634,93 @@ for T in (4, 10):
             share = [x[2] for x in r if x[2] is not None]; same = [x[3] for x in r if x[3] is not None]
             print(f"| {T} | {sc} | {name} | {q(end,.05)}/{q(end,.5)}/{q(end,.95)} | {sum(e == 0 for e in end)/TRIALS:.1%} | {q(low,.05) if low else '–'} "
                   f"| {f'{statistics.mean(share):.0%}' if share else '–'} | {f'{statistics.mean(same):.0%}' if same else '–'} |")
+```
+
+</details>
+
+<details>
+<summary>Python script for the fill-to-T+ε comparison</summary>
+
+```python
+"""Fill to T+eps (fast bursts fall back to today's draw), with and without an unpaired-arrival fallback."""
+import math, random, statistics
+
+def draw(T, nhat): return random.random() < min(1, T / nhat)
+
+def bernoulli(T, eps):
+    return lambda nhat, live, fast: draw(T, nhat)
+
+def ledger_block(T, eps):
+    s = {"m": 0, "pos": 0, "chosen": 0}
+    def admit(nhat, live, fast):
+        if fast:
+            return draw(T, nhat)
+        if s["pos"] >= s["m"]:
+            x = max(1.0, nhat / T); lo = math.floor(x)
+            s["m"] = lo + (random.random() < x - lo)
+            s["pos"], s["chosen"] = 0, random.randrange(s["m"])
+        hit = s["pos"] == s["chosen"]; s["pos"] += 1
+        return hit
+    return admit
+
+def fill(T, eps):
+    return lambda nhat, live, fast: draw(T, nhat) if fast else live < T + eps
+
+def fill_unpaired(T, eps, c=2.0):
+    s = {"unpaired": 0}
+    def admit(nhat, live, fast):
+        if fast:
+            return draw(T, nhat)
+        if live < T + eps:
+            s["unpaired"] = 0
+            return True
+        s["unpaired"] += 1      # many arrivals without a vacancy: arrivals outpace departures
+        return s["unpaired"] > c * nhat / T and draw(T, nhat)
+    return admit
+
+def trial(make, T, eps, N, sc):
+    admit = make(T, eps)
+    nhat = lambda: N * (1 + random.gauss(0, 1 / math.sqrt(32 * T)))
+    est = nhat(); old = [False] * N
+    for _ in range(2):                          # two earlier slow in-place deployments reach steady state
+        for h in random.sample(range(N), N):
+            old[h] = False; old[h] = admit(est, sum(old), False)
+    est = nhat()
+    if sc == "in-place, slow":
+        for h in random.sample(range(N), N):
+            old[h] = False; old[h] = admit(est, sum(old), False)
+        return sum(old), None
+    if sc == "surge one at a time, slow":       # start one new, then stop one old
+        new = []
+        for h in random.sample(range(N), N):
+            new.append(admit(est, sum(old) + sum(new), False)); old[h] = False
+        return sum(new), None
+    if sc.startswith("full surge"):             # every new process starts, then every old one stops
+        fast = sc.endswith("fast"); new = []
+        for _ in range(N):
+            new.append(admit(est, sum(old) + sum(new), fast))
+        return sum(new), None
+    new = []                                    # scale-out 2x: old processes keep running
+    for _ in range(N):
+        new.append(admit(est, sum(old) + sum(new), False))
+    total = sum(old) + sum(new)
+    return total, (sum(new) / total if total else 0)
+
+def q(xs, p): return sorted(xs)[int(p * (len(xs) - 1))]
+random.seed(4)
+N, TRIALS = 200, 3000
+print("| T | Scenario | Rule | Profilers at end p5/p50/p95 | P(0 at end) | New-capacity share |")
+print("|---|---|---|---|---|---|")
+for T in (4, 10):
+    eps = math.ceil(math.sqrt(T))
+    rules = [("current (Bernoulli)", bernoulli), ("ledger block", ledger_block),
+             (f"fill to T+{eps}", fill), (f"fill to T+{eps}, unpaired fallback", fill_unpaired)]
+    for sc in ("in-place, slow", "surge one at a time, slow", "full surge, slow", "full surge, fast", "scale-out 2x, slow"):
+        for name, make in rules:
+            r = [trial(make, T, eps, N, sc) for _ in range(TRIALS)]
+            end = [x[0] for x in r]; share = [x[1] for x in r if x[1] is not None]
+            print(f"| {T} | {sc} | {name} | {q(end,.05)}/{q(end,.5)}/{q(end,.95)} | {sum(v == 0 for v in end)/TRIALS:.1%} "
+                  f"| {f'{statistics.mean(share):.0%}' if share else '–'} |")
 ```
 
 </details>
