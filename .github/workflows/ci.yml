@@ -751,6 +751,10 @@ jobs:
   ci-pass:
     name: CI Pass
     runs-on: ubuntu-latest
+    permissions:
+      # Read-only: the second step lists this run's jobs.
+      actions: read
+      contents: read
     needs: [release-published, fmt, clippy, build, min-versions, android-aarch64-build, feature-check, no-tokio-unstable, check-docs, trace-integrity, ui, asan, ecs-sim, frame-pointer-detection, leaf-caller-recovery, shuttle, package, doctests, fuzz]
     if: always()
     steps:
@@ -787,4 +791,31 @@ jobs:
                 ;;
             esac
           done < <(jq -r 'to_entries[] | "\(.key) \(.value.result)"' <<<"$NEEDS")
+          exit "$status"
+      - name: Check each job of this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          # `needs.<matrix job>.result` can read as success while one matrix
+          # entry was cancelled: on 2026-12-07 a macOS build never got a
+          # runner and the queue merged anyway. So also check every finished
+          # job, skipping only the advisory ones `CI Pass` does not gate on.
+          gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.status == "completed") | [.name, .conclusion] | @tsv' > "$RUNNER_TEMP/jobs.tsv"
+          status=0
+          while IFS=$'\t' read -r name conclusion; do
+            case "$name" in
+              "CI Pass" | "Build ("*", nightly)" | "FreeBSD 15.1" | "Semver checks" | "Windows CLI check") continue ;;
+            esac
+            case "$conclusion" in
+              success | skipped) ;;
+              *)
+                echo "::error::$name: $conclusion"
+                status=1
+                ;;
+            esac
+          done < "$RUNNER_TEMP/jobs.tsv"
           exit "$status"
