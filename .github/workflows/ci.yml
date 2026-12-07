@@ -81,10 +81,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        # macOS runs on pull_request and push but not in the merge queue:
-        # hosted macOS capacity is the scarcest runner pool, and a missing
-        # macOS runner cancels the job and with it the whole queue group.
-        os: ${{ github.event_name == 'merge_group' && fromJSON('["ubuntu-latest"]') || fromJSON('["ubuntu-latest", "macos-latest"]') }}
+        os: [ubuntu-latest, macos-latest]
         toolchain: ["1.94.1"]
         # aarch64 Linux exercises arch-specific unwind asm, PAC stripping,
         # and ucontext layout that x86_64 Linux doesn't cover.
