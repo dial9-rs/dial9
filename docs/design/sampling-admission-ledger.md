@@ -63,13 +63,17 @@ position chosen when the block opens. This gives:
   ledger can make the result more precise but can never make it worse than
   today.
 
-An alternative rule under the same lock is to admit while fewer than `T + ε`
-profilers are live, falling back to today's draw on fast bursts. It needs no
-`N̂` and is exact for in-place and one-at-a-time restarts. It leaves zero
-profilers after a slow full surge, gives no profilers to scale-out capacity,
-and needs an exact set of live profilers.
-[Alternative: fill to `T + ε`](#alternative-fill-to-t--ε) compares the two
-rules. Which one to adopt is open question 1.
+Two rules that track live profilers were considered and rejected
+([Rejected alternatives](#rejected-alternatives)):
+
+- **Fill to `T + ε`:** admit while fewer than `T + ε` profilers are live.
+- **Fill paired with recorded exits:** an arrival that replaces a recorded
+  exit fills a vacancy, and any other arrival uses the block rule.
+
+They make in-place restarts exact instead of `T ± 1`. In exchange, they need
+an exact live-profiler set, a write on every exit, and cleanup of slots held by
+crashed processes. Fill alone also ends with zero profilers after a slow full
+surge.
 
 ## Problem
 
@@ -98,6 +102,27 @@ The census estimate `N̂` itself is much more precise than the binomial draw. It
 relative error is about `1/√(32T)`, roughly 9% at `T = 4`, which is ±0.35
 profilers. The dominant error is the independent draw, not the population
 estimate.
+
+## Observed restart patterns
+
+Restart traces from a large production service, about 90 traced hosts in each
+of two regions over 14 days, support the slow-arrival assumption:
+
+- Every deployment was an in-place rolling restart in batches.
+  - In one region, a full deployment restarted about 10% of hosts every 11
+    minutes and took about 2 hours.
+  - In the other, it restarted 4 hosts every 2 to 2.5 hours and took about 4
+    days.
+- The peak arrival rate was 2 starts within 1 s, 3 within 10 s, and 7 within a
+  minute. The median gap between starts was 25 s.
+- On a restarting host, the new process started 1–2 s before the old one
+  finished shutting down. Each restart is therefore a one-process surge, not a
+  strict stop-then-start.
+- There were no fleet-level surges. The one host replacement left a gap of
+  about 2 hours between the old host's last trace and the new host's first.
+
+Every arrival in these deployments would use the ledger. A pool that ends a
+4-day deployment with zero profilers stays empty until the next deployment.
 
 ## Goals
 
@@ -379,64 +404,6 @@ Notes on the table:
   `N̂` lags. Trimming brings it back to `T` once the census catches up, as
   today.
 
-## Alternative: fill to `T + ε`
-
-Under the same lock, admit iff fewer than `T + ε` profilers are live, and use
-today's draw when arrivals exceed the rate gate. The headroom `ε` leaves
-vacancies to fill when new processes start shortly before old ones stop.
-
-The table below comes from the same kind of simulation, with `ε = ⌈√T⌉`. The
-script is the second one in the [appendix](#appendix-simulation). The
-"unpaired fallback" variant counts arrivals that find no vacancy. After
-`2·N̂/T` such arrivals in a row, it takes today's draw for each further arrival.
-Fast full surges are omitted because every rule falls back to today's draw and
-matches today. `T = 10` follows the same pattern.
-
-| T | Scenario | Rule | Profilers at end p5/p50/p95 | P(0 at end) | New-capacity share |
-|---|---|---|---|---|---|
-| 4 | in-place, slow | ledger block | 3/4/5 | 0.0% | – |
-| 4 | in-place, slow | fill to T+2 | 6/6/6 | 0.0% | – |
-| 4 | in-place, slow | fill to T+2, unpaired fallback | 6/6/6 | 0.0% | – |
-| 4 | surge one at a time, slow | ledger block | 3/4/5 | 0.0% | – |
-| 4 | surge one at a time, slow | fill to T+2 | 6/6/6 | 0.0% | – |
-| 4 | surge one at a time, slow | fill to T+2, unpaired fallback | 6/6/6 | 0.0% | – |
-| 4 | full surge, slow | ledger block | 3/4/5 | 0.0% | – |
-| 4 | full surge, slow | fill to T+2 | 0/0/0 | 100.0% | – |
-| 4 | full surge, slow | fill to T+2, unpaired fallback | 0/2/6 | 8.9% | – |
-| 4 | scale-out 2x, slow | ledger block | 7/8/9 | 0.0% | 50% |
-| 4 | scale-out 2x, slow | fill to T+2 | 6/6/6 | 0.0% | 0% |
-| 4 | scale-out 2x, slow | fill to T+2, unpaired fallback | 6/9/12 | 0.0% | 28% |
-
-Where fill is better than the ledger block:
-
-- **The count does not depend on `N̂`.** In-place and one-at-a-time restarts
-  end at exactly `T + ε` (6/6/6 at `T = 4`), against 3/4/5 for the block rule.
-- **Profilers stay on the same hosts across in-place restarts.** This makes
-  before/after comparisons like-for-like. The block rule picks new hosts every
-  deployment. Neither is clearly better.
-
-Where it is worse:
-
-- **Slow full surges end with zero profilers.** Old profilers stay live until
-  the whole new fleet has started, so no arrival finds a vacancy. The arrivals
-  are too slow to trip the rate gate. The unpaired fallback recovers part of
-  this: 0/2/6 with 8.9% zero at `T = 4`, and 4/9/14 at `T = 10`.
-- **Scale-out capacity gets no profilers.** The unpaired fallback gives it
-  28–37% of profilers. The block rule gives it 50%, its share of the fleet.
-- **It needs the exact live set.** The ledger must hold one slot per profiler.
-  Each profiler releases its slot on clean exit, which is one extra write.
-  Crashed or SIGKILLed holders are reaped from the profiler channel about two
-  windows later. Until then, and for any vacancy left after a deployment's last
-  arrival, the pool is short.
-- **There is no design probability.** Admission depends on arrival order, so
-  weights become ratio weights, `N̂ / live profilers`, refreshed every window,
-  instead of `1/π`. This is unbiased only if profiled processes resemble the
-  rest. Fallback-admitted processes, which carry `π`-based weights, would need
-  the same ratio treatment.
-- **The count sits at `T + ε`, not `T`.** Trims act only above `T + ⌈3√T⌉`.
-  Reaching exactly `T` needs either `ε = 0`, which loses surge headroom, or a
-  deterministic trim down to `T`.
-
 ## Failure modes
 
 | Condition | Behavior |
@@ -476,6 +443,110 @@ Where it is worse:
   it `undefined` in the JS decoder.
 
 ## Rejected alternatives
+
+### Fill to `T + ε`
+
+Under the same lock, admit iff fewer than `T + ε` profilers are live, and use
+today's draw when arrivals exceed the rate gate. The headroom `ε` leaves
+vacancies to fill when new processes start shortly before old ones stop.
+
+The table below comes from the same kind of simulation, with `ε = ⌈√T⌉`. The
+script is the second one in the [appendix](#appendix-simulation). The
+"unpaired fallback" variant counts arrivals that find no vacancy. After
+`2·N̂/T` such arrivals in a row, it takes today's draw for each further arrival.
+Fast full surges are omitted because every rule falls back to today's draw and
+matches today. `T = 10` follows the same pattern.
+
+| T | Scenario | Rule | Profilers at end p5/p50/p95 | P(0 at end) | New-capacity share |
+|---|---|---|---|---|---|
+| 4 | in-place, slow | ledger block | 3/4/5 | 0.0% | – |
+| 4 | in-place, slow | fill to T+2 | 6/6/6 | 0.0% | – |
+| 4 | in-place, slow | fill to T+2, unpaired fallback | 6/6/6 | 0.0% | – |
+| 4 | surge one at a time, slow | ledger block | 3/4/5 | 0.0% | – |
+| 4 | surge one at a time, slow | fill to T+2 | 6/6/6 | 0.0% | – |
+| 4 | surge one at a time, slow | fill to T+2, unpaired fallback | 6/6/6 | 0.0% | – |
+| 4 | full surge, slow | ledger block | 3/4/5 | 0.0% | – |
+| 4 | full surge, slow | fill to T+2 | 0/0/0 | 100.0% | – |
+| 4 | full surge, slow | fill to T+2, unpaired fallback | 0/2/6 | 8.9% | – |
+| 4 | scale-out 2x, slow | ledger block | 7/8/9 | 0.0% | 50% |
+| 4 | scale-out 2x, slow | fill to T+2 | 6/6/6 | 0.0% | 0% |
+| 4 | scale-out 2x, slow | fill to T+2, unpaired fallback | 6/9/12 | 0.0% | 28% |
+
+What fill does better than the block rule:
+
+- **The count does not depend on `N̂`.** In-place and one-at-a-time restarts
+  end at exactly `T + ε` (6/6/6 at `T = 4`), against 3/4/5 for the block rule.
+- **Profilers stay on the same hosts across in-place restarts.** This makes
+  before/after comparisons like-for-like. The block rule picks new hosts every
+  deployment. Neither is clearly better.
+
+What it does worse:
+
+- **Slow full surges end with zero profilers.** Old profilers stay live until
+  the whole new fleet has started, so no arrival finds a vacancy. The arrivals
+  are too slow to trip the rate gate. The unpaired fallback recovers part of
+  this: 0/2/6 with 8.9% zero at `T = 4`, and 4/9/14 at `T = 10`.
+- **Scale-out capacity gets no profilers.** The unpaired fallback gives it
+  28–37% of profilers. The block rule gives it 50%, its share of the fleet.
+- **It needs the exact live set.** The ledger must hold one slot per profiler.
+  Each profiler releases its slot on clean exit, which is one extra write.
+  Crashed or SIGKILLed holders are reaped from the profiler channel about two
+  windows later. Until then, and for any vacancy left after a deployment's last
+  arrival, the pool is short.
+- **There is no design probability.** Admission depends on arrival order, so
+  weights become ratio weights, `N̂ / live profilers`, refreshed every window,
+  instead of `1/π`. This is unbiased only if profiled processes resemble the
+  rest. Fallback-admitted processes, which carry `π`-based weights, would need
+  the same ratio treatment.
+- **The count sits at `T + ε`, not `T`.** Trims act only above `T + ⌈3√T⌉`.
+  Reaching exactly `T` needs either `ε = 0`, which loses surge headroom, or a
+  deterministic trim down to `T`.
+
+Rejected: a slow full surge is a plausible deployment shape, and fill cannot
+survive it without help from recorded exits.
+
+### Fill paired with recorded exits
+
+This variant removes fill's slow-surge failure. Every process records its
+clean exit in the ledger with the same conditional write, and a profiler also
+frees its slot. An arrival that finds an unmatched recorded exit replaces that
+process, and it is admitted iff fewer than `T` profilers are live. An arrival
+with no unmatched exit is adding capacity, so it uses the block rule. A slow
+full surge therefore degrades to the block rule instead of to zero.
+
+Results for `T = 4` follow. "Unclean exits" is the fraction of processes that
+crash or are killed without recording their exit, with no slot cleanup during
+the deployment. `T = 10` follows the same pattern. The script is the third one
+in the [appendix](#appendix-simulation).
+
+| T | Scenario | Unclean exits | Rule | Profilers at end p5/p50/p95 | P(0 at end) | New-capacity share |
+|---|---|---|---|---|---|---|
+| 4 | in-place | 0% | ledger block | 3/4/5 | 0.0% | – |
+| 4 | in-place | 0% | paired fill + unpaired block | 4/4/4 | 0.0% | – |
+| 4 | in-place | 10% | ledger block | 3/4/5 | 0.0% | – |
+| 4 | in-place | 10% | paired fill + unpaired block | 2/3/4 | 0.1% | – |
+| 4 | surge one at a time | 0% | ledger block | 3/4/5 | 0.0% | – |
+| 4 | surge one at a time | 0% | paired fill + unpaired block | 4/4/4 | 0.0% | – |
+| 4 | full surge, slow | 0% | ledger block | 3/4/5 | 0.0% | – |
+| 4 | full surge, slow | 0% | paired fill + unpaired block | 3/4/5 | 0.0% | – |
+| 4 | scale-out 2x | 0% | ledger block | 7/8/10 | 0.0% | 50% |
+| 4 | scale-out 2x | 0% | paired fill + unpaired block | 7/8/9 | 0.0% | 50% |
+
+The gain over the block rule is the last ±1, and only for in-place and
+one-at-a-time restarts. Its costs:
+
+- A conditional write on every process exit. In the observed pattern above,
+  the exit is often recorded after its replacement has started, so a recorded
+  exit must stay matchable for longer than the gap between batches: hours.
+- An exact live-profiler set, with slots kept in the ledger.
+- Leader cleanup of slots held by crashed or killed processes. A leaked slot
+  makes the pool look full, so unclean exits push the result below the block
+  rule (2/3/4 at 10%).
+- Weight inheritance: a fill-admitted process has no design probability and
+  must take the departing profiler's weight.
+
+Rejected: the block rule gets most of the improvement and needs none of this.
+
 
 ### Mutex object with a lease
 
@@ -547,22 +618,20 @@ The independent draw contributes ±2.
 
 ## Open questions
 
-1. **Admission rule: ledger block or fill to `T + ε`?** The answer depends on
-   how often target fleets run slow full surges or scale out, weighed against
-   fill's exact count and its independence from `N̂`.
-2. **Gate threshold `K`.** The proposal is about 4/s (8 arrivals within 2 s).
-   Contention already degrades gracefully, so the gate mainly protects S3
-   during herd starts. Is 1/s, as originally suggested, preferable?
-3. **S3 409 `ConditionalRequestConflict`.** It currently maps to
+1. **Gate threshold `K`.** The proposal is about 4/s, derived from an
+   assumed 100 ms lock window. The observed workload peaked at 2 starts per
+   second. Contention already degrades gracefully, so the gate mainly protects
+   S3 during herd starts. Measure `d` before fixing the default.
+2. **S3 409 `ConditionalRequestConflict`.** It currently maps to
    `WriteOutcomeUnknown` and is reconciled. If S3 guarantees no commit on 409,
    mapping it to `PreconditionFailed` saves a readback. The change would also
    affect roster writes.
-4. **Phase 2 trim-deferral rule.** Is the `arrivals` delta over two windows
+3. **Phase 2 trim-deferral rule.** Is the `arrivals` delta over two windows
    the right signal?
-5. **Bootstrap.** Once the ledger exists, should a new pool admit its first `T`
+4. **Bootstrap.** Once the ledger exists, should a new pool admit its first `T`
    arrivals (unknown weight, like the creator) instead of the creator plus
    `if_failed`?
-6. **Default-on, or a public builder opt-in?** It adds a PUT to every startup,
+5. **Default-on, or a public builder opt-in?** It adds a PUT to every startup,
    inside the existing timeout.
 
 ## Appendix: simulation
@@ -720,6 +789,83 @@ for T in (4, 10):
             r = [trial(make, T, eps, N, sc) for _ in range(TRIALS)]
             end = [x[0] for x in r]; share = [x[1] for x in r if x[1] is not None]
             print(f"| {T} | {sc} | {name} | {q(end,.05)}/{q(end,.5)}/{q(end,.95)} | {sum(v == 0 for v in end)/TRIALS:.1%} "
+                  f"| {f'{statistics.mean(share):.0%}' if share else '–'} |")
+```
+
+</details>
+
+<details>
+<summary>Python script for the fill-paired-with-recorded-exits comparison</summary>
+
+```python
+"""Record clean exits in the ledger. An arrival that pairs with a recorded exit uses fill-to-T;
+an unpaired arrival (no recorded exit to replace) uses the ledger block rule."""
+import math, random, statistics
+
+class Block:
+    def __init__(s, T): s.T, s.m, s.pos, s.chosen = T, 0, 0, 0
+    def admit(s, nhat):
+        if s.pos >= s.m:
+            x = max(1.0, nhat / s.T); lo = math.floor(x)
+            s.m = lo + (random.random() < x - lo); s.pos, s.chosen = 0, random.randrange(s.m)
+        hit = s.pos == s.chosen; s.pos += 1
+        return hit
+
+class LedgerBlock:
+    name = "ledger block"
+    def __init__(s, T): s.b = Block(T)
+    def exit(s, was_profiler, clean): pass
+    def admit(s, nhat, slots): return s.b.admit(nhat)
+
+class Paired:
+    name = "paired fill + unpaired block"
+    def __init__(s, T): s.T, s.b, s.pending = T, Block(T), 0
+    def exit(s, was_profiler, clean):
+        if clean: s.pending += 1
+    def admit(s, nhat, slots):
+        if s.pending > 0:                       # replaces a process that already left
+            s.pending -= 1
+            return slots < s.T
+        return s.b.admit(nhat)                  # adds to the fleet (surge or scale-out)
+
+def trial(cls, T, N, sc, unclean=0.0):
+    rule = cls(T); est = N * (1 + random.gauss(0, 1 / math.sqrt(32 * T)))
+    prof = {}; slot = set()                     # slot: profilers the ledger believes live
+    def arrive(key):
+        prof[key] = rule.admit(est, len(slot))
+        if prof[key]: slot.add(key)
+    def leave(key):
+        clean = random.random() >= unclean
+        if prof[key] and clean: slot.discard(key)   # unclean exits leak their slot (no reaping in-run)
+        rule.exit(prof[key], clean); del prof[key]
+    for h in range(N): arrive(("old", h))
+    for h in random.sample(range(N), N):        # one earlier in-place deployment
+        leave(("old", h)); arrive(("old", h))
+    new = []
+    if sc == "in-place":
+        for h in random.sample(range(N), N): leave(("old", h)); arrive(("new", h))
+    elif sc == "surge one at a time":
+        for h in random.sample(range(N), N): arrive(("new", h)); leave(("old", h))
+    elif sc == "full surge, slow":
+        for h in range(N): arrive(("new", h))
+        for h in range(N): leave(("old", h))
+    elif sc == "scale-out 2x":
+        for h in range(N): arrive(("new", h))
+    live = sum(prof.values())
+    share = sum(v for k, v in prof.items() if k[0] == "new") / live if sc == "scale-out 2x" and live else None
+    return live, share
+
+def q(xs, p): return sorted(xs)[int(p * (len(xs) - 1))]
+random.seed(5)
+N, TRIALS = 200, 3000
+print("| T | Scenario | Unclean exits | Rule | Profilers at end p5/p50/p95 | P(0 at end) | New-capacity share |")
+print("|---|---|---|---|---|---|---|")
+for T in (4, 10):
+    for sc, u in (("in-place", 0), ("in-place", 0.1), ("surge one at a time", 0), ("full surge, slow", 0), ("scale-out 2x", 0)):
+        for cls in (LedgerBlock, Paired):
+            r = [trial(cls, T, N, sc, u) for _ in range(TRIALS)]
+            end = [x[0] for x in r]; share = [x[1] for x in r if x[1] is not None]
+            print(f"| {T} | {sc} | {u:.0%} | {cls.name} | {q(end,.05)}/{q(end,.5)}/{q(end,.95)} | {sum(v == 0 for v in end)/TRIALS:.1%} "
                   f"| {f'{statistics.mean(share):.0%}' if share else '–'} |")
 ```
 
