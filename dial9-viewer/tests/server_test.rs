@@ -1447,7 +1447,7 @@ fn upload_state() -> AppState {
 }
 
 /// Uploads are opt-in: without `.with_uploads(...)` (i.e. no `--enable-upload`),
-/// the upload routes are not registered and both endpoints 404.
+/// both upload endpoints answer 404.
 #[tokio::test]
 async fn upload_disabled_by_default() {
     let state = AppState::new(Arc::new(FakeBackend), None, None);
@@ -1709,6 +1709,90 @@ async fn upload_supports_cors() {
         .unwrap();
     check!(posted.status().as_u16() == 200);
     check!(posted.headers().contains_key("access-control-allow-origin"));
+
+    // The single-use trace URL stays readable from the other site, as before.
+    let body: serde_json::Value = posted.json().await.unwrap();
+    let trace_url = body["trace_url"].as_str().unwrap();
+    let fetched = client
+        .get(format!("{base}{trace_url}"))
+        .header("Origin", "https://example.com")
+        .send()
+        .await
+        .unwrap();
+    check!(fetched.status().as_u16() == 200);
+    check!(
+        fetched
+            .headers()
+            .contains_key("access-control-allow-origin")
+    );
+}
+
+/// Sends a cross-origin request and a cross-origin preflight (carrying a
+/// credential header) to `path`, and requires neither response to grant CORS.
+async fn check_refuses_cross_origin(base: &str, method: reqwest::Method, path: &str) {
+    let client = reqwest::Client::new();
+
+    let read = client
+        .request(method.clone(), format!("{base}{path}"))
+        .header("Origin", "https://example.com")
+        .send()
+        .await
+        .unwrap();
+    check!(!read.headers().contains_key("access-control-allow-origin"));
+
+    let preflight = client
+        .request(reqwest::Method::OPTIONS, format!("{base}{path}"))
+        .header("Origin", "https://example.com")
+        .header("Access-Control-Request-Method", method.as_str())
+        .header("Access-Control-Request-Headers", "x-dial9-aws-role-arn")
+        .send()
+        .await
+        .unwrap();
+    check!(
+        !preflight
+            .headers()
+            .contains_key("access-control-allow-origin")
+    );
+}
+
+/// Only the upload routes accept cross-origin requests. Every other API route
+/// sends no CORS headers, so a page on another origin cannot read it, nor
+/// preflight a request that carries credential headers.
+#[rstest::rstest]
+#[case::config(reqwest::Method::GET, "/api/config")]
+#[case::buckets(reqwest::Method::GET, "/api/buckets")]
+#[case::prefixes(reqwest::Method::GET, "/api/prefixes?bucket=b")]
+#[case::services(reqwest::Method::GET, "/api/services?bucket=b")]
+#[case::browse(reqwest::Method::GET, "/api/browse?bucket=b")]
+#[case::object(reqwest::Method::GET, "/api/object?bucket=b&key=k")]
+#[case::flamegraph(reqwest::Method::GET, "/api/flamegraph?bucket=b")]
+#[case::tokio_stats(reqwest::Method::GET, "/api/tokio-stats?bucket=b")]
+#[case::span_stats(reqwest::Method::GET, "/api/span-stats?bucket=b")]
+#[case::span_stats_post(reqwest::Method::POST, "/api/span-stats")]
+#[case::span_tail(reqwest::Method::GET, "/api/span-tail?bucket=b")]
+#[case::span_tail_post(reqwest::Method::POST, "/api/span-tail")]
+#[case::credentials_check(reqwest::Method::POST, "/api/credentials/check")]
+#[tokio::test]
+async fn non_upload_api_routes_refuse_cross_origin(
+    #[case] method: reqwest::Method,
+    #[case] path: &str,
+) {
+    let base = start_server(upload_state()).await;
+    check_refuses_cross_origin(&base, method, path).await;
+}
+
+/// With uploads disabled the upload routes refuse requests and grant no CORS
+/// either, so a page on another origin learns nothing from them.
+#[rstest::rstest]
+#[case::upload(reqwest::Method::POST, "/api/upload")]
+#[case::uploaded(reqwest::Method::GET, "/api/uploaded/anything")]
+#[tokio::test]
+async fn disabled_upload_routes_refuse_cross_origin(
+    #[case] method: reqwest::Method,
+    #[case] path: &str,
+) {
+    let base = start_server(AppState::new(Arc::new(FakeBackend), None, None)).await;
+    check_refuses_cross_origin(&base, method, path).await;
 }
 
 // --- assume-role path tests ---
