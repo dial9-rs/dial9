@@ -20,17 +20,22 @@ inputs:
 runs:
     using: "composite"
     steps:
-        - name: Free up disk space
+        - name: Free up disk space if needed
           if: runner.os == 'Linux'
           shell: bash
           run: |
-              # `cargo test --all-targets --all-features` with frame pointers +
-              # debug info produces enough artifacts to exhaust the ~14 GB free
-              # on GitHub-hosted Linux runners (rustc-LLVM ERROR: No space left
-              # on device). Reclaim ~30 GB of preinstalled toolchains we never
-              # use before the toolchain install and cache restore run.
+              # `cargo nextest run --all-targets --all-features` with frame
+              # pointers + debug info leaves a ~40 GB target directory. Hosted
+              # Linux runners now start with 85+ GB free, and deleting the
+              # preinstalled toolchains below took 2-5 minutes per job, so only
+              # reclaim space when the image has less headroom than the build.
               echo "Disk before cleanup:"
               df -h /
+              avail_gb=$(df --output=avail -BG / | tail -1 | tr -dc '0-9')
+              if [ "$avail_gb" -ge 50 ]; then
+                  echo "${avail_gb} GB free; skipping cleanup."
+                  exit 0
+              fi
               sudo rm -rf \
                   /usr/share/dotnet \
                   /usr/local/lib/android \
@@ -88,18 +93,28 @@ runs:
               if [ -n "$TEST_MANIFEST" ]; then
                   manifest_args=(--manifest-path "$TEST_MANIFEST")
               fi
-              # tokio's `taskdump` feature only compiles on linux aarch64/x86/x86_64.
-              # On macOS drop it from --all-features; leave everything else intact.
               if [ "$RUNNER_OS" = "Linux" ]; then
                   # Raise locked-memory limit for large perf ring buffers
                   sudo prlimit --pid $$ --memlock=unlimited:unlimited
               fi
               if [ -n "$TOKIO_VERSION" ]; then
                   cargo nextest run "${manifest_args[@]}" --locked --all-features
-              elif [ "$RUNNER_OS" = "Linux" ]; then
-                  cargo test --all-targets --all-features
               else
-                  cargo test --all-targets --features __nonlinux_all_features
+                  # tokio's `taskdump` feature only compiles on linux
+                  # aarch64/x86/x86_64. On macOS drop it from --all-features;
+                  # leave everything else intact.
+                  if [ "$RUNNER_OS" = "Linux" ]; then
+                      feature_args=(--all-features)
+                  else
+                      feature_args=(--features __nonlinux_all_features)
+                  fi
+                  # Every target `--all-targets` selects, split in two: nextest
+                  # runs the libtest targets in parallel, one process per test.
+                  # The `harness = false` benches (overhead_bench, the iai
+                  # benches, ...) do not implement nextest's `--list` protocol,
+                  # so they keep their `cargo test` smoke run.
+                  cargo nextest run --lib --bins --tests --examples "${feature_args[@]}"
+                  cargo test --benches "${feature_args[@]}"
               fi
               # dial9-core alone: `test-util` is off here, so the single-recorder
               # guard is enforced. Plain `cargo test` shares one process across
@@ -124,9 +139,9 @@ runs:
                   lock_args=(--locked)
               fi
               if [ -n "$TEST_MANIFEST" ]; then
-                  cargo test --manifest-path "$TEST_MANIFEST" --locked --release \
+                  cargo nextest run --manifest-path "$TEST_MANIFEST" --locked --release \
                     --all-features --test call_site_inline_stack
               else
-                  cargo test "${lock_args[@]}" --release -p dial9-perf-self-profile \
+                  cargo nextest run "${lock_args[@]}" --release -p dial9-perf-self-profile \
                     --features cpu-profiling --test call_site_inline_stack
               fi
