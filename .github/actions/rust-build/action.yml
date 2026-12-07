@@ -112,12 +112,25 @@ runs:
                   # runs the libtest targets in parallel, one process per test.
                   # The `harness = false` benches (overhead_bench, the iai
                   # benches, ...) do not implement nextest's `--list` protocol,
-                  # so they keep their `cargo test` smoke run. `--bench '*'`
-                  # selects bench targets only; `--benches` would also re-run
-                  # every library's unit tests (libraries default to
-                  # `bench = true`).
+                  # so they keep their `cargo test` smoke run.
                   cargo nextest run --lib --bins --tests --examples "${feature_args[@]}"
-                  cargo test --bench '*' "${feature_args[@]}"
+                  # The benches are named one by one, taken from what
+                  # `--all-targets` builds with these features: `--benches`
+                  # would also re-run every library's unit tests (libraries
+                  # default to `bench = true`), and `--bench '*'` errors on a
+                  # bench whose required-features are off (perf-self-profile's
+                  # `unwind` on macOS) where `--all-targets` skips it.
+                  artifacts="$RUNNER_TEMP/all-targets-artifacts.jsonl"
+                  cargo test --all-targets --no-run "${feature_args[@]}" --message-format json > "$artifacts"
+                  bench_args=()
+                  while IFS= read -r bench; do
+                      bench_args+=(--bench "$bench")
+                  done < <(jq -r 'select(.reason == "compiler-artifact" and .target.kind == ["bench"]) | .target.name' "$artifacts" | sort -u)
+                  if [ "${#bench_args[@]}" -eq 0 ]; then
+                      echo "::error::no bench targets found in $artifacts"
+                      exit 1
+                  fi
+                  cargo test "${bench_args[@]}" "${feature_args[@]}"
               fi
               # dial9-core alone: `test-util` is off here, so the single-recorder
               # guard is enforced. Plain `cargo test` shares one process across
