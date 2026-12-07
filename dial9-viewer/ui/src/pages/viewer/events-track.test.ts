@@ -149,6 +149,24 @@ describe("dispatchEventPin", () => {
     expect(store.getState().selection.pinnedEvent).toBeNull();
   });
 
+  it("toggling an event off drops the spawn pin only when nothing else stays selected", () => {
+    const PIN = "src/main.rs:418:25";
+    const e = ev("x", 7);
+    const store = testStore();
+    store.update("selection", { selectedTaskId: 0x1a, scopedSpawnLoc: PIN });
+    dispatchEventPin(store, bucket([e], null), {}, []); // pinning clears the task
+    dispatchEventPin(store, bucket([e], null), {}, []); // toggle off: nothing left
+    expect(store.getState().selection.pinnedEvent).toBeNull();
+    expect(store.getState().selection.scopedSpawnLoc).toBeNull();
+
+    store.update("selection", { scopedSpawnLoc: PIN });
+    dispatchEventPin(store, bucket([e], null), {}, []);
+    store.update("selection", { selectedTaskId: 7 });
+    dispatchEventPin(store, bucket([e], null), {}, []); // a task is still selected
+    expect(store.getState().selection.pinnedEvent).toBeNull();
+    expect(store.getState().selection.scopedSpawnLoc).toBe(PIN);
+  });
+
   it("switches the pin when a different cluster is clicked", () => {
     const store = testStore();
     const first = ev("x", 7);

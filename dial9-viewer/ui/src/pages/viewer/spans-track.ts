@@ -14,6 +14,7 @@
 // Incomplete spans are surfaced, never dropped - the "N unmatched" warning
 // renders whenever buildSpanData reports spans with an enter but no exit.
 
+import { DESELECT_PATCH } from "./deselect.js";
 import { copyValue } from "../../components/copy-value.js";
 import { html, render, nothing, type TemplateResult } from "lit-html";
 import { repeat } from "lit-html/directives/repeat.js";
@@ -246,14 +247,7 @@ export function createSpansTrack(store: ViewerStore): SpansTrackController {
   }
 
   function clearFocus(): void {
-    store.update("selection", {
-      focusedSpanId: null,
-      spanFocus: null,
-      selectedTaskId: null,
-      pinnedEvent: null,
-      pollDetail: null,
-      taskDump: null,
-    });
+    store.update("selection", DESELECT_PATCH);
   }
 
   /** Step the filtered-span navigation: center the viewport on the next/prev

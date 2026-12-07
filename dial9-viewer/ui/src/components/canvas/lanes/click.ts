@@ -51,6 +51,10 @@ export interface LaneClickResult {
   openStackFor: PollSpan | null;
   /** True when this click toggled OFF the already-selected task. */
   toggledOff: boolean;
+  /** True when the click leaves nothing selected (empty space with no
+   * containing span, or a toggle-off): the caller also drops the
+   * "All from spawn" pin (issue #938). */
+  clearSpawnPin: boolean;
 }
 
 /**
@@ -93,6 +97,7 @@ export function resolveLaneClick(input: LaneClickInput): LaneClickResult {
       clearPinnedEvent: true,
       openStackFor,
       toggledOff: true,
+      clearSpawnPin: true,
     };
   }
   return {
@@ -102,5 +107,6 @@ export function resolveLaneClick(input: LaneClickInput): LaneClickResult {
     clearPinnedEvent: true,
     openStackFor,
     toggledOff: false,
+    clearSpawnPin: foundTask === null && spanFocus === null,
   };
 }
