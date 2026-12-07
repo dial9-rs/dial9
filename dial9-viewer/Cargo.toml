@@ -29,8 +29,6 @@ include = [
     "/ui/trace_analysis.js",
     "/ui/URL_CONTRACT.md",
     "/README.md",
-    "/skill-source.md",
-    "/tracing-layer-skill-source.md",
     "/ui/dist/**",
 ]
 
