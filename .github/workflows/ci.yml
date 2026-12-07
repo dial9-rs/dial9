@@ -69,9 +69,8 @@ jobs:
         with:
           toolchain: ${{ env.STABLE_TOOLCHAIN }}
           components: clippy
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # No Rust cache: a hit saves under 2.5 min here (measured), and the
+      # 10 GB repository cache is kept for the jobs where it saves more.
       - name: Run clippy check
         run: cargo clippy --all-targets --all-features -- -D warnings
         env:
@@ -111,12 +110,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Its cache (0.8 GB) saves ~1.4 min per hit, so it is not saved;
+          # the repository cache is kept for the jobs where it saves more.
           - tokio: "1.51.0"
             manifest: tests/min-versions/Cargo.toml
+            save-cache: false
           # Task dumps require Tokio 1.53.2 and schedule latency requires 1.54;
           # exercise the full workspace at 1.54.1 to cover both.
           - tokio: "1.54.1"
             manifest: ""
+            save-cache: true
     env:
       RUST_BACKTRACE: 1
       CARGO_TARGET_DIR: target
@@ -127,7 +130,7 @@ jobs:
           toolchain: ${{ env.STABLE_TOOLCHAIN }}
           tokio-version: ${{ matrix.tokio }}
           test-manifest: ${{ matrix.manifest }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.save-cache }}
 
   freebsd:
     name: FreeBSD 15.1
@@ -469,9 +472,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
           toolchain: ${{ env.STABLE_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # No Rust cache: a hit saves under 2.5 min here (measured), and the
+      # 10 GB repository cache is kept for the jobs where it saves more.
       - uses: taiki-e/install-action@184183c2401be73c3bf42c2e61268aa5855379c1 # v2
         with:
           tool: nextest
@@ -510,9 +512,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
           toolchain: ${{ env.STABLE_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # No Rust cache: a hit saves under 2.5 min here (measured), and the
+      # 10 GB repository cache is kept for the jobs where it saves more.
       - uses: taiki-e/install-action@184183c2401be73c3bf42c2e61268aa5855379c1 # v2
         with:
           tool: nextest
@@ -570,9 +571,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
           toolchain: ${{ env.STABLE_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # No Rust cache: a hit saves under 2.5 min here (measured), and the
+      # 10 GB repository cache is kept for the jobs where it saves more.
       - uses: taiki-e/install-action@184183c2401be73c3bf42c2e61268aa5855379c1 # v2
         with:
           tool: nextest
@@ -613,9 +613,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
           toolchain: ${{ env.STABLE_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # No Rust cache: this job runs only on pull requests and caches are
+      # saved only from main, so a restore could never hit.
       - name: Install cargo-semver-checks
         uses: taiki-e/install-action@184183c2401be73c3bf42c2e61268aa5855379c1 # v2
         with:
@@ -650,9 +649,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
           toolchain: ${{ env.STABLE_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # No Rust cache: this job runs only on pull requests and caches are
+      # saved only from main, so a restore could never hit.
       - name: Verify all publishable crates package cleanly
         env:
           RUSTFLAGS: "--cfg tokio_unstable"
@@ -714,9 +712,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
           toolchain: ${{ env.STABLE_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # No Rust cache: a hit saves under 2.5 min here (measured), and the
+      # 10 GB repository cache is kept for the jobs where it saves more.
       - name: Run dial9 doctests
         run: cargo test -p dial9 --doc --all-features
         env:
@@ -798,18 +795,23 @@ jobs:
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
-          # `needs.<matrix job>.result` can read as success while one matrix
-          # entry was cancelled: on 2026-12-07 a macOS build never got a
-          # runner and the queue merged anyway. So also check every finished
-          # job, skipping only the advisory ones `CI Pass` does not gate on.
+          # `needs.<matrix job>.result` can read as success while a matrix
+          # entry was cancelled (e.g. a macOS build that never got a runner).
+          # So also check every job of this run attempt except the advisory
+          # ones `CI Pass` does not gate on, which may still be running.
           gh api --paginate \
             "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
-            --jq '.jobs[] | select(.status == "completed") | [.name, .conclusion] | @tsv' > "$RUNNER_TEMP/jobs.tsv"
+            --jq '.jobs[] | [.name, .status, (.conclusion // "none")] | @tsv' > "$RUNNER_TEMP/jobs.tsv"
           status=0
-          while IFS=$'\t' read -r name conclusion; do
+          while IFS=$'\t' read -r name job_status conclusion; do
             case "$name" in
               "CI Pass" | "Build ("*", nightly)" | "FreeBSD 15.1" | "Semver checks" | "Windows CLI check") continue ;;
             esac
+            if [ "$job_status" != completed ]; then
+              echo "::error::$name: $job_status"
+              status=1
+              continue
+            fi
             case "$conclusion" in
               success | skipped) ;;
               *)

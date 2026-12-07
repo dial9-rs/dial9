@@ -28,8 +28,10 @@ runs:
         toolchain: stable
     - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
       with:
-        # PR runs restore main's cache but do not add per-PR copies to the
-        # 10 GB repository cache.
+        # One key for both callers (benchmarks.yml `baseline` on main,
+        # benchmarks-pr.yml `pr_gate`), so PR runs restore main's cache
+        # without adding per-PR copies to the 10 GB repository cache.
+        shared-key: iai-bench
         save-if: ${{ github.ref == 'refs/heads/main' }}
 
     - name: Install valgrind (cached)
