@@ -48,6 +48,42 @@ dial9-tokio-telemetry = { version = "0.5.9", path = "dial9-tokio-telemetry" }
 # enabling `dial9-viewer/s3` (as `dial9`'s `cli` feature does).
 dial9-viewer = { version = "0.5.9", path = "dial9-viewer", default-features = false }
 assert2 = "0.4"
+ahash = "0.8"
+anyhow = "1"
+async-trait = "0.1.89"
+aws-sdk-s3 = { version = "1.145", default-features = false }
+aws-smithy-types = "1"
+axum = "0.8"
+bon = "3"
+bytes = "1"
+clap = "4"
+crossbeam-queue = "0.3"
+flate2 = "1"
+gungraun = "=0.19.4"
+hostname = "0.4"
+insta = "1"
+metrique-timesource = "0.1"
+pin-project-lite = "0.2"
+prettyplease = "0.2"
+proc-macro2 = "1"
+proptest = "1"
+quote = "1"
+reqwest = { version = "0.12", default-features = false }
+s3s = "0.14.1"
+s3s-aws = "0.14.1"
+s3s-fs = "0.14.1"
+serde = "1"
+serde_json = "1"
+sha2 = "0.10"
+shuttle = "0.9.1"
+smallvec = "1"
+syn = "2"
+tempfile = "3"
+time = "0.3"
+tokio-util = "0.7"
+tower = "0.5"
+ulid = "1"
+uuid = "1"
 
 [profile.release]
 debug = 1

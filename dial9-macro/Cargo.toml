@@ -10,12 +10,12 @@ description = "Proc-macro crate that provides the dial9::main attribute macro"
 proc-macro = true
 
 [dependencies]
-syn = { version = "2", features = ["full"] }
-quote = "1"
-proc-macro2 = "1"
+syn = { workspace = true, features = ["full"] }
+quote = { workspace = true }
+proc-macro2 = { workspace = true }
 
 [dev-dependencies]
-insta = "1"
-prettyplease = "0.2"
+insta = { workspace = true }
+prettyplease = { workspace = true }
 dial9 = { path = "../dial9", default-features = false, features = ["tokio"] }
 tokio = { version = "1.51.0", features = ["rt-multi-thread"] }

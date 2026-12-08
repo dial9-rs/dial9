@@ -67,20 +67,20 @@ name = "server_test"
 required-features = ["s3"]
 
 [dependencies]
-axum = "0.8"
+axum = { workspace = true }
 axum-extra = { version = "0.10", features = ["query"] }
-bytes = "1"
-clap = { version = "4", features = ["derive"] }
-flate2 = "1"
+bytes = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
+flate2 = { workspace = true }
 futures = "0.3"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal"] }
 rust-embed = { version = "8", features = ["mime-guess"] }
 mime_guess = "2"
-tower = { version = "0.5", features = ["limit", "util"] }
+tower = { workspace = true, features = ["limit", "util"] }
 tower-http = { version = "0.6", features = ["fs", "cors", "timeout"] }
-uuid = { version = "1", features = ["v4"] }
+uuid = { workspace = true, features = ["v4"] }
 form_urlencoded = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
@@ -90,17 +90,17 @@ metrique = { version = "0.1.28", features = ["emf", "local-format"] }
 metrique-writer = "0.1"
 dial9-metrique = { workspace = true, features = ["tokio"] }
 dial9-utils = { workspace = true, features = ["span"] }
-time = "0.3"
+time = { workspace = true }
 aws-config = { version = "1", features = ["behavior-version-latest"], optional = true }
-aws-sdk-s3 = { version = "1.145", default-features = false, features = ["behavior-version-latest", "default-https-client", "http-1x", "rt-tokio", "sigv4a"], optional = true }
+aws-sdk-s3 = { workspace = true, features = ["behavior-version-latest", "default-https-client", "http-1x", "rt-tokio", "sigv4a"], optional = true }
 # Resolves the AWS account that namespaces cached aggregate output.
 aws-sdk-sts = { version = "1.110", default-features = false, features = ["behavior-version-latest", "default-https-client", "rt-tokio"], optional = true }
-anyhow = "1"
-bon = "3"
-s3s = { version = "0.14.1", optional = true }
-s3s-fs = { version = "0.14.1", optional = true }
-s3s-aws = { version = "0.14.1", optional = true }
-tempfile = { version = "3", optional = true }
+anyhow = { workspace = true }
+bon = { workspace = true }
+s3s = { workspace = true, optional = true }
+s3s-fs = { workspace = true, optional = true }
+s3s-aws = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
 
 # Aggregator dependencies
 dial9-trace-format = { workspace = true, features = ["serde-deserialize"] }
@@ -117,13 +117,13 @@ urlencoding = "2"
 assert2 = { workspace = true }
 rstest = "0.26.1"
 metrique = { version = "0.1.28", features = ["emf", "local-format", "test-util"] }
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
-s3s = "0.14.1"
-s3s-fs = "0.14.1"
-s3s-aws = "0.14.1"
-tempfile = "3"
+reqwest = { workspace = true, features = ["json"] }
+s3s = { workspace = true }
+s3s-fs = { workspace = true }
+s3s-aws = { workspace = true }
+tempfile = { workspace = true }
 aws-smithy-http-client = { version = "1", features = ["test-util"] }
-aws-smithy-types = "1"
+aws-smithy-types = { workspace = true }
 aws-smithy-async = { version = "1", features = ["rt-tokio"] }
 http = "1"
 

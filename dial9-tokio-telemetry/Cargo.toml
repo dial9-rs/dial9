@@ -33,36 +33,36 @@ tokio = { version = "1.51.0", features = [
     "net",
     "io-util",
 ] }
-tokio-util = "0.7"
+tokio-util = { workspace = true }
 libc.workspace = true
 futures-util = { version = "0.3", default-features = false, features = [
     "alloc",
     "std",
 ] }
-pin-project-lite = "0.2"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-smallvec = "1"
-bytes = "1"
+pin-project-lite = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+smallvec = { workspace = true }
+bytes = { workspace = true }
 dial9-perf-self-profile = { workspace = true, optional = true }
 dial9-trace-format = { workspace = true, features = [
     "serde",
     "serde-deserialize",
 ] }
 tracing = "0.1.44"
-hostname = "0.4"
-bon = "3"
-aws-sdk-s3 = { version = "1.145", default-features = false, optional = true, features = [
+hostname = { workspace = true }
+bon = { workspace = true }
+aws-sdk-s3 = { workspace = true, optional = true, features = [
     "behavior-version-latest",
     "sigv4a",
     "rt-tokio",
     "default-https-client",
 ] }
 aws-config = { version = "1", optional = true, default-features = false }
-flate2 = { version = "1" }
-time = { version = "0.3", features = ["formatting", "macros"], optional = true }
-metrique-timesource = "0.1"
-shuttle = { version = "0.9.1", optional = true }
+flate2 = { workspace = true }
+time = { workspace = true, features = ["formatting", "macros"], optional = true }
+metrique-timesource = { workspace = true }
+shuttle = { workspace = true, optional = true }
 dial9-core = { workspace = true, features = ["pipeline"] }
 dial9-destinations-s3 = { workspace = true, optional = true }
 
@@ -142,21 +142,21 @@ dial9-core = { workspace = true, features = ["test-util"] }
 dial9-perf-self-profile = { workspace = true, features = ["test-util"] }
 criterion = "0.5"
 hdrhistogram = "7"
-metrique-timesource = { version = "0.1", features = [
+metrique-timesource = { workspace = true, features = [
     "custom-timesource",
     "tokio",
 ] }
 metrique-writer = { version = "0.1", features = ["test-util"] }
 metrique = { version = "0.1.29", features = ["local-format"] }
 tokio = { version = "1.51.0", features = ["test-util"] }
-proptest = "1"
-tempfile = "3"
+proptest = { workspace = true }
+tempfile = { workspace = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 dial9-destinations-s3 = { workspace = true }
-s3s = "0.14.1"
-s3s-fs = "0.14.1"
-s3s-aws = "0.14.1"
-aws-sdk-s3 = { version = "1.145", default-features = false, features = [
+s3s = { workspace = true }
+s3s-fs = { workspace = true }
+s3s-aws = { workspace = true }
+aws-sdk-s3 = { workspace = true, features = [
     "behavior-version-latest",
     "default-https-client",
     "http-1x",
@@ -164,8 +164,8 @@ aws-sdk-s3 = { version = "1.145", default-features = false, features = [
     "sigv4a",
 ] }
 aws-config = { version = "1", features = ["behavior-version-latest"] }
-async-trait = "0.1.89"
-gungraun = "=0.19.4"
+async-trait = { workspace = true }
+gungraun = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 dial9-tokio-telemetry = { path = ".", features = [

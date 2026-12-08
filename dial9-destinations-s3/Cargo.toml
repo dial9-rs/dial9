@@ -15,30 +15,30 @@ missing_debug_implementations = "warn"
 
 [dependencies]
 dial9-core = { workspace = true, features = ["pipeline"] }
-bon = "3"
+bon = { workspace = true }
 # `sync` is used directly (S3Uploader holds a tokio Mutex); do not rely on the
 # aws-smithy stack to enable it.
 tokio = { version = "1", features = ["fs", "sync"], default-features = false }
 tracing = "0.1.44"
-aws-sdk-s3 = { version = "1.145", default-features = false, features = [
+aws-sdk-s3 = { workspace = true, features = [
     "behavior-version-latest",
     "sigv4a",
     "rt-tokio",
     "default-https-client",
 ] }
 aws-config = { version = "1", default-features = false }
-time = { version = "0.3", features = ["formatting", "macros"] }
-hostname = "0.4"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+time = { workspace = true, features = ["formatting", "macros"] }
+hostname = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 dial9-core = { workspace = true, features = ["pipeline", "test-util"] }
 dial9-trace-format = { workspace = true }
 assert2 = { workspace = true }
-async-trait = "0.1.89"
-flate2 = "1"
-tempfile = "3"
+async-trait = { workspace = true }
+flate2 = { workspace = true }
+tempfile = { workspace = true }
 tokio = { version = "1.51.0", features = [
     "rt",
     "rt-multi-thread",
@@ -49,6 +49,6 @@ tokio = { version = "1.51.0", features = [
     "time",
     "test-util",
 ] }
-s3s = "0.14.1"
-s3s-fs = "0.14.1"
-s3s-aws = "0.14.1"
+s3s = { workspace = true }
+s3s-fs = { workspace = true }
+s3s-aws = { workspace = true }

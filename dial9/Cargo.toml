@@ -45,13 +45,13 @@ dial9-macro = { workspace = true, optional = true }
 dial9-metrique = { workspace = true, optional = true }
 
 dial9-viewer = { workspace = true, optional = true, default-features = false }
-anyhow = { version = "1", optional = true }
+anyhow = { workspace = true, optional = true }
 
 tokio = { version = "1.51.0", optional = true, default-features = false, features = [
     "rt",
     "rt-multi-thread",
 ] }
-bon = { version = "3", optional = true }
+bon = { workspace = true, optional = true }
 tracing = { version = "0.1.44", optional = true }
 
 [features]
@@ -149,10 +149,10 @@ linux-socket = [
 # Keep this path-only so Cargo omits it from the published manifest. A versioned
 # dependency would require dial9-sampling to publish before dial9.
 dial9-sampling = { path = "../dial9-sampling", features = ["s3"] }
-sha2 = "0.10"
-s3s = "0.14.1"
-s3s-fs = "0.14.1"
-s3s-aws = "0.14.1"
+sha2 = { workspace = true }
+s3s = { workspace = true }
+s3s-fs = { workspace = true }
+s3s-aws = { workspace = true }
 dial9 = { path = ".", features = [
     "tokio",
     "analysis",
@@ -165,7 +165,7 @@ dial9 = { path = ".", features = [
     "worker-s3",
 ] }
 dial9-core = { workspace = true, features = ["test-util"] }
-serde = { version = "1", features = ["derive"] }
+serde = { workspace = true, features = ["derive"] }
 tokio = { version = "1", features = [
     "rt-multi-thread",
     "macros",
@@ -175,16 +175,16 @@ tokio = { version = "1", features = [
     "test-util",
     "signal",
 ] }
-tempfile = "3"
+tempfile = { workspace = true }
 rstest = "0.26"
-flate2 = "1"
-clap = { version = "4", features = ["derive", "env"] }
+flate2 = { workspace = true }
+clap = { workspace = true, features = ["derive", "env"] }
 metrique = { version = "0.1.29", features = ["local-format"] }
-serde_json = "1"
+serde_json = { workspace = true }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-hostname = "0.4"
-aws-sdk-s3 = { version = "1.145", default-features = false, features = [
+hostname = { workspace = true }
+aws-sdk-s3 = { workspace = true, features = [
     "behavior-version-latest",
     "default-https-client",
     "http-1x",
