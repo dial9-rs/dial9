@@ -2269,9 +2269,9 @@ function pollWakesBruteForce(
           lo = mid + 1;
         } else hi = mid - 1;
       }
-      // A wake explains only the first poll that starts after it.
+      // A wake explains only the first poll that starts at or after it.
       const consumed =
-        bi >= 0 && polls.slice(0, pi).some((p) => p.start > wakes[bi]!.timestamp && p.start < s.start);
+        bi >= 0 && polls.slice(0, pi).some((p) => p.start >= wakes[bi]!.timestamp && p.start < s.start);
       if (bi >= 0 && !consumed) {
         const w = wakes[bi]!;
         let effectiveWake = w.timestamp;
@@ -2371,37 +2371,29 @@ describe("computePollWakes", () => {
     ).toBeTruthy();
   });
 
-  it("wake on a shared poll boundary matches first-match (lowest-index) semantics", () => {
+  it("wake on a shared poll boundary belongs to the poll starting there", () => {
     // A wake landing on a shared poll boundary (poll0.end == poll1.start == t)
-    // is contained by BOTH adjacent polls. The original O(P^2) loop took the
-    // FIRST (lowest-index) match, so effectiveWake = poll0.end == t (no bump).
-    // The binary search finds the rightmost poll with start <= t (poll1), so it
-    // must walk left to poll0 to stay faithful. Without that walk it would
-    // wrongly report poll1.end.
+    // explains poll1, the first poll starting at or after it, with no wait. A
+    // later poll must not take it as its own: its own wake was not observed.
     const polls = [
       { start: 0, end: 10 },
       { start: 10, end: 20 },
       { start: 30, end: 40 },
     ];
     const wakes = [{ timestamp: 10, wakerTaskId: 7 }];
-    const out = computePollWakes(polls, wakes);
-    expect(
-      out[2] && out[2].effectiveWake === 10,
-      `pollWakes: shared-boundary effectiveWake should be 10 (first match), got ${out[2] && out[2].effectiveWake}`,
-    ).toBeTruthy();
+    const eff = (out: ReturnType<typeof computePollWakes>) => out.map((m) => (m ? m.effectiveWake : null));
+    expect(eff(computePollWakes(polls, wakes))).toEqual([null, 10, null]);
 
-    // Zero-width poll chain all touching t=10: lowest-index match is poll0.
+    // Zero-width poll chain all touching t=10: both polls starting at 10 are
+    // explained by it (neither starts strictly before the other), measured
+    // from the earliest boundary rather than bumped to a later poll's end.
     const chain = [
       { start: 0, end: 10 },
       { start: 10, end: 10 },
       { start: 10, end: 20 },
       { start: 30, end: 40 },
     ];
-    const cout = computePollWakes(chain, wakes);
-    expect(
-      cout[3] && cout[3].effectiveWake === 10,
-      `pollWakes: boundary-chain effectiveWake should be 10, got ${cout[3] && cout[3].effectiveWake}`,
-    ).toBeTruthy();
+    expect(eff(computePollWakes(chain, wakes))).toEqual([null, 10, 10, null]);
   });
 });
 

@@ -204,7 +204,7 @@ that were already alive when a partial trace began.
 
 Returns `[{wakeTime, pollTime, delay, taskId, wakerTaskId, worker, poll}]` sorted by wakeTime. Delay is `pollStart - wakeTime`.
 
-A wake explains only the first poll of its task that starts after it. A poll
+A wake explains only the first poll of its task that starts at or after it. A poll
 whose latest wake was already followed by another poll has no observed wake of
 its own (it was lost, or sits in a file that is not loaded), so it gets no
 inferred delay rather than one spanning the earlier poll. Pass

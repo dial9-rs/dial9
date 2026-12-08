@@ -1,5 +1,5 @@
 // Wake->poll pairing on a synthetic file sealed incomplete: a wake explains only
-// the first poll of its task that starts after it, and no readiness is inferred
+// the first poll of its task that starts at or after it, and no readiness is inferred
 // outside the span in which every worker's events are present. The fat core
 // (trace_analysis.js) and the columnar store must agree.
 
@@ -175,6 +175,67 @@ describe("computePollWakes", () => {
   it("lets only a strictly earlier poll consume the wake, like computeSchedulingDelays", () => {
     const dup = [205, 205].map((s) => ({ start: s * US, end: (s + 10) * US }));
     expect(computePollWakes(dup, wakes as never).map((m) => (m ? m.effectiveWake / US : null))).toEqual([200, 200]);
+  });
+});
+
+describe("a wake at exactly a poll's start", () => {
+  // Task 5: wake +200, polls at +200 and +400. The +200 poll is the first at or
+  // after the wake, so it consumes it; the +400 poll has no wake of its own.
+  const TIE: TraceEvent[] = [
+    wake(5, 200),
+    ...poll(0, 5, 200),
+    ...poll(0, 5, 400),
+    ...poll(1, 2, 100),
+    ...poll(1, 2, 500),
+  ].sort((a, b) => a.timestamp - b.timestamp);
+
+  it("is consumed by that poll (fat and columnar)", () => {
+    const r = buildWorkerSpans(TIE, WORKERS, 600 * US);
+    const fat = computeSchedulingDelays(r.workerSpans, WORKERS, r.wakesByTask).filter((d) => d.taskId === 5);
+    // Before the fix the +400 poll reported 190us from the +200 wake.
+    expect(fat).toEqual([]);
+    const store = ColumnarWorkerSpans.fromWorkerSpans(r.workerSpans as never);
+    const col = [...store.schedulingDelays(WORKERS, WakeIndex.fromRecords(r.wakesByTask))].filter((d) => d.taskId === 5);
+    expect(col).toEqual([]);
+  });
+
+  it("is not handed to a later poll by computePollWakes", () => {
+    const polls = [200, 400].map((s) => ({ start: s * US, end: (s + 10) * US }));
+    const wakes = [{ timestamp: 200 * US, wakerTaskId: 1 }];
+    expect(computePollWakes(polls, wakes as never).map((m) => (m ? m.effectiveWake / US : null))).toEqual([200, null]);
+  });
+});
+
+describe("a measured delay on the first visible poll", () => {
+  // Task 11 is spawned at +50us, before the window, and its first visible poll
+  // at +300us carries a Tokio-measured 40us scheduling delay. spawn-delay
+  // cannot list it (the spawn is outside the window), so wake-delay must.
+  const MEASURED: TraceEvent[] = [
+    ...EVENTS,
+    { eventType: EVENT_TYPES.PollStart, timestamp: 300 * US, workerId: 0, taskId: 11, spawnLocId: null, spawnLoc: null, localQueue: 0, schedulingDelay: 40 * US } as unknown as TraceEvent,
+    { eventType: EVENT_TYPES.PollEnd, timestamp: 310 * US, workerId: 0 } as unknown as TraceEvent,
+  ].sort((a, b) => a.timestamp - b.timestamp);
+  const spawns = new Map([...SPAWNS, [11, 50 * US]]);
+
+  const listed = (completeWindow: typeof WINDOW | null) => {
+    const r = buildWorkerSpans(MEASURED, WORKERS, 2010 * US);
+    const sd = computeSchedulingDelays(r.workerSpans, WORKERS, r.wakesByTask, { completeWindow });
+    const opts = { taskSpawnTimes: spawns, spawnDelayThresholdUs: 1, completeWindow };
+    const fat = (type: "wake-delay" | "spawn-delay") =>
+      filterPointsOfInterest(type, r.workerSpans, WORKERS, sd, opts).filter((p) => p.span.taskId === 11).length;
+    const store = ColumnarWorkerSpans.fromWorkerSpans(r.workerSpans as never);
+    const colSd = store.schedulingDelays(WORKERS, WakeIndex.fromRecords(r.wakesByTask), completeWindow);
+    const col = (type: "wake-delay" | "spawn-delay") =>
+      store.pointsOfInterest(type, WORKERS, colSd as never, opts).filter((p) => p.span.taskId === 11).length;
+    return { wake: [fat("wake-delay"), col("wake-delay")], spawn: [fat("spawn-delay"), col("spawn-delay")] };
+  };
+
+  it("is listed once, as a spawn delay, on a complete trace", () => {
+    expect(listed(null)).toEqual({ wake: [0, 0], spawn: [1, 1] });
+  });
+
+  it("is still listed, as a wake delay, when the spawn is outside the window", () => {
+    expect(listed(WINDOW)).toEqual({ wake: [1, 1], spawn: [0, 0] });
   });
 });
 

@@ -770,7 +770,10 @@ export function buildTaskDetailRenderModel(
 
     const hasDump = gapDumps.length > 0;
     const dur = (nextReadyTs !== null ? nextReadyTs : gapEnd) - gapStart;
-    const incomplete = !inCompleteWindow(data.completeWindow, gapStart, gapEnd);
+    // A Tokio-measured delay on the next poll needs no other event.
+    const incomplete =
+      nextPoll.schedulingDelay == null &&
+      !inCompleteWindow(data.completeWindow, gapStart, gapEnd);
     idleBands.push({
       x1,
       x2: x1 + w,

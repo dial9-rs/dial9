@@ -36,12 +36,13 @@ interface DirParseOpts {
   onParseProgress?: (p: unknown) => void;
 }
 
-const { parseTrace, EVENT_TYPES } = require("../../trace_parser.js") as {
+const { parseTrace, EVENT_TYPES, deriveCompleteWindow } = require("../../trace_parser.js") as {
   parseTrace: (
     input: string | Buffer,
     opts?: DirParseOpts,
   ) => AsyncIterable<ParsedTraceLoose> & Promise<ParsedTraceLoose>;
   EVENT_TYPES: Record<string, number>;
+  deriveCompleteWindow: (events: unknown[], ragged: boolean) => { start: number; end: number } | null;
 };
 
 const { buildWorkerSpans, attachCpuSamples, computeSchedulingDelays } =
@@ -234,6 +235,35 @@ describe("directory parsing", { timeout: 120_000 }, () => {
       for (const k of caps) {
         expect(legacy[k], `backfill: ${k} re-derived`).toBe(cold[k]);
       }
+    } finally {
+      cleanup(dir);
+    }
+  });
+
+  // ── The complete window survives the cache, and old caches re-derive it ──
+  it("cached complete window", async () => {
+    const dir = setupDir(1);
+    try {
+      const cold = await first(demoPath);
+      const warm = await first(dir);
+      expect(warm.completeWindow, "cache: completeWindow preserved").toEqual(cold.completeWindow);
+
+      // A cache file written before the complete window existed.
+      const cacheDir = path.join(dir, ".d9-cache");
+      const cp = path.join(cacheDir, fs.readdirSync(cacheDir)[0]!);
+      const rewrite = (edit: (d: Record<string, unknown>) => void) => {
+        const lines = fs.readFileSync(cp, "utf8").split("\n");
+        const meta = JSON.parse(lines[0]!) as { d: Record<string, unknown> };
+        edit(meta.d);
+        lines[0] = JSON.stringify(meta);
+        fs.writeFileSync(cp, lines.join("\n"));
+      };
+      rewrite((d) => delete d.completeWindow);
+      expect((await first(dir)).completeWindow, "backfill: complete file").toBeNull();
+      rewrite((d) => (d.incompleteFiles = 1));
+      expect((await first(dir)).completeWindow, "backfill: flagged file").toEqual(
+        deriveCompleteWindow(cold.events, true),
+      );
     } finally {
       cleanup(dir);
     }

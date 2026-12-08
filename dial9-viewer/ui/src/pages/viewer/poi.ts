@@ -821,8 +821,10 @@ export function incompleteNoteFor(
   if (start > end) {
     return `${what} are not inferred: the trace is incomplete, and no span has every worker's events.`;
   }
-  const headOpen = start === -Number.MAX_VALUE;
+  // A bound at or before the first event clips nothing in view.
+  const headOpen = start <= minTs;
   const tailOpen = end === Number.MAX_VALUE;
+  if (headOpen && tailOpen) return null;
   const span = headOpen
     ? `before ${relTimeLabel(end, minTs)}`
     : tailOpen

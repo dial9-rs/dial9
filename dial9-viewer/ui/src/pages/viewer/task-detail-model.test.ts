@@ -490,6 +490,15 @@ describe("task detail on a trace sealed incomplete", () => {
     expect(idle[1]).toMatch(/^Unknown — .* the trace is incomplete; a wake or poll of this task may be missing/);
   });
 
+  it("does not hatch a gap whose next poll has a measured delay", () => {
+    const data = detailData({
+      polls: [poll(200, 250, 1), { ...poll(900, 950, 1), schedulingDelay: 100 }],
+      completeWindow,
+    });
+    const m = buildTaskDetailRenderModel({ data, viewStart: 0, viewEnd: 1000, drawW: 1000 });
+    expect(m.idleBands.map((b) => [b.x1, b.x2, b.incomplete])).toEqual([[250, 800, false]]);
+  });
+
   it("draws no spawn delay when the spawn precedes the window", () => {
     const data = detailData({ polls: [poll(300, 350, 1)], spawnTs: 50, completeWindow });
     const m = buildTaskDetailRenderModel({ data, viewStart: 0, viewEnd: 1000, drawW: 1000 });

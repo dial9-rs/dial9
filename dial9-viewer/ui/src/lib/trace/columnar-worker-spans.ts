@@ -679,7 +679,9 @@ export class ColumnarWorkerSpans {
           slot !== undefined &&
           csr.start[csr.off[slot]!] === sd.pollTime &&
           spawnTs !== undefined &&
-          spawnTs < sd.pollTime
+          spawnTs < sd.pollTime &&
+          // spawn-delay lists this poll only inside the complete window.
+          inCompleteWindow(opts.completeWindow, spawnTs, sd.pollTime)
         ) {
           continue;
         }
@@ -1139,10 +1141,12 @@ export class ColumnarWorkerSpans {
             const pmid = (plo + phi) >> 1;
             if (pStart[pmid]! <= wakeTs) { pbest = pmid; plo = pmid + 1; } else phi = pmid - 1;
           }
-          // The wake belongs to the first poll starting after it. Another poll
-          // of the task in between already consumed it.
-          const next = pbest >= 0 ? pbest + 1 : off[s]!;
-          if (next < off[s + 1]! && pStart[next]! < sStart) continue;
+          // The wake belongs to the first poll starting at or after it.
+          // Another poll of the task in between already consumed it.
+          let q = pbest >= 0 ? pbest : off[s]! - 1;
+          while (q >= off[s]! && pStart[q]! === wakeTs) q--;
+          const consumer = q + 1;
+          if (consumer < off[s + 1]! && pStart[consumer]! < sStart) continue;
           if (pbest >= 0 && pStart[pbest]! < sStart && wakeTs <= pEnd[pbest]!) {
             effectiveWake = pEnd[pbest]!;
           }

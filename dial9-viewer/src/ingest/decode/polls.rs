@@ -524,7 +524,10 @@ impl PollTimeline {
                 .is_some_and(|ready| !window.contains(ready.timestamp, poll.start))
             {
                 poll.readiness = None;
-                dropped += 1;
+                // A measured delay wins over readiness, so nothing was lost.
+                if poll.scheduling_delay_ns.is_none() {
+                    dropped += 1;
+                }
             }
         }
         dropped
@@ -863,6 +866,38 @@ mod tests {
             .map(|poll| poll.scheduling_delay_ns)
             .collect();
         assert_eq!(delays, [None, Some(20)]);
+    }
+
+    #[test]
+    fn a_measured_delay_outside_the_window_is_kept_and_not_counted_as_dropped() {
+        // The spawn at 200 is before worker 1's first event, but Tokio measured
+        // the first poll's delay directly, so nothing depends on missing events.
+        let events = [
+            TraceEvent::PollStart(start_on(0, 100, 1)),
+            TraceEvent::PollEnd(end_on(0, 110)),
+            TraceEvent::TaskSpawn(TaskSpawn {
+                timestamp_ns: 200,
+                task_id: 7,
+                instrumented: None,
+            }),
+            TraceEvent::PollStart(PollStart {
+                scheduling_delay_ns: Some(15),
+                ..start_on(1, 300, 7)
+            }),
+            TraceEvent::PollEnd(end_on(1, 310)),
+            TraceEvent::PollStart(start_on(0, 900, 1)),
+            TraceEvent::PollEnd(end_on(0, 910)),
+        ];
+        let window = CompleteWindow::of(&events, None).unwrap();
+        let mut timeline = PollTimeline::reconstruct(&events);
+        assert_eq!(timeline.drop_readiness_outside(window), 0);
+        let delays: Vec<_> = timeline
+            .resolved(None, "host", "service", "date")
+            .into_iter()
+            .filter(|poll| poll.task_id == 7)
+            .map(|poll| poll.scheduling_delay_ns)
+            .collect();
+        assert_eq!(delays, [Some(15)]);
     }
 
     #[test]

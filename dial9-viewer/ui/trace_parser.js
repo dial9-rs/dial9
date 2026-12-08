@@ -2330,6 +2330,19 @@
         }
         raw.events = events;
         raw.cpuSamples = cpuSamples;
+        // Cache files written before the seal counters or the complete
+        // window. Without the cached edge flags, treat both edges as ragged
+        // when anything was flagged, as `parseTrace` does for one file.
+        if (raw.sealedFiles === undefined) {
+            raw.sealedFiles = 0;
+            raw.incompleteFiles = 0;
+        }
+        if (raw.completeWindow === undefined) {
+            raw.completeWindow = deriveCompleteWindow(
+                events,
+                raw.incompleteFiles > 0 || !!raw.truncated,
+            );
+        }
         if (!raw.segmentMetadata) raw.segmentMetadata = new Map();
         if (!raw.runtimeMetrics) raw.runtimeMetrics = [];
         if (!raw.legacyActiveTaskSamples) raw.legacyActiveTaskSamples = [];
