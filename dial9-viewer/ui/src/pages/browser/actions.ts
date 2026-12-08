@@ -10,7 +10,6 @@ import {
   segmentsOverlapping,
   totalBytes,
 } from "../../lib/canvas/heatmap.js";
-import { parseKey } from "../../lib/trace/keys.js";
 import { Dial9Creds } from "../../lib/trace/creds.js";
 import {
   isLiteralConfigured,
@@ -44,10 +43,10 @@ import {
 import type { Preset } from "../../lib/canvas/diff-presets.js";
 import { createDiffActions } from "./diff-actions.js";
 import type { BrowserEls } from "./dom.js";
-import { dateToPickerStr, epochSeconds, pickerToDate, xToTime } from "./format.js";
+import { dateToPickerStr, pickerToDate, xToTime } from "./format.js";
 import { createOpenLinks } from "./open-links.js";
 import { sortRawRows, toRawRows } from "./raw-rows.js";
-import { computeExtent, filterHostRows, toRows, toSegments } from "./segments.js";
+import { computeExtent, filterHostRows, toRows, windowSegments } from "./segments.js";
 import type {
   BrowseObject,
   BrowserStore,
@@ -401,18 +400,11 @@ export function createActions(store: BrowserStore, els: BrowserEls): BrowserActi
       }
       const result = (await resp.json()) as BrowseResponse;
       if (generation !== browseGeneration) return;
-      let allObjects: BrowseObject[] = result.objects || [];
-
-      // The server lists whole time buckets, so the first/last bucket can
-      // include objects just outside the requested window. Trim to the
-      // actual range.
-      allObjects = allObjects.filter((obj) => {
-        const p = parseKey(obj.key);
-        if (!p.epoch) return true; // keep if we can't parse
-        // Include if segment overlaps the range (last_modified as end proxy).
-        // epochSeconds handles both numeric-epoch (local dir) and ISO-8601 (S3).
-        const end = epochSeconds(obj.last_modified) || p.epoch;
-        return p.epoch <= toEpoch && end >= fromEpoch;
+      // The server lists whole time buckets, so trim to the actual range
+      // while building the segments (one key parse per object).
+      const { segments, kept } = windowSegments(result.objects || [], {
+        from: fromEpoch,
+        to: toEpoch,
       });
 
       // Surface a capped result so it's never mistaken for missing data.
@@ -423,7 +415,6 @@ export function createActions(store: BrowserStore, els: BrowserEls): BrowserActi
           : null,
       });
 
-      const segments = toSegments(allObjects);
       const allRows = toRows(segments);
       const hostCount = new Set(
         segments.map((segment) => segment.host).filter((host) => host !== ""),
@@ -443,7 +434,7 @@ export function createActions(store: BrowserStore, els: BrowserEls): BrowserActi
         unfocusedRows: null,
       });
 
-      if (allObjects.length === 0) {
+      if (kept === 0) {
         store.update("browse", {
           status: { ...store.getState().browse.status, kind: "normal" },
           heatmapVisible: false,

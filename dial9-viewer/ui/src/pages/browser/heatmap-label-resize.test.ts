@@ -27,3 +27,10 @@ describe("contentFitLabelWidth", () => {
     expect(contentFitLabelWidth([1_000], 2_000)).toBe(MAX_LABEL_WIDTH);
   });
 });
+
+describe("contentFitLabelWidth for many hosts", () => {
+  it("handles more labels than an engine accepts as call arguments", () => {
+    const widths = Array.from({ length: 500_000 }, (_, i) => (i === 499_999 ? 300 : 100));
+    expect(contentFitLabelWidth(widths, 2_000)).toBe(316);
+  });
+});

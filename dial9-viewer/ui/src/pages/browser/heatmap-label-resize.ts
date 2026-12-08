@@ -20,7 +20,10 @@ export function contentFitLabelWidth(
   labelTextWidths: readonly number[],
   availableWidth: number,
 ): number {
-  const widest = Math.max(0, ...labelTextWidths);
+  // A loop, not spread arguments: a dense browse has more hosts than an
+  // engine accepts as call arguments.
+  let widest = 0;
+  for (const width of labelTextWidths) if (width > widest) widest = width;
   return clampLabelWidth(widest + LABEL_HORIZONTAL_PADDING, availableWidth);
 }
 
