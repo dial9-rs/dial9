@@ -15,19 +15,19 @@ default = []
 s3 = ["dep:aws-config", "dep:aws-sdk-s3", "dep:dial9-destinations-s3"]
 
 [dependencies]
-bon = "3"
+bon = { workspace = true }
 dial9-core = { workspace = true }
 dial9-destinations-s3 = { workspace = true, optional = true }
-bytes = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-sha2 = "0.10"
+bytes = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
 tokio = { version = "1", default-features = false, features = ["sync", "time", "rt-multi-thread", "net", "macros"] }
-tokio-util = "0.7"
+tokio-util = { workspace = true }
 tracing = "0.1"
-ulid = "1"
+ulid = { workspace = true }
 
-aws-sdk-s3 = { version = "1.145", optional = true, default-features = false, features = ["behavior-version-latest", "sigv4a", "rt-tokio", "default-https-client"] }
+aws-sdk-s3 = { workspace = true, optional = true, features = ["behavior-version-latest", "sigv4a", "rt-tokio", "default-https-client"] }
 aws-config = { version = "1", optional = true, features = ["behavior-version-latest"] }
 
 [dev-dependencies]
@@ -35,11 +35,11 @@ dial9 = { path = "../dial9", default-features = false, features = ["tokio"] }
 dial9-tokio-telemetry = { workspace = true, features = ["_shuttle"] }
 aws-config = { version = "1", features = ["behavior-version-latest"] }
 aws-smithy-runtime-api = { version = "1", features = ["client"] }
-aws-smithy-types = "1"
+aws-smithy-types = { workspace = true }
 dial9-core = { workspace = true, features = ["_shuttle"] }
 tokio = { version = "1", features = ["macros", "test-util", "rt-multi-thread"] }
 rstest = "0.26"
-shuttle = "0.9.1"
+shuttle = { workspace = true }
 
 [lints.rust]
 unsafe_code = "forbid"

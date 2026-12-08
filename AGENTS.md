@@ -235,6 +235,32 @@ Failing to update it will cause the viewer to fail when loading the demo.
   target each dependent PR at the preceding branch, keep every layer independently
   buildable, and rebase or retarget the remaining stack as lower layers merge.
 
+### Shared third-party dependencies
+
+Prefer one version in `[workspace.dependencies]` and `workspace = true` in
+members over duplicating dependency versions across crates.
+
+Root `Cargo.toml`:
+
+```toml
+[workspace.dependencies]
+serde = "1"
+```
+
+Member `Cargo.toml`:
+
+```toml
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+```
+
+- Keep crate-specific features, optionality, and target conditions in members.
+- Avoid different versions where practical. Keep separate requirements only
+  for concrete compatibility needs, and explain the constraint.
+- Preserve minimum versions and default-feature behavior during consolidation.
+  Review upgrades and incompatible version unification as separate changes.
+- Preserve the internal-crate publication rules below.
+
 ### Adding a publishable workspace crate
 
 Before merging a new crate:

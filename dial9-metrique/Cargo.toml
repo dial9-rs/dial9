@@ -33,8 +33,8 @@ dial9-tokio-telemetry = { path = "../dial9-tokio-telemetry" }
 dial9-trace-format = { workspace = true, features = ["serde-deserialize"] }
 criterion = { version = "0.7", default-features = false }
 metrique-writer = { version = "0.1.25", features = ["test-util"] }
-serde = { version = "1", features = ["derive"] }
-tempfile = "3"
+serde = { workspace = true, features = ["derive"] }
+tempfile = { workspace = true }
 tokio = { version = "1.51.0", features = ["rt", "rt-multi-thread", "macros"] }
 
 [[bench]]

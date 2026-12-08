@@ -10,11 +10,11 @@ description = "Derive macro for dial9-trace-format TraceEvent trait"
 proc-macro = true
 
 [dependencies]
-syn = { version = "2", features = ["full"] }
+syn = { workspace = true, features = ["full"] }
 proc-macro-crate = "3"
-quote = "1"
-proc-macro2 = "1"
+quote = { workspace = true }
+proc-macro2 = { workspace = true }
 
 [dev-dependencies]
-insta = "1"
-prettyplease = "0.2"
+insta = { workspace = true }
+prettyplease = { workspace = true }

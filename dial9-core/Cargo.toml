@@ -17,25 +17,25 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(shuttle)"] }
 missing_debug_implementations = "warn"
 
 [dependencies]
-ahash = "0.8"
+ahash = { workspace = true }
 arc-swap = "1"
-bon = "3"
-bytes = "1"
-crossbeam-queue = "0.3"
-ulid = "1"
+bon = { workspace = true }
+bytes = { workspace = true }
+crossbeam-queue = { workspace = true }
+ulid = { workspace = true }
 dial9-trace-format = { workspace = true }
 libc = { workspace = true }
 rustix = { workspace = true }
 tokio = { version = "1", features = ["sync"], default-features = false }
-tokio-util = { version = "0.7", optional = true }
+tokio-util = { workspace = true, optional = true }
 futures-util = { version = "0.3", default-features = false, features = [
     "alloc",
     "std",
 ], optional = true }
-flate2 = { version = "1", optional = true }
+flate2 = { workspace = true, optional = true }
 metrique = "0.1.28"
-metrique-timesource = "0.1"
-shuttle = { version = "0.9.1", optional = true }
+metrique-timesource = { workspace = true }
+shuttle = { workspace = true, optional = true }
 shuttle-tokio-impl-inner = { version = "0.1.0", default-features = false, features = [
     "macros",
 ], optional = true }
@@ -44,15 +44,15 @@ tracing = "0.1.44"
 [dev-dependencies]
 assert2 = { workspace = true }
 dial9-trace-format = { workspace = true, features = ["serde-deserialize"] }
-metrique-timesource = { version = "0.1", features = [
+metrique-timesource = { workspace = true, features = [
     "custom-timesource",
     "tokio",
     "test-util",
 ] }
 metrique-writer = { version = "0.1", features = ["test-util"] }
-proptest = "1"
-serde = { version = "1", features = ["derive"] }
-tempfile = "3"
+proptest = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+tempfile = { workspace = true }
 tokio = { version = "1.51.0", features = [
     "rt",
     "rt-multi-thread",
