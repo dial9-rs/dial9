@@ -169,8 +169,13 @@ pub(crate) fn decode_samples_with_stats(
     }
     tracing::info!(source_key, events = events.len(), "sorting events");
     // Sort events by timestamp for correct worker_id inference.
+    //
+    // Each recording thread flushes ~1 MiB batches already in timestamp
+    // order, so almost every event arrives in a long sorted run (CPU samples,
+    // drained by the flush thread, are the exception). A stable sort merges
+    // those runs instead of partitioning every event again.
     let t_sort = Instant::now();
-    events.sort_unstable_by_key(|e| e.timestamp_ns());
+    events.sort_by_key(|e| e.timestamp_ns());
 
     // Pre-sort symbol entries by inline depth.
     for entries in addr_to_keys.values_mut() {
