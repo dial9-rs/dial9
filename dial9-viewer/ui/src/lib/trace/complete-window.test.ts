@@ -16,6 +16,8 @@ import {
 } from "./index.js";
 import { ColumnarWorkerSpans } from "./columnar-worker-spans.js";
 import { WakeIndex } from "./wake-index.js";
+import { ColumnarEvents } from "./columnar-events.js";
+import { buildWorkerSpansColumnarStore } from "./worker-spans-columnar.js";
 import type { TraceEvent } from "../../../trace_parser.js";
 
 const US = 1_000;
@@ -129,6 +131,16 @@ describe("deriveCompleteWindow", () => {
       expect(deriveCompleteWindow(EVENTS, false, null, [[0, 1, 2]])).toBeNull();
     });
 
+    it("counts a worker seen before a time filter as present", () => {
+      // Under Set Range, worker 1 may simply be parked through the range.
+      const streams = new Map<number, [number, number]>([
+        [0, [100 * US, 2010 * US]],
+        [1, [100 * US, 3000 * US]],
+      ]);
+      const w = deriveCompleteWindow(onlyW0, { head: false, tail: true }, null, [[0, 1]], streams)!;
+      expect(w.end).toBe(2010 * US);
+    });
+
     it("ignores a listed runtime with no worker here, like a dropped one the writer still lists", () => {
       // Its tasks are polled only by its own workers, so none of them is here.
       const tail = { head: false, tail: true };
@@ -233,6 +245,33 @@ describe("a poll closed without its own PollEnd", () => {
     expect(col.filter((d) => d.taskId === 7)).toEqual([]);
     expect(computePollWakes(polls7, r.wakesByTask[7])).toEqual([null, null]);
   });
+
+  it("keeps a poll whose PollEnd and park were lost, so its wake is not reused", () => {
+    // Task 7 is woken at +100us and polled on w0 at +105us; w0's PollEnd and
+    // park are lost (an Unpark at +500us proves it was parked). Its next poll,
+    // at +1000us on w1, has no wake of its own: 900us would be reported.
+    const unpark = (workerId: number, atUs: number) =>
+      ({ eventType: EVENT_TYPES.WorkerUnpark, timestamp: atUs * US, workerId, cpuTime: 0, schedWait: 0, localQueue: 0 }) as unknown as TraceEvent;
+    const LOST: TraceEvent[] = [
+      wake(7, 100),
+      start(0, 7, 105),
+      unpark(0, 500),
+      ...poll(1, 7, 1000),
+    ].sort((a, b) => a.timestamp - b.timestamp);
+    const r = buildWorkerSpans(LOST, WORKERS, 1010 * US);
+    expect(r.workerSpans[0]!.polls.map((p) => [p.start / US, p.end / US, !!p.openEnded])).toEqual([[105, 105, true]]);
+    // The wake explains the lost poll (5us), not the one at +1000us.
+    const row = (d: { pollTime: number; delay: number }) => [d.pollTime / US, d.delay / US];
+    expect(computeSchedulingDelays(r.workerSpans, WORKERS, r.wakesByTask).map(row)).toEqual([[105, 5]]);
+    const store = ColumnarWorkerSpans.fromWorkerSpans(r.workerSpans as never);
+    expect([...store.schedulingDelays(WORKERS, WakeIndex.fromRecords(r.wakesByTask))].map(row)).toEqual([[105, 5]]);
+    // The columnar builder reconstructs the same zero-length poll from raw events.
+    const events = new ColumnarEvents();
+    for (const e of LOST) events.push(e as never);
+    const direct = buildWorkerSpansColumnarStore(events as never, WORKERS, 1010 * US, undefined);
+    expect(direct.store.pollAt(0, 0)).toMatchObject({ start: 105 * US, end: 105 * US, openEnded: true });
+    expect([...direct.store.schedulingDelays(WORKERS, direct.wakeIndex)].map(row)).toEqual([[105, 5]]);
+  });
 });
 
 describe("a trace cut mid-frame", () => {
@@ -282,6 +321,17 @@ describe("a trace cut mid-frame", () => {
     // The fixture has tasks spawned before the range and polled inside it.
     expect(spawnPoints(null).some((p) => p.time < startTime)).toBe(true);
     expect(spawnPoints(ranged.completeWindow).every((p) => p.time >= startTime)).toBe(true);
+  });
+
+  it("keeps the load's ragged tail under Set Range, not the range's", async () => {
+    // The range's own last events are not an edge of the load.
+    const full = await parseOne(cut);
+    const span = full.maxTs! - full.minTs!;
+    const startTime = full.minTs! + span * 0.4;
+    const endTime = full.minTs! + span * 0.41;
+    const ranged = await parseOne(cut, { startTime, endTime });
+    expect(full.completeWindow!.end).toBeGreaterThan(endTime);
+    expect(ranged.completeWindow).toMatchObject({ start: startTime, end: full.completeWindow!.end });
   });
 
   it("has the same ragged tail when streamed", async () => {

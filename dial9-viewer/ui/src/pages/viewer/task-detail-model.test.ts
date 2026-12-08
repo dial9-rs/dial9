@@ -293,7 +293,7 @@ function detailData(o: {
   spawnTs?: number | null;
   terminateTs?: number | null;
   taskDumps?: TaskDump[];
-  completeWindow?: { start: number; end: number } | null;
+  completeWindow?: { start: number; end: number; cutPollEnds?: number[] } | null;
 }): TaskDetailData {
   const hasTerminate = o.terminateTs != null;
   return {
@@ -501,6 +501,16 @@ describe("task detail on a trace sealed incomplete", () => {
     const m = buildTaskDetailRenderModel({ data: withDump, viewStart: 0, viewEnd: 1000, drawW: 1000 });
     expect(m.idleBands.map((b) => [b.incomplete, b.hasDump])).toEqual([[true, true]]);
     expect(m.hitRegions.find((r) => r.type === "idle")!.detail).toMatch(/\(click for async stack trace\)$/);
+  });
+
+  it("does not hatch a gap that only crosses a cut poll's end", () => {
+    // A complete load whose worker was mid-poll at its start: no edge is ragged.
+    const data = detailData({
+      polls: [poll(200, 250, 1), poll(900, 950, 1)],
+      completeWindow: { start: -Number.MAX_VALUE, end: Number.MAX_VALUE, cutPollEnds: [600] },
+    });
+    const m = buildTaskDetailRenderModel({ data, viewStart: 0, viewEnd: 1000, drawW: 1000 });
+    expect(m.idleBands.map((b) => [b.x1, b.x2, b.incomplete])).toEqual([[250, 900, false]]);
   });
 
   it("does not hatch a gap whose next poll has a measured delay", () => {

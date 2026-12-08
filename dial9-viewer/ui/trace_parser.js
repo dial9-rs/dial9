@@ -765,6 +765,10 @@
             stableTidToWorker: new Map(),
             ambiguousTids: new Set(),
             runtimeWorkers: new Map(), // runtime name → [workerId, ...]
+            // Under a time filter: each worker's first and last per-worker
+            // event before the filter, so the complete window describes the
+            // load's edges rather than the range's.
+            workerStreams: new Map(), // workerId → [first ts, last ts]
             segmentMetadata: new Map(), // latest segment metadata key → value
             // Sealed files seen, and how many reported losing or inheriting
             // events.
@@ -1196,6 +1200,25 @@
 
         const capped = state.events.length >= state.maxEvents;
         if (capped && !UNCAPPED_FRAMES.has(frame.name)) return;
+
+        if (
+            state.hasTimeFilter &&
+            ts != null &&
+            (frame.name === "PollStartEvent" ||
+                frame.name === "PollEndEvent" ||
+                frame.name === "WorkerParkEvent" ||
+                frame.name === "WorkerUnparkEvent")
+        ) {
+            const worker = num(v.worker_id);
+            if (worker < 254) {
+                const bounds = state.workerStreams.get(worker);
+                if (bounds === undefined) state.workerStreams.set(worker, [ts, ts]);
+                else {
+                    if (ts < bounds[0]) bounds[0] = ts;
+                    if (ts > bounds[1]) bounds[1] = ts;
+                }
+            }
+        }
 
         const schema = dec.schemas.get(frame.typeId);
         const singleEventLayout =
@@ -1749,8 +1772,12 @@
      * @param {boolean|{head: boolean, tail: boolean}} ragged  `true` for both edges
      * @param {number|null} [openTs]
      * @param {Iterable<ArrayLike<number>>|null} [runtimeWorkers]  e.g. `ParsedTrace.runtimeWorkers.values()`
+     * @param {Map<number, [number, number]>|null} [workerStreams]  each
+     *   worker's first and last event before a time filter; when given, the
+     *   edges and the runtime check use it, and only the cut polls come from
+     *   `events`.
      */
-    function deriveCompleteWindow(events, ragged, openTs, runtimeWorkers) {
+    function deriveCompleteWindow(events, ragged, openTs, runtimeWorkers, workerStreams) {
         const head = typeof ragged === "object" ? !!ragged.head : !!ragged;
         const tail = typeof ragged === "object" ? !!ragged.tail : !!ragged;
         const first = new Map();
@@ -1788,6 +1815,14 @@
         const cutPollEnds = [...new Set([...midPoll].map((worker) => first.get(worker)))].sort(
             (a, b) => a - b,
         );
+        if (workerStreams != null && workerStreams.size > 0) {
+            first.clear();
+            last.clear();
+            for (const [worker, [f, l]] of workerStreams) {
+                first.set(worker, f);
+                last.set(worker, l);
+            }
+        }
         if (!head && !tail && cutPollEnds.length === 0) return null;
         let unseen = false;
         for (const ids of runtimeWorkers ?? []) {
@@ -1981,6 +2016,7 @@
             },
             state.firstClockSyncTs,
             runtimeWorkers.values(),
+            hasTimeFilter ? state.workerStreams : null,
         );
         // Set Range drops runtime events before `startTime` but keeps spawns
         // (an uncapped frame), so a spawn before the range lost its first

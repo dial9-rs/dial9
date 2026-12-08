@@ -604,11 +604,27 @@
         } else if (e.eventType === EVENT_TYPES.WorkerUnpark) {
           // An unpark with a poll still open means the poll's PollEnd AND the
           // park that would have bounded it were both lost. The worker sat
-          // parked meanwhile, so the poll was not running: drop it rather than
-          // draw a bar over the park. Same reasoning as the trace-end discard
-          // below (#194) - `openPark[w]` is necessarily null here, because a
-          // park event would already have closed the poll above.
+          // parked meanwhile, so the poll was not running: do not draw a bar
+          // over the park (#194) - `openPark[w]` is necessarily null here,
+          // because a park event would already have closed the poll above.
+          // Keep it as a zero-length open-ended poll, though: it consumed the
+          // task's earlier wake, and its true end is unknown, so neither that
+          // wake nor a later one may be handed to the task's next poll.
           if (openPoll[w] != null) {
+            const meta = openPollMeta[w] || {
+              taskId: 0,
+              spawnLocId: 0,
+              spawnLoc: null,
+            };
+            workerSpans[w].polls.push({
+              start: openPoll[w],
+              end: openPoll[w],
+              taskId: meta.taskId,
+              spawnLocId: meta.spawnLocId,
+              spawnLoc: meta.spawnLoc,
+              schedulingDelay: meta.schedulingDelay,
+              openEnded: true,
+            });
             openPoll[w] = null;
             openPollMeta[w] = null;
           }

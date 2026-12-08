@@ -631,6 +631,9 @@ declare module "*/trace_parser.js" {
         },
     ragged: boolean | { head: boolean; tail: boolean },
     openTs?: number | null,
-    runtimeWorkers?: Iterable<ArrayLike<number>> | null
+    runtimeWorkers?: Iterable<ArrayLike<number>> | null,
+    /** Each worker's [first, last] event before a time filter: the edges and
+     *  the runtime check use it; cut polls still come from `events`. */
+    workerStreams?: ReadonlyMap<number, readonly [number, number]> | null
   ): CompleteWindow | null;
 }

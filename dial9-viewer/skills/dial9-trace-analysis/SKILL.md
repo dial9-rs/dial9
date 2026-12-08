@@ -216,7 +216,8 @@ worker's events are present, and inferred delays outside it are dropped because
 the wake or poll that would contradict them may be in another file. On any
 load, a pairing across `trace.completeWindow.cutPollEnds` (the end of a poll
 whose start is not loaded, which an earlier wake may have landed in) is dropped
-too, as is one following a poll closed without its own PollEnd. Direct
+too, as is one following a poll closed without its own PollEnd (one left
+open at a worker unpark is kept as a zero-length `openEnded` poll). Direct
 Tokio measurements (`poll.schedulingDelay`) are always kept.
 
 ## filterPointsOfInterest(filterType, workerSpans, workerIds, schedDelays, opts)

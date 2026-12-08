@@ -937,11 +937,19 @@ pub(crate) fn decode_trace(data: &[u8], source_key: &str) -> anyhow::Result<Deco
                         // resolved worker ids (`RuntimeContext::metadata_entry`).
                         for (key, ids) in &meta.entries {
                             if let Some(name) = key.strip_prefix("runtime.") {
-                                let ids = ids
+                                // Digits only, and an empty list is skipped, as
+                                // in the viewer's parser.
+                                let ids: Vec<u64> = ids
                                     .split(',')
-                                    .filter_map(|id| id.trim().parse::<u64>().ok())
+                                    .map(str::trim)
+                                    .filter(|id| {
+                                        !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+                                    })
+                                    .filter_map(|id| id.parse::<u64>().ok())
                                     .collect();
-                                runtimes.insert(name.to_string(), ids);
+                                if !ids.is_empty() {
+                                    runtimes.insert(name.to_string(), ids);
+                                }
                             }
                         }
                     }

@@ -772,10 +772,10 @@ export function buildTaskDetailRenderModel(
     const dur = (nextReadyTs !== null ? nextReadyTs : gapEnd) - gapStart;
     // Hatch only a gap whose next poll has no readiness at all: a measured
     // delay needs no other event, and a kept wake pairing already passed the
-    // window check.
-    const incomplete =
-      nextReadyTs === null &&
-      !inCompleteWindow(data.completeWindow, gapStart, gapEnd);
+    // window check. Only the window's edges count: a cut poll's end inside the
+    // gap drops a pairing but does not make the trace incomplete there.
+    const bounds = data.completeWindow && { start: data.completeWindow.start, end: data.completeWindow.end };
+    const incomplete = nextReadyTs === null && !inCompleteWindow(bounds, gapStart, gapEnd);
     idleBands.push({
       x1,
       x2: x1 + w,

@@ -788,11 +788,14 @@ mod tests {
     /// runtime, so no instant has every worker in view and the 300ns pairing
     /// is dropped. Without the listing the window cannot know about it.
     /// A later entry for the same runtime replaces the earlier one, as in the
-    /// writer's merge.
+    /// writer's merge. Ids are digits only and an empty list is skipped, as in
+    /// the viewer's parser.
     #[rstest::rstest]
     #[case::listed_worker_unseen(&["0,1"], None)]
     #[case::every_listed_worker_seen(&["0"], Some(300))]
     #[case::replaced_by_a_later_entry(&["0,1", "0"], Some(300))]
+    #[case::an_empty_entry_is_skipped(&["0,1", ""], None)]
+    #[case::a_signed_id_is_not_read(&["0,+1"], Some(300))]
     fn a_listed_worker_with_no_events_leaves_no_complete_window(
         #[case] runtime_entries: &[&str],
         #[case] expected: Option<u64>,
