@@ -44,6 +44,7 @@ import {
   isColumnarLane,
   type ColumnarWorkerSpans,
 } from "../../lib/trace/columnar-worker-spans.js";
+import { inCompleteWindow, type CompleteWindow } from "../../lib/trace/complete-window.js";
 
 // ── Trace-invariant poll source (buildWorkerSpans, keyed by trace) ────────
 
@@ -150,6 +151,8 @@ export interface TaskDetailData {
   workerIdCount: number;
   /** True once the task has >= 1 poll - the track-visibility predicate. */
   hasPolls: boolean;
+  /** ParsedTrace.completeWindow: readiness outside it is not inferred. */
+  completeWindow: CompleteWindow | null;
 }
 
 /** Empty resting data (no task selected). */
@@ -169,6 +172,7 @@ export const EMPTY_TASK_DETAIL_DATA: TaskDetailData = {
   taskDumps: [],
   workerIdCount: 0,
   hasPolls: false,
+  completeWindow: null,
 };
 
 /**
@@ -234,9 +238,10 @@ export function computeTaskDetailData(
   if (polls.length < 1) return EMPTY_TASK_DETAIL_DATA;
 
   const wakes = source.wakeIndex.materializeForTask(taskId);
+  const completeWindow = trace.completeWindow ?? null;
   const rawPollWakes = polls.every((poll) => poll.schedulingDelay != null)
     ? new Array(polls.length).fill(null)
-    : computePollWakes(polls, wakes);
+    : computePollWakes(polls, wakes, { completeWindow });
   const workerIdCount = source.workerIds.length;
   const pollWakes: (PollWakeInfo | null)[] = rawPollWakes.map((pw) =>
     pw === null
@@ -278,6 +283,7 @@ export function computeTaskDetailData(
     taskDumps,
     workerIdCount,
     hasPolls: true,
+    completeWindow,
   };
 }
 
@@ -413,6 +419,12 @@ export interface IdleBand {
   dumps: readonly TaskDump[];
   /** Duration label shown only when wider than 35px. */
   showLabel: boolean;
+  /**
+   * True when the gap reaches outside the trace's complete window: some
+   * workers' events there are in a file that is not loaded, so the task may
+   * have been woken or polled during it. Drawn hatched, never as idle.
+   */
+  incomplete: boolean;
 }
 
 /** The observed task lifespan, from spawn through terminate or the visible edge. */
@@ -544,7 +556,12 @@ export function buildTaskDetailRenderModel(
   // ── Spawn->first-poll delay ──────────────────────────────────────────
   const firstPoll = polls[0]!;
   const spawnTs = data.spawnTs;
-  const hasSpawnDelay = spawnTs != null && spawnTs < firstPoll.start;
+  // The first poll in view is the task's first poll only where every worker's
+  // events are present.
+  const hasSpawnDelay =
+    spawnTs != null &&
+    spawnTs < firstPoll.start &&
+    inCompleteWindow(data.completeWindow, spawnTs, firstPoll.start);
   if (
     hasSpawnDelay &&
     firstPoll.start >= viewStart &&
@@ -753,6 +770,7 @@ export function buildTaskDetailRenderModel(
 
     const hasDump = gapDumps.length > 0;
     const dur = (nextReadyTs !== null ? nextReadyTs : gapEnd) - gapStart;
+    const incomplete = !inCompleteWindow(data.completeWindow, gapStart, gapEnd);
     idleBands.push({
       x1,
       x2: x1 + w,
@@ -760,14 +778,17 @@ export function buildTaskDetailRenderModel(
       hasDump,
       dumps: hasDump ? gapDumps : [],
       showLabel: w > 35,
+      incomplete,
     });
     hitRegions.push({
       x1,
       x2: x1 + w,
       type: "idle",
-      detail: hasDump
-        ? `Idle — waiting ${formatHumanDuration(dur)} (click for async stack trace)`
-        : `Idle — waiting ${formatHumanDuration(dur)} for waker (no wake received yet)`,
+      detail: incomplete
+        ? `Unknown — ${formatHumanDuration(dur)} where some workers' events are missing (trace incomplete here); a wake or poll of this task may be among them, so no wake delay is inferred`
+        : hasDump
+          ? `Idle — waiting ${formatHumanDuration(dur)} (click for async stack trace)`
+          : `Idle — waiting ${formatHumanDuration(dur)} for waker (no wake received yet)`,
       dumps: hasDump ? gapDumps : null,
     });
   }

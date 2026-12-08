@@ -821,14 +821,38 @@
   }
 
   /**
+   * Whether an inferred readiness-to-poll pairing lies where every worker's
+   * events are present (see trace_parser.js deriveCompleteWindow). Outside
+   * that span the wake, spawn or poll that would contradict the pairing may be
+   * in a file that is not loaded, so the pairing is not inferred.
+   * @param {{start:number,end:number}|null|undefined} completeWindow
+   * @param {number} readyTs
+   * @param {number} pollStart
+   */
+  function inCompleteWindow(completeWindow, readyTs, pollStart) {
+    return (
+      completeWindow == null ||
+      (readyTs >= completeWindow.start && pollStart <= completeWindow.end)
+    );
+  }
+
+  /**
    * Compute scheduling delays. Prefer a poll's direct measurement; otherwise
    * use the most recent wake, adjusted for mid-poll wake arrivals.
+   *
+   * A wake makes its task runnable once, so it explains only the first poll of
+   * the task that starts after it. A poll whose latest preceding wake was
+   * already followed by another poll of the task has no observed wake of its
+   * own (it was lost, or is in a file that is not loaded) and gets no inferred
+   * delay. Inferred delays outside `opts.completeWindow` are dropped too.
    * @param {Object} workerSpans - as returned by buildWorkerSpans
    * @param {number[]} workerIds
    * @param {Object} wakesByTask - as returned by buildWorkerSpans
+   * @param {{completeWindow?: {start:number,end:number}|null}} [opts]
    * @returns {Array<{wakeTime: number, pollTime: number, delay: number, taskId: number, wakerTaskId: number, worker: number, poll: Object}>}
    */
-  function computeSchedulingDelays(workerSpans, workerIds, wakesByTask) {
+  function computeSchedulingDelays(workerSpans, workerIds, wakesByTask, opts) {
+    const completeWindow = opts?.completeWindow;
     const pollsByTask = {};
     for (const w of workerIds) {
       for (const s of workerSpans[w].polls) {
@@ -893,6 +917,10 @@
                 plo = pmid + 1;
               } else phi = pmid - 1;
             }
+            // The wake belongs to the first poll starting after it. Another
+            // poll of the task in between already consumed it.
+            const next = taskPolls[pbest + 1];
+            if (next !== undefined && next.start < s.start) continue;
             if (pbest >= 0) {
               const p = taskPolls[pbest];
               // Preserve original semantics: only an earlier poll counts, and
@@ -903,6 +931,7 @@
             }
           }
           const delay = s.start - effectiveWake;
+          if (!inCompleteWindow(completeWindow, effectiveWake, s.start)) continue;
           if (delay > 0 && delay < 1e9) {
             schedDelays.push({
               wakeTime: effectiveWake,
@@ -938,11 +967,18 @@
    * per-poll linear scan over earlier polls costs for a task polled millions
    * of times. (This mirrors the binary-search fix in computeSchedulingDelays.)
    *
+   * A wake explains only the first poll that starts after it, so a poll whose
+   * latest preceding wake was already followed by an earlier poll gets null
+   * (its own wake was not observed), and so does a pairing outside
+   * `opts.completeWindow`.
+   *
    * @param {Array<{start:number,end:number}>} polls  task polls, sorted by start
    * @param {Array<{timestamp:number}>} wakes          task wakes, sorted by timestamp
+   * @param {{completeWindow?: {start:number,end:number}|null}} [opts]
    * @returns {Array<{wake:Object, effectiveWake:number}|null>} parallel to `polls`
    */
-  function computePollWakes(polls, wakes) {
+  function computePollWakes(polls, wakes, opts) {
+    const completeWindow = opts?.completeWindow;
     const result = new Array(polls.length).fill(null);
     if (!wakes || wakes.length === 0) return result;
     for (let pi = 0; pi < polls.length; pi++) {
@@ -975,11 +1011,14 @@
         if (polls[pmid].start <= wake.timestamp) { pbest = pmid; plo = pmid + 1; }
         else phi = pmid - 1;
       }
+      // An earlier poll starting after the wake already consumed it.
+      if (pbest < pi - 1) continue;
       if (pbest >= 0 && wake.timestamp <= polls[pbest].end) {
         while (pbest > 0 && polls[pbest - 1].end >= wake.timestamp) pbest--;
         effectiveWake = polls[pbest].end;
       }
       const delay = s.start - effectiveWake;
+      if (!inCompleteWindow(completeWindow, effectiveWake, s.start)) continue;
       if (delay >= 0 && delay < 1e9) result[pi] = { wake, effectiveWake };
     }
     return result;
@@ -1023,7 +1062,7 @@
    * @param {Object} workerSpans
    * @param {number[]} workerIds
    * @param {Array} schedDelays - as returned by computeSchedulingDelays
-   * @param {{ sortByWorst?: boolean, hasSchedWait?: boolean, taskInstrumented?: Map<number, boolean>, taskSpawnTimes?: Map<number, number>, spawnDelayThresholdUs?: number, limit?: number, onTotal?: (n: number) => void }} opts
+   * @param {{ sortByWorst?: boolean, hasSchedWait?: boolean, taskInstrumented?: Map<number, boolean>, taskSpawnTimes?: Map<number, number>, completeWindow?: {start:number,end:number}|null, spawnDelayThresholdUs?: number, limit?: number, onTotal?: (n: number) => void }} opts
    * @returns {Array<{time: number, worker: number, type: string, value: number, span: Object, schedDelay?: Object}>}
    */
   function filterPointsOfInterest(
@@ -1193,6 +1232,9 @@
         // Unknown spawn: task tracking off, or it fell outside a windowed load.
         const spawnTs = opts.taskSpawnTimes.get(taskId);
         if (spawnTs === undefined) continue;
+        // The first poll in view is the first poll only where every worker's
+        // events are present.
+        if (!inCompleteWindow(opts.completeWindow, spawnTs, f.span.start)) continue;
         const delay = f.span.start - spawnTs;
         if (delay > thresholdNs) {
           add({

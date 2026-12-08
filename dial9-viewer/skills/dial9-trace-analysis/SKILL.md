@@ -49,7 +49,7 @@ process.stderr.write('\n');
 4. `attachCpuSamples(cpuSamples, workerSpans)` attaches profiling data to poll spans
 5. `buildActiveTaskTimeline(taskSpawnTimes, taskTerminateTimes)` builds the lifecycle fallback and task-first-poll index
 6. `activeTaskSeries(trace, taskTimeline)` selects the sampled process-wide task count when available
-7. `computeSchedulingDelays(workerSpans, workerIds, wakesByTask)` computes wake-to-poll latencies
+7. `computeSchedulingDelays(workerSpans, workerIds, wakesByTask, { completeWindow })` computes wake-to-poll latencies
 
 ## analyzeTraces return schema
 
@@ -200,9 +200,19 @@ older traces fall back to `taskTimeline.activeTaskSamples`. Prefer this helper
 for charts, summaries, and leak detection because sampled counts include tasks
 that were already alive when a partial trace began.
 
-## computeSchedulingDelays(workerSpans, workerIds, wakesByTask)
+## computeSchedulingDelays(workerSpans, workerIds, wakesByTask, opts?)
 
 Returns `[{wakeTime, pollTime, delay, taskId, wakerTaskId, worker, poll}]` sorted by wakeTime. Delay is `pollStart - wakeTime`.
+
+A wake explains only the first poll of its task that starts after it. A poll
+whose latest wake was already followed by another poll has no observed wake of
+its own (it was lost, or sits in a file that is not loaded), so it gets no
+inferred delay rather than one spanning the earlier poll. Pass
+`{ completeWindow: trace.completeWindow }`: when a file was sealed incomplete
+(`trace.incompleteFiles > 0`), `trace.completeWindow` is the span in which every
+worker's events are present, and inferred delays outside it are dropped because
+the wake or poll that would contradict them may be in another file. Direct
+Tokio measurements (`poll.schedulingDelay`) are always kept.
 
 ## filterPointsOfInterest(filterType, workerSpans, workerIds, schedDelays, opts)
 

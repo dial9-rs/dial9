@@ -293,10 +293,12 @@ function detailData(o: {
   spawnTs?: number | null;
   terminateTs?: number | null;
   taskDumps?: TaskDump[];
+  completeWindow?: { start: number; end: number } | null;
 }): TaskDetailData {
   const hasTerminate = o.terminateTs != null;
   return {
     ...EMPTY_TASK_DETAIL_DATA,
+    completeWindow: o.completeWindow ?? null,
     taskId: 1,
     polls: o.polls,
     pollWakes: o.pollWakes ?? o.polls.map(() => null),
@@ -454,6 +456,44 @@ describe("buildTaskDetailRenderModel: poll sections", () => {
     const polling = m.hitRegions.filter((r) => r.type === "polling");
     expect(polling).toHaveLength(1);
     expect(polling[0]!.detail).toContain("20 polls in view");
+  });
+});
+
+describe("task detail on a trace sealed incomplete", () => {
+  // Every worker's events are present only within [100, 500].
+  const completeWindow = { start: 100, end: 500 };
+
+  it("does not pair a poll with a wake an earlier poll consumed, nor past the window", () => {
+    const src = source({
+      workerIds: [0, 1],
+      pollsByWorker: { 0: [poll(205, 210, 42), poll(400, 410, 42), poll(1000, 1010, 42)] },
+      wakesByTask: { 42: [wake(200, 5), wake(700, 5)] },
+    });
+    const trace = { ...fakeTrace({}), completeWindow } as ParsedTrace;
+    const data = computeTaskDetailData(src, trace, 42);
+    expect(data.pollWakes.map((pw) => pw?.effectiveWake ?? null)).toEqual([200, null, null]);
+    expect(data.completeWindow).toEqual(completeWindow);
+  });
+
+  it("hatches a gap reaching past the window instead of drawing it idle", () => {
+    const data = detailData({
+      polls: [poll(200, 250, 1), poll(300, 350, 1), poll(900, 950, 1)],
+      completeWindow,
+    });
+    const m = buildTaskDetailRenderModel({ data, viewStart: 0, viewEnd: 1000, drawW: 1000 });
+    expect(m.idleBands.map((b) => [b.x1, b.x2, b.incomplete])).toEqual([
+      [250, 300, false],
+      [350, 900, true],
+    ]);
+    const idle = m.hitRegions.filter((r) => r.type === "idle").map((r) => r.detail);
+    expect(idle[0]).toMatch(/^Idle/);
+    expect(idle[1]).toMatch(/^Unknown — .* some workers' events are missing/);
+  });
+
+  it("draws no spawn delay when the spawn precedes the window", () => {
+    const data = detailData({ polls: [poll(300, 350, 1)], spawnTs: 50, completeWindow });
+    const m = buildTaskDetailRenderModel({ data, viewStart: 0, viewEnd: 1000, drawW: 1000 });
+    expect(m.schedulingBands.filter((b) => b.kind === "spawn")).toHaveLength(0);
   });
 });
 

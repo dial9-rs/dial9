@@ -805,6 +805,9 @@ pub(crate) struct DecodedTrace {
     pub(crate) clock_offset: Option<ClockOffset>,
     pub(crate) first_clock_sync_mono: Option<MonoNs>,
     pub(crate) segment_metadata_boot_id: Option<String>,
+    /// `segment.complete` from the last `SegmentMetadataEvent` that carries it
+    /// (the seal record). `None` for files written before the key existed.
+    pub(crate) segment_complete: Option<bool>,
     pub(crate) legacy_enters: Vec<(String, LegacySpanEnterEvent)>,
     pub(crate) legacy_exits: Vec<(String, LegacySpanExitEvent)>,
     pub(crate) legacy_closes: Vec<LegacySpanCloseEvent>,
@@ -828,6 +831,7 @@ pub(crate) fn decode_trace(data: &[u8], source_key: &str) -> anyhow::Result<Deco
     // process identity anchor. When absent, we fall back to the path-based
     // extraction which cannot claim cross-file stability.
     let mut segment_metadata_boot_id: Option<String> = None;
+    let mut segment_complete: Option<bool> = None;
     // Monotonically increasing counter assigned to span enter/exit events in
     // wire decode order. Used to break timestamp ties deterministically.
     let mut span_decode_sequence: u64 = 0;
@@ -910,12 +914,20 @@ pub(crate) fn decode_trace(data: &[u8], source_key: &str) -> anyhow::Result<Deco
                         #[serde(default)]
                         entries: std::collections::HashMap<String, String>,
                     }
-                    if let Ok(meta) = ev.deserialize::<SegmentMeta>()
-                        && segment_metadata_boot_id.is_none()
-                        && let Some(bid) = meta.entries.get("boot_id")
-                        && !bid.is_empty()
-                    {
-                        segment_metadata_boot_id = Some(bid.clone());
+                    if let Ok(meta) = ev.deserialize::<SegmentMeta>() {
+                        if segment_metadata_boot_id.is_none()
+                            && let Some(bid) = meta.entries.get("boot_id")
+                            && !bid.is_empty()
+                        {
+                            segment_metadata_boot_id = Some(bid.clone());
+                        }
+                        // Key name is the writer's SEGMENT_COMPLETE_KEY in
+                        // `dial9_core::buffer`; the seal record is written last.
+                        match meta.entries.get("segment.complete").map(String::as_str) {
+                            Some("true") => segment_complete = Some(true),
+                            Some("false") => segment_complete = Some(false),
+                            _ => {}
+                        }
                     }
                 }
                 "CpuSampleEvent" | "CpuSample" => {
@@ -1055,6 +1067,7 @@ pub(crate) fn decode_trace(data: &[u8], source_key: &str) -> anyhow::Result<Deco
         clock_offset,
         first_clock_sync_mono,
         segment_metadata_boot_id,
+        segment_complete,
         legacy_enters,
         legacy_exits,
         legacy_closes,

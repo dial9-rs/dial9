@@ -247,6 +247,12 @@ declare module "*/trace_parser.js" {
     count: number;
   }
 
+  /** The span (ns) in which every worker's event stream is present. */
+  export interface CompleteWindow {
+    start: number;
+    end: number;
+  }
+
   /**
    * A detected block-in-place handoff interval. Worker attribution inside
    * [startNs, endNs) is unknowable: samples in the gap have workerId
@@ -275,6 +281,14 @@ declare module "*/trace_parser.js" {
     displayMinTs?: number | null;
     displayMaxTs?: number | null;
     truncated: boolean;
+    /**
+     * The span (ns) in which every worker's event stream is present. Set only
+     * when a file was sealed incomplete or the parse was capped, so the load
+     * edges may be missing some workers' events; null (or absent, in older
+     * parsed caches) otherwise. `start > end` when no instant has every worker
+     * in view. Readiness-to-poll pairings outside it are not inferred.
+     */
+    completeWindow?: CompleteWindow | null;
     timeFiltered: boolean;
     /** Time-range filter bounds (ns); null when unfiltered. */
     filterStartTime: number | null;
@@ -586,4 +600,20 @@ declare module "*/trace_parser.js" {
     events: readonly TraceEvent[],
     cpuSamples: CpuSample[]
   ): BlockInPlaceGap[];
+
+  /**
+   * The span in which every worker's event stream is present, or null when
+   * `incomplete` is false or no worker events exist.
+   */
+  export function deriveCompleteWindow(
+    events:
+      | readonly Pick<TraceEvent, "eventType" | "timestamp" | "workerId">[]
+      | {
+          readonly eventType: ArrayLike<number>;
+          readonly ts: ArrayLike<number>;
+          readonly workerId: ArrayLike<number>;
+          readonly length: number;
+        },
+    incomplete: boolean
+  ): CompleteWindow | null;
 }

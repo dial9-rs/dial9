@@ -229,6 +229,12 @@ pub struct DecodeStats {
     /// time as a long poll; the honest recovery is to stitch the poll across the
     /// two files, as the viewer's `computeWindowBoundaryPolls` does.
     pub polls_end_unproven: u64,
+    /// Polls whose inferred readiness (a wake or spawn paired with the poll)
+    /// was dropped because it falls outside the file's complete window: the
+    /// file was sealed incomplete, and outside the span in which every worker
+    /// was observed the wake or poll that would contradict the pairing may be
+    /// in another file. Direct Tokio measurements are never dropped.
+    pub readiness_outside_complete_window: u64,
     /// Phase: the sample loop (symbolication + per-sample poll attribution).
     pub sample_resolve: std::time::Duration,
     /// Phase: tracing/single-event span resolution.

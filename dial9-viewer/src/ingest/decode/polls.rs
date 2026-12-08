@@ -40,6 +40,61 @@ pub(crate) struct PollRecord {
     pub(crate) task_instrumented: Option<bool>,
 }
 
+/// The span of a file in which every worker's event stream is present.
+///
+/// A file sealed incomplete (`segment.complete=false`) leaves each thread's
+/// still-buffered events to the next file, and holds events the previous file
+/// left behind, so near its edges some workers' streams have stopped (or not
+/// yet started) while others run on. Outside this span a wake, a spawn or a
+/// poll can be missing, so pairing a poll with the readiness that precedes it
+/// can pick up evidence that belongs to a poll in another file. The viewer UI
+/// derives the same span (`deriveCompleteWindow` in `ui/trace_parser.js`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CompleteWindow {
+    /// The latest first event of any worker.
+    pub(crate) start: MonoNs,
+    /// The earliest last event of any worker. Before `start` when no instant
+    /// has every worker in view.
+    pub(crate) end: MonoNs,
+}
+
+impl CompleteWindow {
+    /// Derive the window from the per-worker events (poll start/end, park,
+    /// unpark). `None` when there are none.
+    pub(crate) fn of(events: &[TraceEvent]) -> Option<Self> {
+        let mut bounds: FxHashMap<u64, (MonoNs, MonoNs)> = FxHashMap::default();
+        for event in events {
+            let (worker_id, timestamp) = match event {
+                TraceEvent::PollStart(e) => (e.worker_id, e.timestamp_ns),
+                TraceEvent::PollEnd(e) => (e.worker_id, e.timestamp_ns),
+                TraceEvent::WorkerPark(e) => (e.worker_id, e.timestamp_ns),
+                TraceEvent::WorkerUnpark(e) => (e.worker_id, e.timestamp_ns),
+                TraceEvent::TaskSpawn(_)
+                | TraceEvent::TaskTerminate(_)
+                | TraceEvent::Wake(_)
+                | TraceEvent::CpuSample(_) => continue,
+            };
+            let timestamp = MonoNs(timestamp);
+            bounds
+                .entry(worker_id)
+                .and_modify(|(first, last)| {
+                    *first = (*first).min(timestamp);
+                    *last = (*last).max(timestamp);
+                })
+                .or_insert((timestamp, timestamp));
+        }
+        let start = bounds.values().map(|(first, _)| *first).max()?;
+        let end = bounds.values().map(|(_, last)| *last).min()?;
+        Some(Self { start, end })
+    }
+
+    /// Whether readiness at `ready` explaining a poll starting at `poll_start`
+    /// lies inside the window.
+    fn contains(&self, ready: MonoNs, poll_start: MonoNs) -> bool {
+        ready >= self.start && poll_start <= self.end
+    }
+}
+
 pub(crate) struct PollTimeline {
     tid_bindings: FxHashMap<u32, Vec<(MonoNs, u64)>>,
     tid_handoff_gaps: FxHashMap<u32, Vec<(MonoNs, MonoNs)>>,
@@ -449,6 +504,23 @@ impl PollTimeline {
         }
     }
 
+    /// Drop inferred readiness (spawn or wake evidence) whose pairing with its
+    /// poll is not inside `window`, and return how many polls lost it. Direct
+    /// `TaskMeta` measurements are kept: they do not depend on other events.
+    pub(crate) fn drop_readiness_outside(&mut self, window: CompleteWindow) -> u64 {
+        let mut dropped = 0;
+        for poll in &mut self.records {
+            if poll
+                .readiness
+                .is_some_and(|ready| !window.contains(ready.timestamp, poll.start))
+            {
+                poll.readiness = None;
+                dropped += 1;
+            }
+        }
+        dropped
+    }
+
     /// Polls dropped because no event proved their end. A nonzero count means
     /// the file lost `PollEnd`s - usually to a rotation that cut a worker's
     /// buffer mid-poll, leaving the close in the next file.
@@ -738,6 +810,75 @@ mod tests {
             timestamp_ns,
             worker_id,
         }
+    }
+
+    #[test]
+    fn complete_window_drops_head_readiness_before_every_worker_is_observed() {
+        // Worker 1's events before 300 were left in the previous file, so the
+        // spawn at 200 may not be followed by this task's first poll.
+        let events = [
+            TraceEvent::PollStart(start_on(0, 100, 1)),
+            TraceEvent::PollEnd(end_on(0, 110)),
+            TraceEvent::TaskSpawn(TaskSpawn {
+                timestamp_ns: 200,
+                task_id: 7,
+                instrumented: None,
+            }),
+            TraceEvent::PollStart(start_on(1, 300, 7)),
+            TraceEvent::PollEnd(end_on(1, 310)),
+            TraceEvent::Wake(WakeEvent {
+                timestamp_ns: 400,
+                waker_task_id: 1,
+                woken_task_id: 7,
+            }),
+            TraceEvent::PollStart(start_on(1, 420, 7)),
+            TraceEvent::PollEnd(end_on(1, 430)),
+            TraceEvent::PollStart(start_on(0, 900, 1)),
+            TraceEvent::PollEnd(end_on(0, 910)),
+        ];
+        let window = CompleteWindow::of(&events).unwrap();
+        assert_eq!(
+            window,
+            CompleteWindow {
+                start: MonoNs(300),
+                end: MonoNs(430)
+            }
+        );
+
+        let mut timeline = PollTimeline::reconstruct(&events);
+        assert_eq!(timeline.drop_readiness_outside(window), 1);
+        let delays: Vec<_> = timeline
+            .resolved(None, "host", "service", "date")
+            .into_iter()
+            .filter(|poll| poll.task_id == 7)
+            .map(|poll| poll.scheduling_delay_ns)
+            .collect();
+        assert_eq!(delays, [None, Some(20)]);
+    }
+
+    #[test]
+    fn complete_window_without_an_instant_covering_every_worker_drops_all_inference() {
+        let events = [
+            TraceEvent::Wake(WakeEvent {
+                timestamp_ns: 90,
+                waker_task_id: 1,
+                woken_task_id: 7,
+            }),
+            TraceEvent::PollStart(start_on(0, 100, 7)),
+            TraceEvent::PollEnd(end_on(0, 110)),
+            TraceEvent::PollStart(start_on(1, 300, 2)),
+            TraceEvent::PollEnd(end_on(1, 310)),
+        ];
+        let window = CompleteWindow::of(&events).unwrap();
+        assert!(window.start > window.end);
+        let mut timeline = PollTimeline::reconstruct(&events);
+        assert_eq!(timeline.drop_readiness_outside(window), 1);
+        assert!(
+            timeline
+                .resolved(None, "host", "service", "date")
+                .iter()
+                .all(|poll| poll.scheduling_delay_ns.is_none())
+        );
     }
 
     #[test]

@@ -426,7 +426,9 @@ function validateSchema(
     .replace(/"__ARR_OBJ__([^_"]+)__"/g, (_, keysPipe: string) => {
       const keys = keysPipe.split("|");
       return "[{" + keys.map((k) => `"${k}":"_any_"`).join(",") + "}]";
-    });
+    })
+    // A nullable object `{a: T}|null` is marked so a null actual matches it.
+    .replace(/\}\|null/g, ', "_nullable_": true}');
   let docSkeleton: any;
   try {
     docSkeleton = new Function("return {" + schemaJs + "}")();
@@ -467,6 +469,11 @@ function validateSchema(
   if (docSkeleton) {
     const actualSkeleton = toSkeleton(actualObj);
     function diff(doc: any, actual: any, p: string): void {
+      if (typeof doc === "object" && doc !== null && doc._nullable_ === true) {
+        if (actual === "_null_") return;
+        doc = { ...doc };
+        delete doc._nullable_;
+      }
       if (
         typeof doc === "object" &&
         doc !== null &&

@@ -721,6 +721,11 @@ function issuesHead(vm: PoiViewModel, h: RailHandlers): TemplateResult {
               : ""}
           </div>`
         : nothing}
+      ${vm.incompleteNote !== null
+        ? html`<p class="d9-rail-incomplete" role="note" data-poi-incomplete>
+            ${vm.incompleteNote}
+          </p>`
+        : nothing}
       <div class="d9-rail-controls">
         <label class="d9-rail-filter-label">
           <span class="d9-sr-only">Point-of-interest kind</span>

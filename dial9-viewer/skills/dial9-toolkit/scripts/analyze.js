@@ -62,7 +62,7 @@ function findToolkitDir() {
 const TOOLKIT_DIR = findToolkitDir();
 function resolve(name) { return path.join(TOOLKIT_DIR, name); }
 
-const { parseTrace, EVENT_TYPES, formatFrame, symbolizeChain, deduplicateSamples, deriveCapabilities } = require(resolve('trace_parser.js'));
+const { parseTrace, EVENT_TYPES, formatFrame, symbolizeChain, deduplicateSamples, deriveCapabilities, deriveCompleteWindow } = require(resolve('trace_parser.js'));
 const { activeTaskSeries, buildWorkerSpans, attachCpuSamples, buildActiveTaskTimeline,
         computeSchedulingDelays, buildSpanData, analyzeAllocations,
         globalQueueSeries } = require(resolve('trace_analysis.js'));
@@ -225,7 +225,7 @@ function accumulateTrace(acc, trace, sourceFile) {
   attachCpuSamples(trace.cpuSamples, spans.workerSpans);
   const taskTimeline = buildActiveTaskTimeline(trace.taskSpawnTimes, trace.taskTerminateTimes);
   const activeTaskSamples = activeTaskSeries(trace, taskTimeline);
-  const schedDelays = computeSchedulingDelays(spans.workerSpans, workerIds, spans.wakesByTask);
+  const schedDelays = computeSchedulingDelays(spans.workerSpans, workerIds, spans.wakesByTask, { completeWindow: trace.completeWindow ?? null });
 
   // Scalars
   for (const w of workerIds) acc.workerIds.add(w);
@@ -1002,6 +1002,7 @@ async function parseWorkerMain(traceFile, cachePath) {
     hasCpuTime: trace.hasCpuTime, hasSchedWait: trace.hasSchedWait, hasTaskTracking: trace.hasTaskTracking,
     hasFullTaskCoverage: trace.hasFullTaskCoverage, hasLocalQueueDepth: trace.hasLocalQueueDepth, hasTaskLifetimes: trace.hasTaskLifetimes,
     sealedFiles: trace.sealedFiles, incompleteFiles: trace.incompleteFiles,
+    completeWindow: trace.completeWindow ?? null,
     spawnLocations: mapToEntries(trace.spawnLocations),
     taskSpawnLocs: mapToEntries(trace.taskSpawnLocs),
     taskSpawnTimes: mapToEntries(trace.taskSpawnTimes),
@@ -1064,6 +1065,8 @@ function loadCacheFile(cachePath) {
   // Cache files written before the seal counters, and traces whose files carry
   // no seal record.
   if (raw.sealedFiles === undefined) { raw.sealedFiles = 0; raw.incompleteFiles = 0; }
+  // Cache files written before the complete window.
+  if (raw.completeWindow === undefined) raw.completeWindow = deriveCompleteWindow(events, raw.incompleteFiles > 0 || raw.truncated);
   // Pre-capability cache files: re-derive from the cached metadata and spawn times.
   if (raw.hasFullTaskCoverage === undefined) Object.assign(raw, deriveCapabilities(raw.segmentMetadata, raw.taskSpawnTimes ?? new Map()));
   raw.allocEvents = allocEvents; raw.freeEvents = freeEvents;
@@ -1080,7 +1083,7 @@ function analyzeWorkerMain(cachePath) {
   attachCpuSamples(trace.cpuSamples, spans.workerSpans);
   const taskTimeline = buildActiveTaskTimeline(trace.taskSpawnTimes, trace.taskTerminateTimes);
   const activeTaskSamples = activeTaskSeries(trace, taskTimeline);
-  const schedDelays = computeSchedulingDelays(spans.workerSpans, wids, spans.wakesByTask);
+  const schedDelays = computeSchedulingDelays(spans.workerSpans, wids, spans.wakesByTask, { completeWindow: trace.completeWindow ?? null });
   const onCpu = trace.cpuSamples.filter(s => s.source === 0);
   const offCpu = trace.cpuSamples.filter(s => s.source === 1);
   const offCpuSplit = groupOffCpuSamples(offCpu, trace.callframeSymbols);

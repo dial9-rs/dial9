@@ -1687,6 +1687,55 @@
     }
 
     /**
+     * The span in which every worker's event stream is present, or null when
+     * the load gives no reason to doubt that it is.
+     *
+     * A file sealed mid-write (`segment.complete=false`) leaves each thread's
+     * still-buffered events to the NEXT file, so near the edges of a load some
+     * workers' streams have stopped (or not yet started) while others run on.
+     * A capped parse (`truncated`) drops whole per-thread batches the same way.
+     * Inside the returned span every worker was observed; outside it a wake, a
+     * spawn or a poll can be missing, so pairing a poll with the readiness that
+     * precedes it there can pick up evidence that belongs to another poll.
+     *
+     * `start > end` when no instant has every worker in view. Exported for
+     * tests.
+     *
+     * @param {{eventType: ArrayLike<number>, ts: ArrayLike<number>, workerId: ArrayLike<number>, length: number}|Array<{eventType:number,timestamp:number,workerId:number}>} events
+     * @param {boolean} incomplete
+     * @returns {{start: number, end: number}|null}
+     */
+    function deriveCompleteWindow(events, incomplete) {
+        if (!incomplete) return null;
+        const first = new Map();
+        const last = new Map();
+        const note = (type, ts, worker) => {
+            // PollStart, PollEnd, WorkerPark, WorkerUnpark: the per-worker stream.
+            if (type > EVENT_TYPES.WorkerUnpark) return;
+            const f = first.get(worker);
+            if (f === undefined || ts < f) first.set(worker, ts);
+            const l = last.get(worker);
+            if (l === undefined || ts > l) last.set(worker, ts);
+        };
+        if (events.eventType !== undefined && events.ts !== undefined) {
+            for (let i = 0; i < events.length; i++) {
+                note(events.eventType[i], events.ts[i], events.workerId[i]);
+            }
+        } else {
+            for (let i = 0; i < events.length; i++) {
+                const e = events[i];
+                note(e.eventType, e.timestamp, e.workerId);
+            }
+        }
+        if (first.size === 0) return null;
+        let start = -Infinity;
+        for (const ts of first.values()) if (ts > start) start = ts;
+        let end = Infinity;
+        for (const ts of last.values()) if (ts < end) end = ts;
+        return { start, end };
+    }
+
+    /**
      * @private Run the post-frame-loop passes (clock anchors, tid→worker
      * resolution, block-in-place gaps) and assemble the final `ParsedTrace`.
      * Identical for the whole-buffer and streaming paths. `version` is read from
@@ -1861,6 +1910,10 @@
             ...deriveCapabilities(segmentMetadata, taskSpawnTimes),
             sealedFiles: state.sealedFiles,
             incompleteFiles: state.incompleteFiles,
+            completeWindow: deriveCompleteWindow(
+                events,
+                state.incompleteFiles > 0 || events.length >= maxEvents,
+            ),
             spawnLocations,
             taskSpawnLocs,
             taskSpawnTimes,
@@ -2997,6 +3050,7 @@
             deduplicateSamples,
             deriveBlockInPlaceGaps,
             deriveCapabilities,
+            deriveCompleteWindow,
             // Exported for focused backwards-compatibility tests. Not part of
             // the browser API.
             decodeLegacyActiveTaskSample,

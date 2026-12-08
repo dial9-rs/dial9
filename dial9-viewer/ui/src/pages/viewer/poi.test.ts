@@ -31,6 +31,7 @@ import type { PoiSlice, ViewportSlice } from "../../types/state.js";
 import {
   DEFAULT_SPAWN_DELAY_THRESHOLD_US,
   POI_FILTERS,
+  incompleteNoteFor,
   RAIL_WINDOW,
   SPAWN_DELAY_THRESHOLD_MAX_US,
   SPAWN_DELAY_THRESHOLD_MIN_US,
@@ -428,6 +429,25 @@ describe("spawn-delay threshold", () => {
     expect(poisForFilter(source, "spawn-delay", 250)).toBe(first);
     // A different threshold must NOT hand back the previous list.
     expect(poisForFilter(source, "spawn-delay", 0)).not.toBe(first);
+  });
+});
+
+describe("incomplete-trace note", () => {
+  const minTs = 1e9;
+  it("names the span inferred delays are limited to", () => {
+    expect(incompleteNoteFor("wake-delay", { start: 1e9, end: 1.99e9 }, minTs)).toBe(
+      "Wake delays are inferred only within +0.00s to +0.99s: outside it some workers' events are missing near the trace edges (a file was sealed incomplete).",
+    );
+    expect(incompleteNoteFor("spawn-delay", { start: 1e9, end: 1.99e9 }, minTs)).toMatch(/^Spawn delays are inferred only/);
+  });
+
+  it("says nothing is inferred when no span has every worker", () => {
+    expect(incompleteNoteFor("wake-delay", { start: 2e9, end: 1.5e9 }, minTs)).toMatch(/^Wake delays are not inferred/);
+  });
+
+  it("is absent for complete traces and for detectors that measure directly", () => {
+    expect(incompleteNoteFor("wake-delay", null, minTs)).toBeNull();
+    expect(incompleteNoteFor("long-poll", { start: 1e9, end: 1.99e9 }, minTs)).toBeNull();
   });
 });
 

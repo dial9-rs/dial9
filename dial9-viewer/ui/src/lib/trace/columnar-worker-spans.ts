@@ -17,6 +17,7 @@ import type { SchedDelayList } from "./sched-delays.js";
 import type { CpuSample } from "./columnar-cpu-samples.js";
 import type { SpanList } from "./query.js";
 import type { WakeIndex } from "./wake-index.js";
+import { inCompleteWindow, type CompleteWindow } from "./complete-window.js";
 import type { QueueSampleIndex } from "./queue-samples.js";
 import type {
   PointOfInterest,
@@ -61,6 +62,8 @@ export interface PoiOpts {
   taskInstrumented?: Map<number, boolean>;
   /** Required for the "spawn-delay" filter. */
   taskSpawnTimes?: Map<number, number>;
+  /** ParsedTrace.completeWindow: spawn delays outside it are not inferred. */
+  completeWindow?: CompleteWindow | null;
   spawnDelayThresholdUs?: number;
   /** Required for "off-cpu-active"; see DetectorInputs.hasWorkerCpuTime. */
   hasWorkerCpuTime?: boolean;
@@ -715,6 +718,9 @@ export class ColumnarWorkerSpans {
         const spawnTs = spawns.get(taskId);
         if (spawnTs === undefined) continue;
         const start = csr.start[lo]!;
+        // The first poll in view is the first poll only where every worker's
+        // events are present.
+        if (!inCompleteWindow(opts.completeWindow, spawnTs, start)) continue;
         const delay = start - spawnTs;
         if (delay > thresholdNs) {
           add({
@@ -1055,15 +1061,21 @@ export class ColumnarWorkerSpans {
   /**
    * Columnar port of the frozen computeSchedulingDelays. For each poll of a
    * task, find the latest wake before its start; if that wake landed mid an
-   * earlier poll of the same task, measure from that poll's end. Direct
-   * measurements are preferred; inferred delays retain the historical
-   * (0, 1e9) validity bound. Results are sorted by wakeTime, identical to the
-   * fat pass. `pollsByTask` (5.3M poll refs in the fat pass) becomes a
-   * per-task CSR over Float64 start/end columns (~85 MB, not 1.9 GB of objects),
-   * transient to this call.
+   * earlier poll of the same task, measure from that poll's end. A wake already
+   * followed by another poll of the task is that poll's, not this one's, so
+   * this poll gets no inferred delay; nor does a pairing outside
+   * `completeWindow`. Direct measurements are preferred; inferred delays retain
+   * the historical (0, 1e9) validity bound. Results are sorted by wakeTime,
+   * identical to the fat pass. `pollsByTask` (5.3M poll refs in the fat pass)
+   * becomes a per-task CSR over Float64 start/end columns (~85 MB, not 1.9 GB
+   * of objects), transient to this call.
    */
-  schedulingDelays(workerIds: number[], wakes: WakeIndex): ColumnarSchedDelays {
-    const g = this.schedulingDelaysChunked(workerIds, wakes);
+  schedulingDelays(
+    workerIds: number[],
+    wakes: WakeIndex,
+    completeWindow?: CompleteWindow | null,
+  ): ColumnarSchedDelays {
+    const g = this.schedulingDelaysChunked(workerIds, wakes, completeWindow);
     let r = g.next();
     while (!r.done) r = g.next();
     return r.value;
@@ -1073,7 +1085,8 @@ export class ColumnarWorkerSpans {
    *  frame. Yields the fraction of polls scanned. */
   *schedulingDelaysChunked(
     workerIds: number[],
-    wakes: WakeIndex
+    wakes: WakeIndex,
+    completeWindow?: CompleteWindow | null,
   ): Generator<number, ColumnarSchedDelays, void> {
     // Shared per-task poll CSR (cached; also used by buildSpanDataColumnar).
     const { slotOf: slot, off, start: pStart, end: pEnd } = this.pollsByTaskCSR();
@@ -1126,10 +1139,15 @@ export class ColumnarWorkerSpans {
             const pmid = (plo + phi) >> 1;
             if (pStart[pmid]! <= wakeTs) { pbest = pmid; plo = pmid + 1; } else phi = pmid - 1;
           }
+          // The wake belongs to the first poll starting after it. Another poll
+          // of the task in between already consumed it.
+          const next = pbest >= 0 ? pbest + 1 : off[s]!;
+          if (next < off[s + 1]! && pStart[next]! < sStart) continue;
           if (pbest >= 0 && pStart[pbest]! < sStart && wakeTs <= pEnd[pbest]!) {
             effectiveWake = pEnd[pbest]!;
           }
         }
+        if (!inCompleteWindow(completeWindow, effectiveWake, sStart)) continue;
         const delay = sStart - effectiveWake;
         if (delay > 0 && delay < 1e9) {
           out.push(effectiveWake, sStart, delay, taskId, wakeWaker, w, i);

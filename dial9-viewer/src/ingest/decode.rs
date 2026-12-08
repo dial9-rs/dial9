@@ -123,6 +123,7 @@ pub(crate) fn decode_samples_with_stats(
         mut clock_offset,
         mut first_clock_sync_mono,
         segment_metadata_boot_id,
+        segment_complete,
         legacy_enters,
         legacy_exits,
         legacy_closes,
@@ -185,6 +186,11 @@ pub(crate) fn decode_samples_with_stats(
 
     let t_polls = Instant::now();
     let mut poll_timeline = polls::PollTimeline::reconstruct(&events);
+    if segment_complete == Some(false)
+        && let Some(window) = polls::CompleteWindow::of(&events)
+    {
+        stats.readiness_outside_complete_window = poll_timeline.drop_readiness_outside(window);
+    }
     stats.poll_reconstruct = t_polls.elapsed();
     stats.polls_end_unproven = poll_timeline.end_unproven();
 
@@ -646,6 +652,126 @@ mod tests {
         assert_eq!(
             parse_source_key("demo-trace.bin"),
             Some(("demo-trace.bin".to_string(), String::new(), String::new()))
+        );
+    }
+
+    /// A file sealed incomplete has a tail where some workers' events are in
+    /// the next file. Worker 1 stops at 500 while worker 0 runs on, so a wake
+    /// at 700 may have been consumed by a poll on worker 1 that is not here:
+    /// pairing it with worker 0's poll at 1000 would report a 300ns delay that
+    /// never happened. A complete or unsealed file keeps the pairing.
+    #[rstest::rstest]
+    #[case::incomplete(Some("false"), None)]
+    #[case::complete(Some("true"), Some(300))]
+    #[case::unsealed(None, Some(300))]
+    fn inferred_delay_past_an_incomplete_files_cut_is_dropped(
+        #[case] segment_complete: Option<&str>,
+        #[case] expected_tail_delay: Option<u64>,
+    ) {
+        use dial9_trace_format::TraceEvent;
+        use dial9_trace_format::encoder::Encoder;
+
+        #[derive(TraceEvent)]
+        struct PollStartEvent {
+            #[traceevent(timestamp)]
+            timestamp_ns: u64,
+            worker_id: u64,
+            task_id: u64,
+        }
+        #[derive(TraceEvent)]
+        struct PollEndEvent {
+            #[traceevent(timestamp)]
+            timestamp_ns: u64,
+            worker_id: u64,
+        }
+        #[derive(TraceEvent)]
+        struct WakeEventEvent {
+            #[traceevent(timestamp)]
+            timestamp_ns: u64,
+            waker_task_id: u64,
+            woken_task_id: u64,
+        }
+        #[derive(TraceEvent)]
+        struct SegmentMetadataEvent {
+            #[traceevent(timestamp)]
+            timestamp_ns: u64,
+            entries: Vec<(String, String)>,
+        }
+
+        let mut enc = Encoder::new();
+        let mut poll = |worker_id, task_id, start| {
+            enc.write(&PollStartEvent {
+                timestamp_ns: start,
+                worker_id,
+                task_id,
+            })
+            .unwrap();
+            enc.write(&PollEndEvent {
+                timestamp_ns: start + 10,
+                worker_id,
+            })
+            .unwrap();
+        };
+        poll(0, 1, 100);
+        poll(1, 2, 100);
+        poll(1, 2, 490);
+        poll(0, 1, 2000);
+        enc.write(&WakeEventEvent {
+            timestamp_ns: 200,
+            waker_task_id: 1,
+            woken_task_id: 7,
+        })
+        .unwrap();
+        enc.write(&PollStartEvent {
+            timestamp_ns: 205,
+            worker_id: 1,
+            task_id: 7,
+        })
+        .unwrap();
+        enc.write(&PollEndEvent {
+            timestamp_ns: 210,
+            worker_id: 1,
+        })
+        .unwrap();
+        enc.write(&WakeEventEvent {
+            timestamp_ns: 700,
+            waker_task_id: 1,
+            woken_task_id: 7,
+        })
+        .unwrap();
+        enc.write(&PollStartEvent {
+            timestamp_ns: 1000,
+            worker_id: 0,
+            task_id: 7,
+        })
+        .unwrap();
+        enc.write(&PollEndEvent {
+            timestamp_ns: 1010,
+            worker_id: 0,
+        })
+        .unwrap();
+        if let Some(complete) = segment_complete {
+            enc.write(&SegmentMetadataEvent {
+                timestamp_ns: 2100,
+                entries: vec![("segment.complete".to_string(), complete.to_string())],
+            })
+            .unwrap();
+        }
+
+        let ((_, _, polls, _), stats) =
+            decode_samples_with_stats(&enc.into_inner(), "test").unwrap();
+        let delay_at = |start| {
+            polls
+                .iter()
+                .find(|poll| poll.task_id == 7 && poll.start_ns == start)
+                .unwrap()
+                .scheduling_delay_ns
+        };
+        assert_eq!(delay_at(205), Some(5), "inside the window: kept");
+        assert_eq!(delay_at(1000), expected_tail_delay);
+        assert_eq!(
+            stats.readiness_outside_complete_window,
+            u64::from(expected_tail_delay.is_none())
         );
     }
 
