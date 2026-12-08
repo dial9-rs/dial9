@@ -53,22 +53,16 @@ pin_project! {
     }
 }
 
-impl<F, S: Span + fmt::Debug> fmt::Debug for Instrumented<F, S> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Instrumented")
-            .field("span", &self.span)
-            .finish_non_exhaustive()
-    }
-}
-
-impl<F: Future, S: Span> Future for Instrumented<F, S> {
-    type Output = F::Output;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+impl<F: Future, S: Span> Instrumented<F, S> {
+    fn poll_with_clock(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        mut now: impl FnMut() -> u64,
+    ) -> Poll<F::Output> {
         let this = self.project();
         let handle = Dial9Handle::current();
 
-        let t0 = clock_monotonic_ns();
+        let t0 = now();
         if !*this.entered {
             this.span.emit_enter(&handle);
             *this.first_enter_ns = t0;
@@ -77,7 +71,7 @@ impl<F: Future, S: Span> Future for Instrumented<F, S> {
 
         let result = this.inner.poll(cx);
 
-        let t1 = clock_monotonic_ns();
+        let t1 = now();
         *this.active_ns = this.active_ns.saturating_add(t1.saturating_sub(t0));
         *this.poll_count += 1;
 
@@ -91,6 +85,22 @@ impl<F: Future, S: Span> Future for Instrumented<F, S> {
         }
 
         result
+    }
+}
+
+impl<F, S: Span + fmt::Debug> fmt::Debug for Instrumented<F, S> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Instrumented")
+            .field("span", &self.span)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<F: Future, S: Span> Future for Instrumented<F, S> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.poll_with_clock(cx, clock_monotonic_ns)
     }
 }
 
@@ -126,3 +136,78 @@ pub trait Instrument: Future + Sized {
 }
 
 impl<F: Future> Instrument for F {}
+
+#[cfg(all(test, not(shuttle)))]
+mod tests {
+    use super::*;
+    use crate::span::{MacroSpan, SpanId};
+    use std::cell::Cell;
+    use std::task::Waker;
+    use tokio::sync::oneshot;
+
+    #[rstest::rstest]
+    #[case::idle_dominated([100, 103, 113, 118, 138, 145], 15, 30)]
+    #[case::active_dominated([100, 131, 132, 162, 163, 194], 92, 2)]
+    #[case::unchanged_clock([100; 6], 0, 0)]
+    fn completion_accounts_for_each_poll_and_gap(
+        #[case] timestamps: [u64; 6],
+        #[case] expected_active: u64,
+        #[case] expected_idle: u64,
+    ) {
+        let enters = Cell::new(0);
+        let exit = Cell::new(None);
+        let span = MacroSpan::new(
+            "timing",
+            (),
+            |_: &(), _: &str, _: SpanId, _: Option<SpanId>, _: &Dial9Handle| {
+                enters.set(enters.get() + 1);
+            },
+            |_: &(), _: &str, _: SpanId, _: &Dial9Handle, active, idle, polls, completed| {
+                assert!(
+                    exit.replace(Some((active, idle, polls, completed)))
+                        .is_none()
+                );
+            },
+        );
+        let (first_tx, first_rx) = oneshot::channel();
+        let (second_tx, second_rx) = oneshot::channel();
+        let mut future = std::pin::pin!(
+            async {
+                first_rx.await.unwrap();
+                second_rx.await.unwrap();
+            }
+            .instrument(span)
+        );
+        let mut timestamps = timestamps.into_iter();
+        let mut now = || timestamps.next().expect("two clock reads per poll");
+        let mut cx = Context::from_waker(Waker::noop());
+
+        assert!(
+            future
+                .as_mut()
+                .poll_with_clock(&mut cx, &mut now)
+                .is_pending()
+        );
+        assert_eq!(enters.get(), 1);
+        assert_eq!(exit.get(), None);
+
+        first_tx.send(()).unwrap();
+        assert!(
+            future
+                .as_mut()
+                .poll_with_clock(&mut cx, &mut now)
+                .is_pending()
+        );
+        assert_eq!(enters.get(), 1);
+        assert_eq!(exit.get(), None);
+
+        second_tx.send(()).unwrap();
+        assert_eq!(
+            future.as_mut().poll_with_clock(&mut cx, &mut now),
+            Poll::Ready(())
+        );
+        assert_eq!(enters.get(), 1);
+        assert_eq!(exit.get(), Some((expected_active, expected_idle, 3, true)));
+        assert_eq!(timestamps.next(), None);
+    }
+}

@@ -235,6 +235,17 @@ Failing to update it will cause the viewer to fail when loading the demo.
   target each dependent PR at the preceding branch, keep every layer independently
   buildable, and rebase or retarget the remaining stack as lower layers merge.
 
+### Shared third-party dependencies
+
+- Prefer defining shared third-party versions in root `[workspace.dependencies]`
+  and inheriting them with `workspace = true`. Keep crate-specific features,
+  optionality, and target conditions in member manifests.
+- Preserve version requirements, default features, and lockfile resolution.
+  Keep incompatible versions and standalone fixtures separate, and preserve the
+  internal-crate publication rules below.
+- Keep consolidation of existing dependency declarations out of unrelated fixes;
+  track that cleanup separately.
+
 ### Adding a publishable workspace crate
 
 Before merging a new crate:
