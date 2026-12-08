@@ -610,7 +610,9 @@ declare module "*/trace_parser.js" {
    * The span in which every worker's event stream is present, or null when
    * neither edge is ragged or no worker events exist. `ragged: true` means
    * both edges; `openTs` (the first file's first ClockSync) can only widen
-   * the head.
+   * the head. A worker in `expectedWorkers` (the writer's `runtime.<name>`
+   * lists) with no events here closes a ragged tail and moves a ragged head
+   * to `openTs` (or past every event without it).
    */
   export function deriveCompleteWindow(
     events:
@@ -622,6 +624,7 @@ declare module "*/trace_parser.js" {
           readonly length: number;
         },
     ragged: boolean | { head: boolean; tail: boolean },
-    openTs?: number | null
+    openTs?: number | null,
+    expectedWorkers?: Iterable<number> | null
   ): CompleteWindow | null;
 }

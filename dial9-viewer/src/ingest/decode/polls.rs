@@ -7,7 +7,7 @@
 
 use std::rc::Rc;
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::attribution::AttributionInterval;
 use super::clock::{ClockOffset, MonoNs};
@@ -69,7 +69,16 @@ impl CompleteWindow {
     /// `opened` is the file's first clock sync, written as the segment opens.
     /// Every event after it is in this file or a later one, so it bounds the
     /// start even when a worker parked across the open has no early events.
-    pub(crate) fn of(events: &[TraceEvent], opened: Option<MonoNs>) -> Option<Self> {
+    ///
+    /// `expected` holds the workers the writer listed for its named runtimes.
+    /// A listed worker with no events here (idle, or a lightly loaded worker
+    /// whose whole buffer went to the next file) may hide polls anywhere in
+    /// the file, so the window is empty.
+    pub(crate) fn of(
+        events: &[TraceEvent],
+        opened: Option<MonoNs>,
+        expected: &FxHashSet<u64>,
+    ) -> Option<Self> {
         let mut bounds: FxHashMap<u64, (MonoNs, MonoNs)> = FxHashMap::default();
         for event in events {
             let (worker_id, timestamp) = match event {
@@ -97,6 +106,15 @@ impl CompleteWindow {
                 .or_insert((timestamp, timestamp));
         }
         let latest_first = bounds.values().map(|(first, _)| *first).max()?;
+        if expected
+            .iter()
+            .any(|worker| *worker < 254 && !bounds.contains_key(worker))
+        {
+            return Some(Self {
+                start: opened.unwrap_or(MonoNs(u64::MAX)),
+                end: MonoNs(0),
+            });
+        }
         let start = opened.map_or(latest_first, |opened| opened.min(latest_first));
         let end = bounds.values().map(|(_, last)| *last).min()?;
         Some(Self { start, end })
@@ -853,7 +871,7 @@ mod tests {
             TraceEvent::PollStart(start_on(0, 900, 1)),
             TraceEvent::PollEnd(end_on(0, 910)),
         ];
-        let window = CompleteWindow::of(&events, None).unwrap();
+        let window = CompleteWindow::of(&events, None, &FxHashSet::default()).unwrap();
         assert_eq!(
             window,
             CompleteWindow {
@@ -893,7 +911,7 @@ mod tests {
             TraceEvent::PollStart(start_on(0, 900, 1)),
             TraceEvent::PollEnd(end_on(0, 910)),
         ];
-        let window = CompleteWindow::of(&events, None).unwrap();
+        let window = CompleteWindow::of(&events, None, &FxHashSet::default()).unwrap();
         let mut timeline = PollTimeline::reconstruct(&events);
         assert_eq!(timeline.drop_readiness_outside(window), 0);
         let delays: Vec<_> = timeline
@@ -931,7 +949,8 @@ mod tests {
             TraceEvent::PollStart(start_on(0, 900, 1)),
             TraceEvent::PollEnd(end_on(0, 910)),
         ];
-        let window = CompleteWindow::of(&events, opened.map(MonoNs)).unwrap();
+        let window =
+            CompleteWindow::of(&events, opened.map(MonoNs), &FxHashSet::default()).unwrap();
         assert_eq!(window.start, MonoNs(expected_start));
         let mut timeline = PollTimeline::reconstruct(&events);
         timeline.drop_readiness_outside(window);
@@ -956,7 +975,7 @@ mod tests {
             TraceEvent::PollEnd(end_on(0, 910)),
         ];
         assert_eq!(
-            CompleteWindow::of(&events, None),
+            CompleteWindow::of(&events, None, &FxHashSet::default()),
             Some(CompleteWindow {
                 start: MonoNs(100),
                 end: MonoNs(910)
@@ -977,7 +996,7 @@ mod tests {
             TraceEvent::PollStart(start_on(1, 300, 2)),
             TraceEvent::PollEnd(end_on(1, 310)),
         ];
-        let window = CompleteWindow::of(&events, None).unwrap();
+        let window = CompleteWindow::of(&events, None, &FxHashSet::default()).unwrap();
         assert!(window.start > window.end);
         let mut timeline = PollTimeline::reconstruct(&events);
         assert_eq!(timeline.drop_readiness_outside(window), 1);

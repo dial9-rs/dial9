@@ -253,4 +253,13 @@ describe("multi-runtime fixture (#596)", () => {
       Object.values(manifest.multiRuntime.runtimes)[0]
     );
   });
+
+  it("a capped parse that has not yet seen a listed runtime's workers infers no readiness", async () => {
+    // The first five events are on workers 0..3 only. The `journal` workers'
+    // polls could be anywhere, so no instant has every worker in view.
+    const trace = await parseTraceBuffer(readFixture(manifest.multiRuntime.file), { maxEvents: 5 });
+    const seen = new Set(trace.events.map((e) => e.workerId));
+    for (const id of Object.values(manifest.multiRuntime.runtimes)[0]!) expect(seen.has(id)).toBe(false);
+    expect(trace.completeWindow?.end).toBe(-Number.MAX_VALUE);
+  });
 });

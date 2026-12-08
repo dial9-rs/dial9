@@ -1722,6 +1722,11 @@
      *   the bytes were cut mid-frame. It is bounded by the earliest last event
      *   of any worker. An idle worker cannot be told from one whose events
      *   went elsewhere, so this can be tighter than needed, never looser.
+     * - `expectedWorkers` lists the workers the writer named in its
+     *   `runtime.<name>` metadata. A listed worker with no events here (a
+     *   lightly loaded worker whose whole buffer went to the next file, or an
+     *   idle one) may hide polls anywhere in the load: the head falls back to
+     *   `openTs` (empty when unknown) and a ragged tail leaves no window.
      *
      * An edge that is not ragged is `-Number.MAX_VALUE` / `Number.MAX_VALUE`
      * (finite, so it survives JSON). `start > end` when no instant has every
@@ -1730,9 +1735,10 @@
      * @param {{eventType: ArrayLike<number>, ts: ArrayLike<number>, workerId: ArrayLike<number>, length: number}|Array<{eventType:number,timestamp:number,workerId:number}>} events
      * @param {boolean|{head: boolean, tail: boolean}} ragged  `true` for both edges
      * @param {number|null} [openTs]
+     * @param {Iterable<number>|null} [expectedWorkers]
      * @returns {{start: number, end: number}|null}
      */
-    function deriveCompleteWindow(events, ragged, openTs) {
+    function deriveCompleteWindow(events, ragged, openTs, expectedWorkers) {
         const head = typeof ragged === "object" ? !!ragged.head : !!ragged;
         const tail = typeof ragged === "object" ? !!ragged.tail : !!ragged;
         if (!head && !tail) return null;
@@ -1760,13 +1766,21 @@
             }
         }
         if (first.size === 0) return null;
+        let unseen = false;
+        for (const worker of expectedWorkers ?? []) {
+            if (worker < 254 && !first.has(worker)) unseen = true;
+        }
         let start = -UNBOUNDED;
         if (head) {
-            for (const ts of first.values()) if (ts > start) start = ts;
+            if (unseen) start = UNBOUNDED;
+            else for (const ts of first.values()) if (ts > start) start = ts;
             if (openTs != null && openTs > 0 && openTs < start) start = openTs;
         }
         let end = UNBOUNDED;
-        if (tail) for (const ts of last.values()) if (ts < end) end = ts;
+        if (tail) {
+            if (unseen) end = -UNBOUNDED;
+            else for (const ts of last.values()) if (ts < end) end = ts;
+        }
         return { start, end };
     }
 
@@ -1936,6 +1950,7 @@
                     state.truncatedTail,
             },
             state.firstClockSyncTs,
+            [...runtimeWorkers.values()].flat(),
         );
         // Set Range drops runtime events before `startTime` but keeps spawns
         // (an uncapped frame), so a spawn before the range lost its first

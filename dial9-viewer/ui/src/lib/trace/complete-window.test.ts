@@ -108,6 +108,43 @@ describe("deriveCompleteWindow", () => {
     // An open after the latest first event cannot narrow the window.
     expect(deriveCompleteWindow(late, true, 350 * US)!.start).toBe(300 * US);
   });
+
+  describe("with the writer's runtime worker list", () => {
+    // Only worker 0 is seen; the writer listed workers 0 and 1. Worker 1's
+    // whole buffer can be in the next file, so its polls can be anywhere.
+    const onlyW0 = EVENTS.filter((e) => (e as { workerId?: number }).workerId !== 1);
+
+    it("leaves no window at a ragged tail when a listed worker has no events", () => {
+      const w = deriveCompleteWindow(onlyW0, { head: false, tail: true }, null, [0, 1])!;
+      expect(w.end).toBe(-Number.MAX_VALUE);
+    });
+
+    it("falls back to the file's open at a ragged head, or to nothing without it", () => {
+      expect(deriveCompleteWindow(onlyW0, { head: true, tail: false }, 80 * US, [0, 1])!.start).toBe(80 * US);
+      expect(deriveCompleteWindow(onlyW0, { head: true, tail: false }, null, [0, 1])!.start).toBe(Number.MAX_VALUE);
+    });
+
+    it("changes nothing when every listed worker is seen, or for the sentinels", () => {
+      expect(deriveCompleteWindow(EVENTS, true, null, [0, 1, 254, 255])).toEqual(WINDOW);
+      expect(deriveCompleteWindow(EVENTS, false, null, [0, 1, 2])).toBeNull();
+    });
+
+    it("drops the wakes whose polls may be on the unseen worker (fat and columnar)", () => {
+      const r = buildWorkerSpans(onlyW0, [0], 2010 * US);
+      const store = ColumnarWorkerSpans.fromWorkerSpans(r.workerSpans as never);
+      const both = (completeWindow: { start: number; end: number } | null) => {
+        const fat = computeSchedulingDelays(r.workerSpans, [0], r.wakesByTask, { completeWindow });
+        const col = [...store.schedulingDelays([0], WakeIndex.fromRecords(r.wakesByTask), completeWindow)];
+        expect(col.map((d) => [d.pollTime, d.delay])).toEqual(fat.map((d) => [d.pollTime, d.delay]));
+        return fat.filter((d) => d.taskId === 7).map((d) => [d.pollTime / US, d.delay / US]);
+      };
+      // Without worker 1's list entry, its consuming poll at +205 is unseen
+      // and both of task 7's polls get a wake that is not theirs.
+      const seenOnly = deriveCompleteWindow(onlyW0, { head: false, tail: true }, null, null);
+      expect(both(seenOnly)).toEqual([[400, 200], [1000, 300]]);
+      expect(both(deriveCompleteWindow(onlyW0, { head: false, tail: true }, null, [0, 1]))).toEqual([]);
+    });
+  });
 });
 
 describe("a trace cut mid-frame", () => {

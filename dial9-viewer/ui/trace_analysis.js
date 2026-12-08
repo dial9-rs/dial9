@@ -996,18 +996,12 @@
       if (bi < 0) continue;
       const wake = wakes[bi];
       let effectiveWake = wake.timestamp;
-      // Did that wake land inside an EARLIER poll (index < pi)? The original
-      // O(P^2) loop scanned earlier polls and took the FIRST (lowest-index) one
-      // containing the wake. Binary search the rightmost poll whose
-      // start <= wake.timestamp — the only candidates that can contain it are
-      // that poll and its immediate predecessors (polls are non-overlapping and
-      // sorted, so their `end`s are non-decreasing; an earlier poll contains the
-      // wake only at an exact shared boundary, end == wake == next.start). Walk
-      // left across that contiguous boundary run to the lowest-index member so
-      // the result matches the original "first match wins" semantics exactly
-      // (which, at such a boundary, yields effectiveWake == wake.timestamp — no
-      // bump — rather than the later poll's end). The walk spans only a tiny
-      // boundary chain, so the pass stays O(P·logP + P·logW) overall.
+      // Did that wake land inside an EARLIER poll (index < pi)? Polls are
+      // sorted and non-overlapping, so only the rightmost poll starting at or
+      // before the wake can contain it. At a shared boundary (end == wake ==
+      // next.start) that is the later poll: the wake lands within the poll
+      // starting at it, as in computeSchedulingDelays and the columnar store.
+      // O(P·logP + P·logW) overall.
       let plo = 0, phi = pi - 1, pbest = -1;
       while (plo <= phi) {
         const pmid = (plo + phi) >> 1;
@@ -1016,10 +1010,7 @@
       }
       // An earlier poll starting after the wake already consumed it.
       if (pbest + 1 < pi && polls[pbest + 1].start < s.start) continue;
-      if (pbest >= 0 && wake.timestamp <= polls[pbest].end) {
-        while (pbest > 0 && polls[pbest - 1].end >= wake.timestamp) pbest--;
-        effectiveWake = polls[pbest].end;
-      }
+      if (pbest >= 0 && wake.timestamp <= polls[pbest].end) effectiveWake = polls[pbest].end;
       const delay = s.start - effectiveWake;
       if (!inCompleteWindow(completeWindow, effectiveWake, s.start)) continue;
       if (delay >= 0 && delay < 1e9) result[pi] = { wake, effectiveWake };

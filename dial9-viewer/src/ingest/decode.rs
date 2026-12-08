@@ -124,6 +124,7 @@ pub(crate) fn decode_samples_with_stats(
         mut first_clock_sync_mono,
         segment_metadata_boot_id,
         segment_complete,
+        runtime_workers,
         legacy_enters,
         legacy_exits,
         legacy_closes,
@@ -187,7 +188,8 @@ pub(crate) fn decode_samples_with_stats(
     let t_polls = Instant::now();
     let mut poll_timeline = polls::PollTimeline::reconstruct(&events);
     if segment_complete == Some(false)
-        && let Some(window) = polls::CompleteWindow::of(&events, first_clock_sync_mono)
+        && let Some(window) =
+            polls::CompleteWindow::of(&events, first_clock_sync_mono, &runtime_workers)
     {
         stats.readiness_outside_complete_window = poll_timeline.drop_readiness_outside(window);
     }
@@ -773,6 +775,101 @@ mod tests {
             stats.readiness_outside_complete_window,
             u64::from(expected_tail_delay.is_none())
         );
+    }
+
+    /// A lightly loaded worker's whole buffer can land in the next file, so a
+    /// file sealed incomplete may show nothing of it. Here worker 1 polled
+    /// task 7 between the wake at 700 and worker 0's poll at 1000, but none of
+    /// its events are in the file. The writer still lists it under its
+    /// runtime, so no instant has every worker in view and the 300ns pairing
+    /// is dropped. Without the listing the window cannot know about it.
+    #[rstest::rstest]
+    #[case::listed_worker_unseen("0,1", None)]
+    #[case::every_listed_worker_seen("0", Some(300))]
+    fn a_listed_worker_with_no_events_leaves_no_complete_window(
+        #[case] runtime_workers: &str,
+        #[case] expected: Option<u64>,
+    ) {
+        use dial9_trace_format::TraceEvent;
+        use dial9_trace_format::encoder::Encoder;
+
+        #[derive(TraceEvent)]
+        struct PollStartEvent {
+            #[traceevent(timestamp)]
+            timestamp_ns: u64,
+            worker_id: u64,
+            task_id: u64,
+        }
+        #[derive(TraceEvent)]
+        struct PollEndEvent {
+            #[traceevent(timestamp)]
+            timestamp_ns: u64,
+            worker_id: u64,
+        }
+        #[derive(TraceEvent)]
+        struct WakeEventEvent {
+            #[traceevent(timestamp)]
+            timestamp_ns: u64,
+            waker_task_id: u64,
+            woken_task_id: u64,
+        }
+        #[derive(TraceEvent)]
+        struct SegmentMetadataEvent {
+            #[traceevent(timestamp)]
+            timestamp_ns: u64,
+            entries: Vec<(String, String)>,
+        }
+
+        let mut enc = Encoder::new();
+        enc.write(&SegmentMetadataEvent {
+            timestamp_ns: 50,
+            entries: vec![("runtime.main".to_string(), runtime_workers.to_string())],
+        })
+        .unwrap();
+        let mut poll = |task_id, start| {
+            enc.write(&PollStartEvent {
+                timestamp_ns: start,
+                worker_id: 0,
+                task_id,
+            })
+            .unwrap();
+            enc.write(&PollEndEvent {
+                timestamp_ns: start + 10,
+                worker_id: 0,
+            })
+            .unwrap();
+        };
+        poll(1, 100);
+        poll(1, 2000);
+        enc.write(&WakeEventEvent {
+            timestamp_ns: 700,
+            waker_task_id: 1,
+            woken_task_id: 7,
+        })
+        .unwrap();
+        enc.write(&PollStartEvent {
+            timestamp_ns: 1000,
+            worker_id: 0,
+            task_id: 7,
+        })
+        .unwrap();
+        enc.write(&PollEndEvent {
+            timestamp_ns: 1010,
+            worker_id: 0,
+        })
+        .unwrap();
+        enc.write(&SegmentMetadataEvent {
+            timestamp_ns: 2100,
+            entries: vec![("segment.complete".to_string(), "false".to_string())],
+        })
+        .unwrap();
+
+        let ((_, _, polls, _), _) = decode_samples_with_stats(&enc.into_inner(), "test").unwrap();
+        let poll = polls
+            .iter()
+            .find(|poll| poll.task_id == 7 && poll.start_ns == 1000)
+            .unwrap();
+        assert_eq!(poll.scheduling_delay_ns, expected);
     }
 
     fn load_demo_trace() -> Vec<u8> {
