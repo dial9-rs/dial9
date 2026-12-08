@@ -18,8 +18,9 @@
 //! 1. Call `start(interval_ns)` once in the main thread to install the SIGPROF handler.
 //! 2. Each thread calls `register_thread` from its own context to arm a per-thread
 //!    timer, and `unregister_thread` (same thread) to tear it down.
-//! 3. `disable` and `enable` pause sampling without disarming the timers, so resuming
-//!    doesn't require re-registration.
+//! 3. `disable` disarms every registered timer, so a paused process takes no
+//!    SIGPROF at all; `enable` re-arms them. Threads may still register while
+//!    paused: their timer is created disarmed and armed on `enable`.
 //! 4. Teardown: `disarm_all_timers` disarms timers globally (called automatically on
 //!    `CtimerSampler` drop). A subsequent `start` is required to sample again, and
 //!    each thread must call `register_thread` again, which re-arms the timer it kept.
@@ -29,6 +30,7 @@ use std::io;
 use std::mem;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use crate::sys::linux::gettid;
@@ -37,8 +39,43 @@ use dial9_core::rate_limited;
 use libc::{timer_create, timer_delete, timer_gettime, timer_settime};
 
 static INTERVAL_NS: AtomicI64 = AtomicI64::new(0);
-/// Whether sampling is currently enabled. Toggled by `disable`/`enable`.
+/// Whether the engine is started: set by `start`, cleared by
+/// `disarm_all_timers`. Threads can only register while this is set.
 static RUNNING: AtomicBool = AtomicBool::new(false);
+/// Whether sampling is paused by `disable`. Separate from `RUNNING` so a
+/// paused engine still lets threads register; the signal handler no-ops while
+/// this is set (covers a signal already in flight when `disable` disarms).
+static PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// A `timer_t` that can cross threads. POSIX timer ids are process-wide, so
+/// any thread may `timer_settime` another thread's timer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TimerId(libc::timer_t);
+// SAFETY: a `timer_t` is an opaque kernel id, valid from any thread of the
+// process until `timer_delete`.
+unsafe impl Send for TimerId {}
+
+/// Every registered thread's timer, so `disable`/`enable` can disarm and re-arm
+/// them all. Also serializes arming against `timer_delete` in
+/// `unregister_thread`, so no timer is armed after it is deleted. Never
+/// touched from the signal handler.
+static TIMERS: Mutex<Vec<TimerId>> = Mutex::new(Vec::new());
+
+/// The registry is a plain list of ids, still consistent after a panic
+/// elsewhere, so a poisoned lock is safe to keep using.
+fn timers() -> MutexGuard<'static, Vec<TimerId>> {
+    TIMERS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Arm (`spec` = interval) or disarm (`spec` = zero) one timer.
+fn set_timer(t: TimerId, spec: &libc::itimerspec) -> io::Result<()> {
+    // SAFETY: `t` is a live timer id (callers hold `TIMERS`, and ids leave it
+    // before `timer_delete`); `spec` is a valid reference; `old_value` is null.
+    if unsafe { timer_settime(t.0, 0, spec, ptr::null_mut()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
 /// One-way flag to tell the signal handler to self-disarm each thread's timer.
 static DISARM_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -83,19 +120,39 @@ pub unsafe fn start(
 
     INTERVAL_NS.store(interval_ns, Ordering::Release);
     DISARM_REQUESTED.store(false, Ordering::Release);
+    PAUSED.store(false, Ordering::Release);
     RUNNING.store(true, Ordering::Release);
     Ok(())
 }
 
-/// Disable sampling process-wide. Reversible via `enable`. Per-thread timers
-/// stay armed and keep firing SIGPROF, but the handler no-ops while paused.
+/// Pause sampling process-wide: disarm every registered timer, so no thread
+/// takes SIGPROF until `enable`. Idempotent.
 pub fn disable() {
-    RUNNING.store(false, Ordering::Release);
+    let timers = timers();
+    PAUSED.store(true, Ordering::Release);
+    // SAFETY: a zero-filled `itimerspec` disarms (all-zero interval and value).
+    let zero: libc::itimerspec = unsafe { mem::zeroed() };
+    for &t in timers.iter() {
+        if let Err(e) = set_timer(t, &zero) {
+            rate_limited!(Duration::from_secs(60), {
+                tracing::warn!("ctimer: disarming a timer on pause failed: {e}");
+            });
+        }
+    }
 }
 
-/// Re-enable sampling after `disable`.
+/// Resume sampling after `disable`: re-arm every registered timer. Idempotent.
 pub fn enable() {
-    RUNNING.store(true, Ordering::Release);
+    let timers = timers();
+    PAUSED.store(false, Ordering::Release);
+    let spec = interval_spec(INTERVAL_NS.load(Ordering::Acquire));
+    for &t in timers.iter() {
+        if let Err(e) = set_timer(t, &spec) {
+            rate_limited!(Duration::from_secs(60), {
+                tracing::warn!("ctimer: re-arming a timer on resume failed: {e}");
+            });
+        }
+    }
 }
 
 /// Requests that all timers are disarmed.
@@ -105,8 +162,9 @@ pub fn disarm_all_timers() {
     RUNNING.store(false, Ordering::Release);
 }
 
+/// Whether the signal handler should take a sample: started and not paused.
 pub fn is_running() -> bool {
-    RUNNING.load(Ordering::Acquire)
+    RUNNING.load(Ordering::Acquire) && !PAUSED.load(Ordering::Acquire)
 }
 
 pub fn is_disarm_requested() -> bool {
@@ -186,6 +244,13 @@ pub fn register_thread() -> Result<(), io::Error> {
     let interval = INTERVAL_NS.load(Ordering::Acquire);
 
     if let Some(timerid) = THREAD_TIMER.with(|c| c.get()) {
+        // Under the registry lock, like a new timer below. While paused,
+        // `disable` has disarmed this timer (it stays registered until
+        // `unregister_thread`) and `enable` re-arms it, so leave it alone.
+        let _timers = timers();
+        if PAUSED.load(Ordering::Acquire) {
+            return Ok(());
+        }
         // SAFETY: `THREAD_TIMER` holds the timer this thread created; only
         // `unregister_thread` deletes it, and it clears the slot first.
         return unsafe { ensure_armed(timerid, interval) };
@@ -208,12 +273,17 @@ pub fn register_thread() -> Result<(), io::Error> {
         return Err(io::Error::last_os_error());
     }
 
-    let spec = interval_spec(interval);
-
-    // SAFETY: `timerid` is from successful `timer_create`, `spec` is a stack-local reference,
-    // `old_value` is null (allowed).
-    if unsafe { timer_settime(timerid, 0, &spec, ptr::null_mut()) } != 0 {
-        let err = io::Error::last_os_error();
+    // Arm under the registry lock so a concurrent `disable`/`enable` either
+    // sees this timer or has already set `PAUSED` for us to read. A thread
+    // registering while paused leaves its timer disarmed; `enable` arms it.
+    let mut timers = timers();
+    let armed = if PAUSED.load(Ordering::Acquire) {
+        Ok(())
+    } else {
+        set_timer(TimerId(timerid), &interval_spec(interval))
+    };
+    if let Err(err) = armed {
+        drop(timers);
         // Best-effort cleanup on failure.
         // SAFETY: same `timerid`, valid to delete after a failed `timer_settime`.
         if unsafe { timer_delete(timerid) } != 0 {
@@ -226,6 +296,8 @@ pub fn register_thread() -> Result<(), io::Error> {
         }
         return Err(err);
     }
+    timers.push(TimerId(timerid));
+    drop(timers);
 
     THREAD_TIMER.with(|c| c.set(Some(timerid)));
     Ok(())
@@ -236,6 +308,10 @@ pub fn register_thread() -> Result<(), io::Error> {
 pub fn unregister_thread() {
     THREAD_TIMER.with(|c| {
         if let Some(t) = c.take() {
+            // Leave the registry before `timer_delete`, under its lock, so
+            // `enable` can never arm a deleted id.
+            let mut timers = timers();
+            timers.retain(|&id| id != TimerId(t));
             // SAFETY: zero-filled `libc::itimerspec` disarms the timer (all-zero interval and value).
             let zero: libc::itimerspec = unsafe { mem::zeroed() };
             // Best-effort disarm before delete.
@@ -413,5 +489,45 @@ mod tests {
             count >= 50,
             "expected >=50 effective samples from 200ms of CPU at 1kHz, got {count}"
         );
+    }
+    /// `disable` must silence the timers themselves, not just make the handler
+    /// no-op: `counting_handler` counts every delivered SIGPROF regardless of
+    /// pause state. And a thread registering while paused, new or already
+    /// registered, must succeed (a new one used to fail, losing that thread's
+    /// samples for good) and stay disarmed until `enable`.
+    #[test]
+    fn pause_disarms_timers_and_still_lets_threads_register() {
+        let _g = TEST_LOCK.lock().unwrap();
+        unsafe { start(1_000_000, counting_handler) }.expect("start");
+        register_thread().expect("register main test thread");
+
+        disable();
+        // Re-registering an already-registered thread re-arms its timer
+        // unless it is already armed; while paused it must stay disarmed.
+        register_thread().expect("re-register while paused");
+        SAMPLE_COUNT.store(0, Ordering::Relaxed);
+        burn_cpu(100_000_000);
+        let registered_while_paused = std::thread::spawn(|| {
+            let registered = register_thread();
+            burn_cpu(50_000_000);
+            unregister_thread();
+            registered
+        })
+        .join()
+        .expect("paused-registration thread");
+        let while_paused = SAMPLE_COUNT.load(Ordering::Relaxed);
+
+        enable();
+        burn_cpu(100_000_000);
+        let after_resume = SAMPLE_COUNT.load(Ordering::Relaxed);
+
+        unregister_thread();
+        RUNNING.store(false, Ordering::Release);
+        PAUSED.store(false, Ordering::Release);
+        DISARM_REQUESTED.store(false, Ordering::Release);
+
+        registered_while_paused.expect("registering while paused must succeed");
+        assert_eq!(while_paused, 0, "no SIGPROF may be delivered while paused");
+        assert!(after_resume > 0, "enable must re-arm the timers");
     }
 }

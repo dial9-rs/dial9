@@ -7,6 +7,10 @@
 use std::io;
 use std::num::NonZeroUsize;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use dial9_core::rate_limited;
 
 use perf_event_data::Record;
 use perf_event_data::endian::Little;
@@ -119,13 +123,17 @@ impl std::fmt::Display for RingMlockBudgetError {
 
 impl std::error::Error for RingMlockBudgetError {}
 
-/// Open a perf event fd, mmap a ring buffer of `page_count` data pages, and
-/// enable it.
+/// Open a perf event fd and mmap a ring buffer of `page_count` data pages,
+/// enabling it only when `enable` is set. A sampler paused by
+/// [`SamplerBackend::disable`] opens new events disabled so a thread that
+/// starts tracking during a pause doesn't quietly resume sampling for the
+/// whole process.
 fn open_perf_event(
     attr: &mut perf_event_attr,
     pid: i32,
     cpu: i32,
     page_count: usize,
+    enable: bool,
 ) -> io::Result<PerfEvent> {
     let page_size = page_size();
     let data_size = page_count * page_size;
@@ -171,7 +179,9 @@ fn open_perf_event(
 
     let ring = unsafe { RingBuffer::new(base as *mut u8, data_size as u64, mmap_size) };
 
-    if unsafe { perf_event_open_sys::ioctls::ENABLE(fd, 0) } < 0 {
+    // `attr.disabled` is set in `build_attr`, so an event only starts counting
+    // once this ioctl runs.
+    if enable && unsafe { perf_event_open_sys::ioctls::ENABLE(fd, 0) } < 0 {
         let err = io::Error::last_os_error();
         unsafe { libc::close(fd) };
         return Err(err);
@@ -191,6 +201,10 @@ pub(super) struct PerfSamplerImpl {
     page_count: usize,
     /// Samples the kernel dropped on full rings, not yet taken by `take_lost`.
     lost: u64,
+    /// Whether `disable` has been called without a matching `enable`. Read by
+    /// `track_current_thread` so events opened during a pause stay disabled.
+    /// An `AtomicBool` because `disable`/`enable` only take `&self`.
+    paused: AtomicBool,
 }
 
 impl PerfSamplerImpl {
@@ -206,7 +220,7 @@ impl PerfSamplerImpl {
 
         if is_event_based {
             // Single fd, cpu=-1, pid=target process
-            events.push(open_perf_event(&mut attr, pid, -1, page_count)?);
+            events.push(open_perf_event(&mut attr, pid, -1, page_count, true)?);
         } else {
             // With inherit + sampling, the kernel forbids cpu=-1 for mmap. We open
             // one event per CPU in the process's affinity mask. Using affinity
@@ -216,7 +230,7 @@ impl PerfSamplerImpl {
             let cpus = get_affinity_cpus()?;
             events.reserve(cpus.len());
             for &cpu in &cpus {
-                events.push(open_perf_event(&mut attr, pid, cpu, page_count)?);
+                events.push(open_perf_event(&mut attr, pid, cpu, page_count, true)?);
             }
         }
 
@@ -229,6 +243,7 @@ impl PerfSamplerImpl {
             max_tracked_threads: config.max_tracked_threads,
             page_count,
             lost: 0,
+            paused: AtomicBool::new(false),
         })
     }
 
@@ -262,6 +277,7 @@ impl PerfSamplerImpl {
             max_tracked_threads: config.max_tracked_threads,
             page_count,
             lost: 0,
+            paused: AtomicBool::new(false),
         })
     }
 
@@ -427,7 +443,8 @@ impl super::sampler::SamplerBackend for PerfSamplerImpl {
                 self.max_tracked_threads
             )));
         }
-        let mut ev = open_perf_event(&mut self.attr, 0, -1, self.page_count)?;
+        let enable = !self.paused.load(Ordering::Relaxed);
+        let mut ev = open_perf_event(&mut self.attr, 0, -1, self.page_count, enable)?;
         // open_perf_event stores tid=0 (the "current thread" sentinel passed to
         // perf_event_open). Resolve to the real tid so stop_tracking_current_thread
         // can find this event later.
@@ -517,16 +534,39 @@ impl super::sampler::SamplerBackend for PerfSamplerImpl {
 
     /// Pause collection. Ring buffers remain mapped and pending samples can
     /// still be drained. Reversible via `enable`.
+    ///
+    /// A failed ioctl leaves that event sampling, so it is logged: this is
+    /// what a recorder's `disable()` relies on to stop CPU profiling.
     fn disable(&self) {
+        self.paused.store(true, Ordering::Relaxed);
         for ev in &self.events {
-            unsafe { perf_event_open_sys::ioctls::DISABLE(ev.fd, 0) };
+            // SAFETY: `ev.fd` is a perf event fd this sampler opened and still owns.
+            if unsafe { perf_event_open_sys::ioctls::DISABLE(ev.fd, 0) } < 0 {
+                let err = io::Error::last_os_error();
+                rate_limited!(Duration::from_secs(60), {
+                    tracing::warn!(
+                        fd = ev.fd,
+                        "perf: PERF_EVENT_IOC_DISABLE failed, the event keeps sampling: {err}"
+                    );
+                });
+            }
         }
     }
 
     /// Resume collection after disable().
     fn enable(&self) {
+        self.paused.store(false, Ordering::Relaxed);
         for ev in &self.events {
-            unsafe { perf_event_open_sys::ioctls::ENABLE(ev.fd, 0) };
+            // SAFETY: `ev.fd` is a perf event fd this sampler opened and still owns.
+            if unsafe { perf_event_open_sys::ioctls::ENABLE(ev.fd, 0) } < 0 {
+                let err = io::Error::last_os_error();
+                rate_limited!(Duration::from_secs(60), {
+                    tracing::warn!(
+                        fd = ev.fd,
+                        "perf: PERF_EVENT_IOC_ENABLE failed, the event stays paused: {err}"
+                    );
+                });
+            }
         }
     }
 }

@@ -97,6 +97,8 @@ fn builder_with<M: BufferMode>(writer: Option<SegmentWriter<M>>) -> RecorderBuil
         #[cfg(feature = "pipeline")]
         pending_dump_trigger: None,
         enabled: true,
+        #[cfg(feature = "test-util")]
+        manual_flush: false,
     }
 }
 
@@ -193,6 +195,9 @@ pub struct RecorderBuilder<M: BufferMode = Disk> {
     /// Whether [`build`](RecorderBuilder::build) starts recording. See
     /// [`paused`](RecorderBuilder::paused).
     enabled: bool,
+    /// See [`manual_flush`](RecorderBuilder::manual_flush).
+    #[cfg(feature = "test-util")]
+    manual_flush: bool,
 }
 
 impl<M: BufferMode> std::fmt::Debug for RecorderBuilder<M> {
@@ -327,6 +332,12 @@ impl<M: BufferMode> RecorderBuilder<M> {
             dump_trigger: self.pending_dump_trigger,
             state: pipeline_state.clone(),
         });
+        #[cfg(feature = "test-util")]
+        let shared = {
+            let mut shared = shared;
+            shared.manual_flush = self.manual_flush;
+            shared
+        };
         let shared = Arc::new(shared);
         for source in sources {
             shared.push_source(source);
@@ -379,6 +390,19 @@ impl<M: BufferMode> RecorderBuilder<M> {
             recorder.enable();
         }
         recorder
+    }
+
+    /// Test-only: record, but keep the flush thread away from the sources and
+    /// the collector until shutdown, so the test drives
+    /// `SharedState::flush_sources` and drains the collector itself.
+    ///
+    /// Use this instead of [`paused`](Self::paused) for that: a paused
+    /// recorder now stops its sources' sampling (CPU sampler, memory
+    /// profiler), so a hand-driven drain of one would find nothing.
+    #[cfg(feature = "test-util")]
+    pub fn manual_flush(mut self) -> Self {
+        self.manual_flush = true;
+        self
     }
 
     /// Build without recording. [`Recorder::enable`] starts it later.

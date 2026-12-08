@@ -467,6 +467,45 @@ mod tests {
         }
     }
 
+    /// Counts `on_recording_enabled`/`on_recording_disabled` calls. Stands in
+    /// for a source with its own self-driven sampling (an OS timer, a perf
+    /// fd) that must be told to start and stop, not just left undrained.
+    #[derive(Default)]
+    struct ToggleCounts {
+        enabled: AtomicUsize,
+        disabled: AtomicUsize,
+        /// Flush cycles run; a flush runs every cycle while recording.
+        flushes: AtomicUsize,
+    }
+    struct RecordingToggleSource {
+        counts: Arc<ToggleCounts>,
+    }
+    impl RecordingToggleSource {
+        fn new() -> (Self, Arc<ToggleCounts>) {
+            let counts = Arc::new(ToggleCounts::default());
+            (
+                Self {
+                    counts: counts.clone(),
+                },
+                counts,
+            )
+        }
+    }
+    impl Source for RecordingToggleSource {
+        fn flush(&mut self, _ctx: &FlushContext<'_>) {
+            self.counts.flushes.fetch_add(1, Ordering::Relaxed);
+        }
+        fn on_recording_enabled(&mut self) {
+            self.counts.enabled.fetch_add(1, Ordering::Relaxed);
+        }
+        fn on_recording_disabled(&mut self) {
+            self.counts.disabled.fetch_add(1, Ordering::Relaxed);
+        }
+        fn name(&self) -> &'static str {
+            "recording_toggle"
+        }
+    }
+
     #[derive(Debug, dial9_trace_format::TraceEvent)]
     struct MarkerEvent {
         #[traceevent(timestamp)]
@@ -802,5 +841,42 @@ mod tests {
             "expected exactly one warning per source (rate limit should suppress repeats \
              within the 60s window), got {warned_sources:?}"
         );
+    }
+
+    #[test]
+    fn sources_are_told_about_each_recording_transition_exactly_once() {
+        let writer = MemoryBuffer::builder()
+            .max_total_size(1024 * 1024)
+            .max_segment_size(256)
+            .build()
+            .unwrap();
+
+        let (source, counts) = RecordingToggleSource::new();
+        let mut recorder = recorder(writer).source(source).paused().build();
+        let load = |c: &AtomicUsize| c.load(Ordering::Relaxed);
+
+        wait_until(|| load(&counts.disabled) == 1, Duration::from_secs(5));
+
+        recorder.handle().enable();
+        wait_until(|| load(&counts.enabled) == 1, Duration::from_secs(5));
+        // Many recording cycles pass without another enable call.
+        let flushes = load(&counts.flushes);
+        wait_until(
+            || load(&counts.flushes) >= flushes + 20,
+            Duration::from_secs(5),
+        );
+        assert_eq!(
+            load(&counts.enabled),
+            1,
+            "a steady enabled state must not re-call on_recording_enabled every cycle"
+        );
+
+        recorder.handle().disable();
+        wait_until(|| load(&counts.disabled) == 2, Duration::from_secs(5));
+
+        // The shutdown cycle runs with recording off: no further transitions.
+        recorder.stop_flush_thread();
+        assert_eq!(load(&counts.enabled), 1);
+        assert_eq!(load(&counts.disabled), 2);
     }
 }

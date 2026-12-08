@@ -135,6 +135,13 @@ fn next_gap(rng: &mut SplitMix64, sample_rate_bytes: u64) -> i64 {
 /// Allocator hook: called from `Dial9Allocator::alloc` after the inner
 /// allocation succeeds (`ptr` is non-null).
 ///
+/// Callers only call this while [`MemoryProfilerInner::is_sampling`]: the
+/// allocator checks it before the inner allocation, realloc in
+/// [`on_realloc_success`]. Skipping the whole call while paused, rather than
+/// only `record_sample`, leaves the per-thread countdown where it was, so
+/// re-enabling resumes at the configured rate instead of sampling a burst of
+/// allocations against a counter driven far below zero.
+///
 /// SAFETY: must be allocation-free — see module docs.
 #[inline]
 pub(crate) fn on_alloc(inner: &MemoryProfilerInner, ptr: *mut u8, size: usize) {
@@ -515,10 +522,14 @@ pub(crate) fn on_realloc_success(
     new_ptr: *mut u8,
     new_size: usize,
 ) {
+    // The free side runs paused or not: the old block may have been sampled
+    // before a pause, and its liveset entry was already taken above.
     if state.shutdown || state.taken.is_some() {
         record_realloc_free(inner, old_ptr, &state);
     }
-    on_alloc(inner, new_ptr, new_size);
+    if inner.is_sampling() {
+        on_alloc(inner, new_ptr, new_size);
+    }
 }
 
 #[cold]
@@ -605,8 +616,8 @@ mod tests {
     use crate::memory_profiling::profiler::MemoryProfilerInner;
     use crate::memory_profiling::ring::RingBuffers;
     use crate::unwinder::Unwinder;
-    use dial9_core::handle::Dial9Handle;
     use dial9_core::sampling::SplitMix64;
+    use dial9_core::test_util::standalone_handle;
     use std::sync::Arc;
 
     /// Reset this thread's sampling state to a deterministic seed.
@@ -656,7 +667,7 @@ mod tests {
         let rings = Arc::new(RingBuffers::new(ring_capacity, ring_capacity));
         MemoryProfilerInner {
             unwinder,
-            handle: Dial9Handle::disabled(),
+            handle: standalone_handle(),
             rings,
             sample_rate_bytes,
             liveset: None,
@@ -973,7 +984,7 @@ mod tests {
         ));
         MemoryProfilerInner {
             unwinder,
-            handle: Dial9Handle::disabled(),
+            handle: standalone_handle(),
             rings,
             sample_rate_bytes,
             liveset: Some(liveset),
@@ -1293,6 +1304,67 @@ mod tests {
         assert!(
             inner.rings.free_queue.is_empty(),
             "a dealloc for a never-sampled address must not push a RawFree"
+        );
+    }
+
+    /// Regression test: a paused recorder must not sample. The allocator
+    /// checks [`MemoryProfilerInner::is_sampling`] before `alloc`, and realloc
+    /// checks it before its alloc-of-new; this pins the realloc side and the
+    /// flag itself. While paused the per-thread countdown must not move, or
+    /// re-enabling would sample a burst against a counter far below zero.
+    #[test]
+    fn paused_recorder_does_not_sample_or_drift_counter() {
+        let handle = standalone_handle();
+        let unwinder = Unwinder::install().expect("unwinder install");
+        let rings = Arc::new(RingBuffers::new(256, 256));
+        let inner = Arc::new(MemoryProfilerInner {
+            unwinder,
+            handle: handle.clone(),
+            rings,
+            sample_rate_bytes: 1_000,
+            liveset: None,
+            rng_seed: Some(0),
+        });
+        assert!(inner.is_sampling(), "an enabled handle samples");
+
+        let inner_for_thread = Arc::clone(&inner);
+        let paused_samples = std::thread::spawn(move || {
+            seed_thread_sampling_state(0x1357_9BDF, 1_000);
+            let (old, new) = (0xABC0_usize as *mut u8, 0xDEF0_usize as *mut u8);
+            let counter = || SAMPLE_STATE.with(|c| c.borrow().next_sample_bytes);
+            let before = counter();
+
+            handle.disable();
+            assert!(
+                !inner_for_thread.is_sampling(),
+                "a paused handle must not sample"
+            );
+            // Each 10 KB realloc would blow past the 1 KB mean gap if counted.
+            for _ in 0..100 {
+                let state = on_realloc_before(&inner_for_thread, old);
+                on_realloc_success(&inner_for_thread, old, state, new, 10_000);
+            }
+            assert_eq!(
+                counter(),
+                before,
+                "the countdown must not move while paused"
+            );
+            let paused_samples = inner_for_thread.rings.alloc_queue.len();
+
+            handle.enable();
+            for _ in 0..100 {
+                let state = on_realloc_before(&inner_for_thread, old);
+                on_realloc_success(&inner_for_thread, old, state, new, 10_000);
+            }
+            paused_samples
+        })
+        .join()
+        .expect("scenario thread");
+
+        assert_eq!(paused_samples, 0, "nothing may be sampled while paused");
+        assert!(
+            !inner.rings.alloc_queue.is_empty(),
+            "sampling must resume once recording is re-enabled"
         );
     }
 }

@@ -98,6 +98,37 @@ pub trait Source: Any + Send {
     /// tracking the current thread.
     fn on_thread_stop(&mut self) {}
 
+    /// Called when recording turns on, before the first [`flush`](Self::flush)
+    /// that follows.
+    ///
+    /// Sources that generate data on their own — an OS sampler, a timer, a
+    /// kernel ring buffer — must **start** that machinery here rather than at
+    /// construction, and stop it in
+    /// [`on_recording_disabled`](Self::on_recording_disabled). The flush loop
+    /// stops draining a paused recorder on its own, but nothing else tells a
+    /// source to stop producing, so a source that ignores these hooks keeps
+    /// burning CPU while recording is off.
+    ///
+    /// Called from the flush thread on the state transition, so it may run up
+    /// to one flush cycle after [`Recorder::enable`]. A source registered while
+    /// the other sources are recording is not called: it is built in the
+    /// recording state. One registered while they are paused gets
+    /// [`on_recording_disabled`](Self::on_recording_disabled) at registration,
+    /// then the next transition along with them.
+    ///
+    /// [`Recorder::enable`]: crate::recording::Recorder::enable
+    fn on_recording_enabled(&mut self) {}
+
+    /// Called when recording turns off. Stop any self-driven data generation
+    /// started in [`on_recording_enabled`](Self::on_recording_enabled); see
+    /// there for the full contract.
+    ///
+    /// Pending data need not be discarded — the next
+    /// [`on_recording_enabled`](Self::on_recording_enabled) may resume the same
+    /// machinery, and a final flush can still drain whatever was already
+    /// collected.
+    fn on_recording_disabled(&mut self) {}
+
     /// Append this source's segment-metadata entries to `out` **iff** they have
     /// changed since the last call.
     ///
@@ -124,6 +155,7 @@ pub trait Source: Any + Send {
 pub(crate) enum SourceCall {
     Flush,
     SegmentMetadata,
+    RecordingToggle(bool),
 }
 
 /// Runs a per-cycle `Source` call, catching a panic so a broken source can't
@@ -159,6 +191,15 @@ pub(crate) fn catch_source_panic(
                     tracing::warn!(
                         source = name,
                         "source panicked during segment_metadata; metadata skipped"
+                    );
+                })
+            }
+            SourceCall::RecordingToggle(enabled) => {
+                crate::rate_limit::rate_limited!(std::time::Duration::from_secs(60), key = name, {
+                    tracing::warn!(
+                        source = name,
+                        recording_enabled = enabled,
+                        "source panicked handling a recording on/off transition"
                     );
                 })
             }

@@ -5,6 +5,21 @@
 use crate::buffer::{BufferMode, SegmentWriter};
 use crate::shared_state::SharedState;
 
+/// A handle connected to a fresh, enabled [`SharedState`] with no recorder or
+/// flush thread behind it.
+///
+/// Unlike building a real recorder, this doesn't claim the process's single
+/// recorder slot, so every caller gets an independent handle it can
+/// enable/disable without affecting other tests in the same binary.
+pub fn standalone_handle() -> crate::handle::Dial9Handle {
+    let shared =
+        crate::primitives::sync::Arc::new(SharedState::new(crate::clock::clock_monotonic_ns()));
+    shared.enable();
+    // Nothing reads the control channel: there is no flush thread to command.
+    let (control_tx, _control_rx) = crate::primitives::sync::mpsc::sync_channel(1);
+    crate::handle::Dial9Handle::enabled(shared, control_tx)
+}
+
 /// Flush the calling thread's buffered events into `shared`'s collector,
 /// leaving them queued.
 pub fn drain_thread_local(shared: &SharedState) {

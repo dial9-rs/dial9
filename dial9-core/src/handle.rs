@@ -104,6 +104,7 @@ impl Dial9Handle {
     ///
     /// To ask only whether the handle is connected at all, regardless of
     /// pause state, use [`is_connected`](Self::is_connected).
+    #[inline]
     pub fn is_enabled(&self) -> bool {
         self.inner.as_ref().is_some_and(|i| i.shared.is_enabled())
     }
@@ -328,7 +329,7 @@ impl Dial9Handle {
                     return None;
                 }
                 if find_source::<T>(sources).is_none() {
-                    sources.push(Box::new(make()));
+                    inner.shared.register_source(sources, Box::new(make()));
                 }
                 Some(f(find_source::<T>(sources).expect("just registered")))
             })
