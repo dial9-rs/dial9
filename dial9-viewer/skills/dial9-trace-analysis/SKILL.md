@@ -208,8 +208,9 @@ A wake explains only the first poll of its task that starts after it. A poll
 whose latest wake was already followed by another poll has no observed wake of
 its own (it was lost, or sits in a file that is not loaded), so it gets no
 inferred delay rather than one spanning the earlier poll. Pass
-`{ completeWindow: trace.completeWindow }`: when a file was sealed incomplete
-(`trace.incompleteFiles > 0`), `trace.completeWindow` is the span in which every
+`{ completeWindow: trace.completeWindow }`: when an edge of the load is ragged
+(the first or last file was sealed incomplete, the parse was capped, or the
+bytes were cut mid-frame), `trace.completeWindow` is the span in which every
 worker's events are present, and inferred delays outside it are dropped because
 the wake or poll that would contradict them may be in another file. Direct
 Tokio measurements (`poll.schedulingDelay`) are always kept.

@@ -421,8 +421,8 @@ export interface IdleBand {
   showLabel: boolean;
   /**
    * True when the gap reaches outside the trace's complete window: some
-   * workers' events there are in a file that is not loaded, so the task may
-   * have been woken or polled during it. Drawn hatched, never as idle.
+   * workers' events there may be in a file that is not loaded, so the task
+   * may have been woken or polled during it. Drawn hatched, never as idle.
    */
   incomplete: boolean;
 }
@@ -785,7 +785,7 @@ export function buildTaskDetailRenderModel(
       x2: x1 + w,
       type: "idle",
       detail: incomplete
-        ? `Unknown — ${formatHumanDuration(dur)} where some workers' events are missing (trace incomplete here); a wake or poll of this task may be among them, so no wake delay is inferred`
+        ? `Unknown — ${formatHumanDuration(dur)} reaching where the trace is incomplete; a wake or poll of this task may be missing, so no wake delay is inferred`
         : hasDump
           ? `Idle — waiting ${formatHumanDuration(dur)} (click for async stack trace)`
           : `Idle — waiting ${formatHumanDuration(dur)} for waker (no wake received yet)`,

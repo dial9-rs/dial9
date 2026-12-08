@@ -1012,7 +1012,8 @@
         else phi = pmid - 1;
       }
       // An earlier poll starting after the wake already consumed it.
-      if (pbest < pi - 1) continue;
+      const next = polls[pbest + 1];
+      if (pbest + 1 < pi && next.start < s.start) continue;
       if (pbest >= 0 && wake.timestamp <= polls[pbest].end) {
         while (pbest > 0 && polls[pbest - 1].end >= wake.timestamp) pbest--;
         effectiveWake = polls[pbest].end;

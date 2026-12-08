@@ -2270,7 +2270,8 @@ function pollWakesBruteForce(
         } else hi = mid - 1;
       }
       // A wake explains only the first poll that starts after it.
-      const consumed = bi >= 0 && polls.slice(0, pi).some((p) => p.start > wakes[bi]!.timestamp);
+      const consumed =
+        bi >= 0 && polls.slice(0, pi).some((p) => p.start > wakes[bi]!.timestamp && p.start < s.start);
       if (bi >= 0 && !consumed) {
         const w = wakes[bi]!;
         let effectiveWake = w.timestamp;

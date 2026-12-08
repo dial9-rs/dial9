@@ -154,6 +154,11 @@ declare module "*/decode.js" {
      * as opposed to a real EOF.
      */
     needMoreBytes: boolean;
+    /**
+     * Whole-buffer mode only: set when decoding stopped on a frame cut off by
+     * the end of the buffer (a truncated trace).
+     */
+    truncatedTail: boolean;
 
     /** Current byte offset into the buffer. */
     get position(): number;

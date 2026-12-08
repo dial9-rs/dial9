@@ -487,7 +487,7 @@ describe("task detail on a trace sealed incomplete", () => {
     ]);
     const idle = m.hitRegions.filter((r) => r.type === "idle").map((r) => r.detail);
     expect(idle[0]).toMatch(/^Idle/);
-    expect(idle[1]).toMatch(/^Unknown — .* some workers' events are missing/);
+    expect(idle[1]).toMatch(/^Unknown — .* the trace is incomplete; a wake or poll of this task may be missing/);
   });
 
   it("draws no spawn delay when the spawn precedes the window", () => {

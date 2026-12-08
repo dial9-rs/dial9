@@ -817,13 +817,18 @@ export function incompleteNoteFor(
   if (completeWindow === null) return null;
   if (filter !== "wake-delay" && filter !== "spawn-delay") return null;
   const what = filter === "wake-delay" ? "Wake delays" : "Spawn delays";
-  const why = "some workers' events are missing near the trace edges (a file was sealed incomplete)";
-  if (completeWindow.start > completeWindow.end) {
-    return `${what} are not inferred: ${why}, and no span has every worker's events.`;
+  const { start, end } = completeWindow;
+  if (start > end) {
+    return `${what} are not inferred: the trace is incomplete, and no span has every worker's events.`;
   }
-  const from = relTimeLabel(completeWindow.start, minTs);
-  const to = relTimeLabel(completeWindow.end, minTs);
-  return `${what} are inferred only within ${from} to ${to}: outside it ${why}.`;
+  const headOpen = start === -Number.MAX_VALUE;
+  const tailOpen = end === Number.MAX_VALUE;
+  const span = headOpen
+    ? `before ${relTimeLabel(end, minTs)}`
+    : tailOpen
+      ? `after ${relTimeLabel(start, minTs)}`
+      : `within ${relTimeLabel(start, minTs)} to ${relTimeLabel(end, minTs)}`;
+  return `${what} are inferred only ${span}, where every worker's events are present. Outside it the trace is incomplete, so a wake or poll may be missing.`;
 }
 
 /**

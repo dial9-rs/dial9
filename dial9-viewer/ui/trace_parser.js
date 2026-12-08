@@ -770,6 +770,15 @@
             // events.
             sealedFiles: 0,
             incompleteFiles: 0,
+            // `segment.complete` of the first and last seal records, which
+            // decide whether the head and the tail of the load are ragged.
+            firstSealComplete: null,
+            lastSealComplete: null,
+            // The first file's open time: its first ClockSync, written as the
+            // segment opens. Every event after it is in that file or a later one.
+            firstClockSyncTs: null,
+            // The bytes ended mid-frame (see TraceDecoder.truncatedTail).
+            truncatedTail: false,
             // Per-runtime scheduler-metrics samples (one per runtime per flush
             // cycle): { t, runtimeName, globalQueue, aliveTasks }. Low-volume
             // (a handful per 10ms), so kept as a plain side-channel array rather
@@ -1565,6 +1574,9 @@
             }
             case "ClockSyncEvent": {
                 const real = num(v.realtime_ns);
+                if (state.firstClockSyncTs == null && ts > 0 && real > 0) {
+                    state.firstClockSyncTs = ts;
+                }
                 if (real > 0) {
                     clockSyncAnchors.push({
                         monotonicNs: ts,
@@ -1587,9 +1599,10 @@
                 // key carry no seal record, so they go uncounted.
                 if ("segment.complete" in entries) {
                     state.sealedFiles++;
-                    if (String(entries["segment.complete"]) === "false") {
-                        state.incompleteFiles++;
-                    }
+                    const complete = String(entries["segment.complete"]) !== "false";
+                    if (!complete) state.incompleteFiles++;
+                    if (state.firstSealComplete === null) state.firstSealComplete = complete;
+                    state.lastSealComplete = complete;
                 }
                 for (const [key, val] of Object.entries(entries)) {
                     const value = String(val);
@@ -1686,27 +1699,43 @@
         };
     }
 
+    /** Bound of a window edge that the load gives no reason to doubt. */
+    const UNBOUNDED = Number.MAX_VALUE;
+
     /**
      * The span in which every worker's event stream is present, or null when
      * the load gives no reason to doubt that it is.
      *
-     * A file sealed mid-write (`segment.complete=false`) leaves each thread's
-     * still-buffered events to the NEXT file, so near the edges of a load some
-     * workers' streams have stopped (or not yet started) while others run on.
-     * A capped parse (`truncated`) drops whole per-thread batches the same way.
-     * Inside the returned span every worker was observed; outside it a wake, a
-     * spawn or a poll can be missing, so pairing a poll with the readiness that
-     * precedes it there can pick up evidence that belongs to another poll.
+     * Each thread flushes its buffer on its own, so near a ragged edge of a
+     * load some workers' streams have stopped (or not yet started) while
+     * others run on. Outside the returned span a wake, a spawn or a poll can
+     * be missing, so pairing a poll with the readiness that precedes it there
+     * can pick up evidence that belongs to another poll.
      *
-     * `start > end` when no instant has every worker in view. Exported for
-     * tests.
+     * - The head is ragged when the first file was sealed incomplete
+     *   (`segment.complete=false`: it may hold events its predecessor left
+     *   behind). It is bounded by the latest first event of any worker, or by
+     *   `openTs` (the file's open, its first ClockSync) when earlier: every
+     *   event after the open is in that file or a later one.
+     * - The tail is ragged when the last file was sealed incomplete (its
+     *   still-buffered events went to the next file), the parse was capped, or
+     *   the bytes were cut mid-frame. It is bounded by the earliest last event
+     *   of any worker. An idle worker cannot be told from one whose events
+     *   went elsewhere, so this can be tighter than needed, never looser.
+     *
+     * An edge that is not ragged is `-Number.MAX_VALUE` / `Number.MAX_VALUE`
+     * (finite, so it survives JSON). `start > end` when no instant has every
+     * worker in view. Exported for tests.
      *
      * @param {{eventType: ArrayLike<number>, ts: ArrayLike<number>, workerId: ArrayLike<number>, length: number}|Array<{eventType:number,timestamp:number,workerId:number}>} events
-     * @param {boolean} incomplete
+     * @param {boolean|{head: boolean, tail: boolean}} ragged  `true` for both edges
+     * @param {number|null} [openTs]
      * @returns {{start: number, end: number}|null}
      */
-    function deriveCompleteWindow(events, incomplete) {
-        if (!incomplete) return null;
+    function deriveCompleteWindow(events, ragged, openTs) {
+        const head = typeof ragged === "object" ? !!ragged.head : !!ragged;
+        const tail = typeof ragged === "object" ? !!ragged.tail : !!ragged;
+        if (!head && !tail) return null;
         const first = new Map();
         const last = new Map();
         const note = (type, ts, worker) => {
@@ -1728,10 +1757,13 @@
             }
         }
         if (first.size === 0) return null;
-        let start = -Infinity;
-        for (const ts of first.values()) if (ts > start) start = ts;
-        let end = Infinity;
-        for (const ts of last.values()) if (ts < end) end = ts;
+        let start = -UNBOUNDED;
+        if (head) {
+            for (const ts of first.values()) if (ts > start) start = ts;
+            if (openTs != null && openTs > 0 && openTs < start) start = openTs;
+        }
+        let end = UNBOUNDED;
+        if (tail) for (const ts of last.values()) if (ts < end) end = ts;
         return { start, end };
     }
 
@@ -1912,7 +1944,14 @@
             incompleteFiles: state.incompleteFiles,
             completeWindow: deriveCompleteWindow(
                 events,
-                state.incompleteFiles > 0 || events.length >= maxEvents,
+                {
+                    head: state.firstSealComplete === false,
+                    tail:
+                        state.lastSealComplete === false ||
+                        events.length >= maxEvents ||
+                        state.truncatedTail,
+                },
+                state.firstClockSyncTs,
             ),
             spawnLocations,
             taskSpawnLocs,
@@ -2011,6 +2050,7 @@
             }
             processFrame(frame, state, dec);
         }
+        state.truncatedTail = dec.truncatedTail;
 
         return finalizeParse(state, dec.version);
     }
@@ -2199,6 +2239,7 @@
         // Stream ended. Any bytes still pending are a genuinely truncated tail
         // (the file ended mid-frame) — finalize with whatever we decoded, matching
         // the whole-buffer decoder's graceful EOF behavior.
+        state.truncatedTail = acc.length > 0;
         return finalizeParse(state, dec.version);
     }
 

@@ -187,7 +187,7 @@ pub(crate) fn decode_samples_with_stats(
     let t_polls = Instant::now();
     let mut poll_timeline = polls::PollTimeline::reconstruct(&events);
     if segment_complete == Some(false)
-        && let Some(window) = polls::CompleteWindow::of(&events)
+        && let Some(window) = polls::CompleteWindow::of(&events, first_clock_sync_mono)
     {
         stats.readiness_outside_complete_window = poll_timeline.drop_readiness_outside(window);
     }

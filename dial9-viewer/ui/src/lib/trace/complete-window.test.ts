@@ -3,8 +3,11 @@
 // outside the span in which every worker's events are present. The fat core
 // (trace_analysis.js) and the columnar store must agree.
 
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { gunzipSync } from "node:zlib";
 import { describe, expect, it } from "vitest";
-import { EVENT_TYPES, deriveCompleteWindow } from "../../../trace_parser.js";
+import { EVENT_TYPES, deriveCompleteWindow, parseOne, parseTraceStream } from "../../../trace_parser.js";
 import {
   buildWorkerSpans,
   computePollWakes,
@@ -81,6 +84,48 @@ describe("deriveCompleteWindow", () => {
     const w = deriveCompleteWindow([...poll(0, 1, 100), ...poll(1, 2, 300)], true)!;
     expect(w.start).toBeGreaterThan(w.end);
   });
+
+  it("bounds only the ragged edge", () => {
+    expect(deriveCompleteWindow(EVENTS, { head: false, tail: true })).toEqual({ start: -Number.MAX_VALUE, end: WINDOW.end });
+    expect(deriveCompleteWindow(EVENTS, { head: true, tail: false })).toEqual({ start: WINDOW.start, end: Number.MAX_VALUE });
+    expect(deriveCompleteWindow(EVENTS, { head: false, tail: false })).toBeNull();
+  });
+
+  it("starts the head at the file's open when a worker was parked across it", () => {
+    // Worker 1's first event is at +300us, but every event after the file
+    // opened (+80us) is in this file, so worker 1 was parked, not cut.
+    const late = [...poll(0, 1, 100), ...poll(1, 2, 300), ...poll(0, 1, 400), ...poll(1, 2, 400)];
+    expect(deriveCompleteWindow(late, true)!.start).toBe(300 * US);
+    expect(deriveCompleteWindow(late, true, 80 * US)!.start).toBe(80 * US);
+    // An open after the latest first event cannot narrow the window.
+    expect(deriveCompleteWindow(late, true, 350 * US)!.start).toBe(300 * US);
+  });
+});
+
+describe("a trace cut mid-frame", () => {
+  const raw = (() => {
+    const b = readFileSync(fileURLToPath(new URL("../../../public/demo-trace.bin", import.meta.url)));
+    return b[0] === 0x1f && b[1] === 0x8b ? new Uint8Array(gunzipSync(b)) : new Uint8Array(b);
+  })();
+  const cut = raw.slice(0, raw.length - 3);
+  async function* chunks(bytes: Uint8Array) {
+    for (let i = 0; i < bytes.length; i += 64 * 1024) yield bytes.slice(i, i + 64 * 1024);
+  }
+
+  it("is complete when whole", async () => {
+    expect((await parseOne(raw)).completeWindow).toBeNull();
+  });
+
+  it("has a ragged tail when parsed from one buffer", async () => {
+    const w = (await parseOne(cut)).completeWindow!;
+    expect(w.start).toBe(-Number.MAX_VALUE);
+    expect(w.end).toBeLessThan(Number.MAX_VALUE);
+  });
+
+  it("has the same ragged tail when streamed", async () => {
+    const whole = (await parseOne(cut)).completeWindow;
+    expect((await parseTraceStream(chunks(cut))).completeWindow).toEqual(whole);
+  });
 });
 
 describe("computeSchedulingDelays", () => {
@@ -125,6 +170,11 @@ describe("computePollWakes", () => {
 
   it("leaves pairings outside the complete window unmatched", () => {
     expect(matched({ completeWindow: WINDOW })).toEqual([200, null, null]);
+  });
+
+  it("lets only a strictly earlier poll consume the wake, like computeSchedulingDelays", () => {
+    const dup = [205, 205].map((s) => ({ start: s * US, end: (s + 10) * US }));
+    expect(computePollWakes(dup, wakes as never).map((m) => (m ? m.effectiveWake / US : null))).toEqual([200, 200]);
   });
 });
 

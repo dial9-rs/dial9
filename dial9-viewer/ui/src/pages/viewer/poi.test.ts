@@ -434,11 +434,17 @@ describe("spawn-delay threshold", () => {
 
 describe("incomplete-trace note", () => {
   const minTs = 1e9;
+  const MAX = Number.MAX_VALUE;
   it("names the span inferred delays are limited to", () => {
     expect(incompleteNoteFor("wake-delay", { start: 1e9, end: 1.99e9 }, minTs)).toBe(
-      "Wake delays are inferred only within +0.00s to +0.99s: outside it some workers' events are missing near the trace edges (a file was sealed incomplete).",
+      "Wake delays are inferred only within +0.00s to +0.99s, where every worker's events are present. Outside it the trace is incomplete, so a wake or poll may be missing.",
     );
-    expect(incompleteNoteFor("spawn-delay", { start: 1e9, end: 1.99e9 }, minTs)).toMatch(/^Spawn delays are inferred only/);
+    expect(incompleteNoteFor("spawn-delay", { start: 1e9, end: 1.99e9 }, minTs)).toMatch(/^Spawn delays are inferred only within/);
+  });
+
+  it("names only the ragged edge", () => {
+    expect(incompleteNoteFor("wake-delay", { start: -MAX, end: 1.5e9 }, minTs)).toMatch(/^Wake delays are inferred only before \+0\.50s,/);
+    expect(incompleteNoteFor("wake-delay", { start: 1.5e9, end: MAX }, minTs)).toMatch(/^Wake delays are inferred only after \+0\.50s,/);
   });
 
   it("says nothing is inferred when no span has every worker", () => {

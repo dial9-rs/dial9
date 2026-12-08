@@ -49,6 +49,10 @@ pub(crate) struct PollRecord {
 /// poll can be missing, so pairing a poll with the readiness that precedes it
 /// can pick up evidence that belongs to a poll in another file. The viewer UI
 /// derives the same span (`deriveCompleteWindow` in `ui/trace_parser.js`).
+///
+/// The end is the earliest last event of any worker: an idle worker cannot be
+/// told from one whose events went to the next file, so it can be tighter than
+/// needed, never looser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CompleteWindow {
     /// The latest first event of any worker.
@@ -61,7 +65,11 @@ pub(crate) struct CompleteWindow {
 impl CompleteWindow {
     /// Derive the window from the per-worker events (poll start/end, park,
     /// unpark). `None` when there are none.
-    pub(crate) fn of(events: &[TraceEvent]) -> Option<Self> {
+    ///
+    /// `opened` is the file's first clock sync, written as the segment opens.
+    /// Every event after it is in this file or a later one, so it bounds the
+    /// start even when a worker parked across the open has no early events.
+    pub(crate) fn of(events: &[TraceEvent], opened: Option<MonoNs>) -> Option<Self> {
         let mut bounds: FxHashMap<u64, (MonoNs, MonoNs)> = FxHashMap::default();
         for event in events {
             let (worker_id, timestamp) = match event {
@@ -83,7 +91,8 @@ impl CompleteWindow {
                 })
                 .or_insert((timestamp, timestamp));
         }
-        let start = bounds.values().map(|(first, _)| *first).max()?;
+        let latest_first = bounds.values().map(|(first, _)| *first).max()?;
+        let start = opened.map_or(latest_first, |opened| opened.min(latest_first));
         let end = bounds.values().map(|(_, last)| *last).min()?;
         Some(Self { start, end })
     }
@@ -836,7 +845,7 @@ mod tests {
             TraceEvent::PollStart(start_on(0, 900, 1)),
             TraceEvent::PollEnd(end_on(0, 910)),
         ];
-        let window = CompleteWindow::of(&events).unwrap();
+        let window = CompleteWindow::of(&events, None).unwrap();
         assert_eq!(
             window,
             CompleteWindow {
@@ -857,6 +866,44 @@ mod tests {
     }
 
     #[test]
+    fn a_worker_parked_across_the_file_open_does_not_narrow_the_window() {
+        // Worker 1's first event is at 300, but the file opened at 150: every
+        // event after that is in this file, so worker 1 was parked, not cut,
+        // and the spawn at 200 still explains task 7's first poll.
+        let events = [
+            TraceEvent::PollStart(start_on(0, 100, 1)),
+            TraceEvent::PollEnd(end_on(0, 110)),
+            TraceEvent::TaskSpawn(TaskSpawn {
+                timestamp_ns: 200,
+                task_id: 7,
+                instrumented: None,
+            }),
+            TraceEvent::PollStart(start_on(1, 300, 7)),
+            TraceEvent::PollEnd(end_on(1, 310)),
+            TraceEvent::PollStart(start_on(0, 900, 1)),
+            TraceEvent::PollEnd(end_on(0, 910)),
+        ];
+        let window = CompleteWindow::of(&events, Some(MonoNs(150))).unwrap();
+        assert_eq!(window.start, MonoNs(150));
+        // An open after the latest first event cannot narrow it.
+        assert_eq!(
+            CompleteWindow::of(&events, Some(MonoNs(350)))
+                .unwrap()
+                .start,
+            MonoNs(300)
+        );
+        let mut timeline = PollTimeline::reconstruct(&events);
+        assert_eq!(timeline.drop_readiness_outside(window), 0);
+        let delay = timeline
+            .resolved(None, "host", "service", "date")
+            .into_iter()
+            .find(|poll| poll.task_id == 7)
+            .unwrap()
+            .scheduling_delay_ns;
+        assert_eq!(delay, Some(100));
+    }
+
+    #[test]
     fn complete_window_without_an_instant_covering_every_worker_drops_all_inference() {
         let events = [
             TraceEvent::Wake(WakeEvent {
@@ -869,7 +916,7 @@ mod tests {
             TraceEvent::PollStart(start_on(1, 300, 2)),
             TraceEvent::PollEnd(end_on(1, 310)),
         ];
-        let window = CompleteWindow::of(&events).unwrap();
+        let window = CompleteWindow::of(&events, None).unwrap();
         assert!(window.start > window.end);
         let mut timeline = PollTimeline::reconstruct(&events);
         assert_eq!(timeline.drop_readiness_outside(window), 1);

@@ -283,10 +283,13 @@ declare module "*/trace_parser.js" {
     truncated: boolean;
     /**
      * The span (ns) in which every worker's event stream is present. Set only
-     * when a file was sealed incomplete or the parse was capped, so the load
-     * edges may be missing some workers' events; null (or absent, in older
-     * parsed caches) otherwise. `start > end` when no instant has every worker
-     * in view. Readiness-to-poll pairings outside it are not inferred.
+     * when an edge of the load is ragged (the first or last file was sealed
+     * incomplete, the parse was capped, or the bytes were cut mid-frame), so
+     * some workers' events there may be missing; null (or absent, in older
+     * parsed caches) otherwise. An edge that is not ragged is
+     * `-Number.MAX_VALUE` / `Number.MAX_VALUE`. `start > end` when no instant
+     * has every worker in view. Readiness-to-poll pairings outside it are not
+     * inferred.
      */
     completeWindow?: CompleteWindow | null;
     timeFiltered: boolean;
@@ -603,7 +606,9 @@ declare module "*/trace_parser.js" {
 
   /**
    * The span in which every worker's event stream is present, or null when
-   * `incomplete` is false or no worker events exist.
+   * neither edge is ragged or no worker events exist. `ragged: true` means
+   * both edges; `openTs` (the first file's first ClockSync) can only widen
+   * the head.
    */
   export function deriveCompleteWindow(
     events:
@@ -614,6 +619,7 @@ declare module "*/trace_parser.js" {
           readonly workerId: ArrayLike<number>;
           readonly length: number;
         },
-    incomplete: boolean
+    ragged: boolean | { head: boolean; tail: boolean },
+    openTs?: number | null
   ): CompleteWindow | null;
 }

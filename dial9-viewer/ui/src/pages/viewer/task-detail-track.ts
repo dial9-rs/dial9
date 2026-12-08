@@ -609,7 +609,7 @@ export function drawTaskDetailCanvas(
       if (idle.incomplete) {
         // Not a measured wait: the gap may hide wakes and polls.
         ctx.fillStyle = INCOMPLETE_STROKE;
-        ctx.fillText("events missing", idle.x1 + w / 2, BAND_TOP - 6);
+        ctx.fillText("incomplete", idle.x1 + w / 2, BAND_TOP - 6);
       } else {
         ctx.fillStyle = idle.durationNs > 1e6 ? "#ff8a65" : "#888";
         ctx.fillText(formatHumanDuration(idle.durationNs), idle.x1 + w / 2, BAND_TOP - 6);
