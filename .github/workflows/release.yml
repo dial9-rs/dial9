@@ -76,7 +76,7 @@ jobs:
         id: auth
       - name: Run release-plz
         id: release-plz
-        uses: release-plz/action@7419a2cb1535b9c0e852b4dec626967baf65c022 # v0.5.102
+        uses: release-plz/action@8b5bf233ecb5779f63508db7cd050e948ee77cc2 # v0.5.144
         with:
           command: release
         env:
