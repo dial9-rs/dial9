@@ -53,7 +53,7 @@ decompress or parse a trace.
   hasTaskLifetimes: boolean,             // false => no task spawn events in the trace
   sealedFiles: number,                   // files carrying a seal record (0 on traces predating it)
   incompleteFiles: number,               // of those, how many lost buffered events or inherited them; > 0 means counts are understated
-  completeWindow: {start: number, end: number}|null, // when an edge of the load is ragged (first/last file sealed incomplete, truncated, bytes cut mid-frame, or a startTime filter): span where every worker's events are present, +-Number.MAX_VALUE on an edge that is not ragged; also starts no earlier than a worker's leading PollEnd (a poll whose start is not loaded); wake/spawn->poll delays are inferred only inside it (start >= end: nowhere). null otherwise
+  completeWindow: {start: number, end: number}|null, // when an edge of the load is ragged (first/last file sealed incomplete, truncated, bytes cut mid-frame, or a startTime filter): span where every worker's events are present, +-Number.MAX_VALUE on an edge that is not ragged; cutPollEnds lists the ends of polls whose start is not loaded, set on any load (a pairing across one is not inferred); wake/spawn->poll delays are inferred only inside it (start >= end: nowhere). null otherwise
   taskInstrumented: Map<number, boolean>, // task ID → whether task has tracing instrumentation
   taskDumps: Map<number, [{timestamp, callchain}]>, // task ID → async stack captures (sorted by timestamp); see dial9-tokio-telemetry `taskdump` feature
   allocEvents: AllocEvent[],     // Sampled memory allocations (requires dial9-tokio-telemetry memory-profiling feature)

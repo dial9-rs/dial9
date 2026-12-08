@@ -830,10 +830,21 @@
    * @param {number} pollStart
    */
   function inCompleteWindow(completeWindow, readyTs, pollStart) {
-    return (
-      completeWindow == null ||
-      (readyTs >= completeWindow.start && pollStart <= completeWindow.end)
-    );
+    if (completeWindow == null) return true;
+    if (readyTs < completeWindow.start || pollStart > completeWindow.end) return false;
+    // A poll whose start is not loaded ended at each cut: readiness at or
+    // before one may have landed inside it, so it cannot explain a later poll.
+    const cuts = completeWindow.cutPollEnds;
+    if (cuts && cuts.length > 0) {
+      let lo = 0, hi = cuts.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (cuts[mid] < readyTs) lo = mid + 1;
+        else hi = mid;
+      }
+      if (lo < cuts.length && cuts[lo] < pollStart) return false;
+    }
+    return true;
   }
 
   /**
@@ -925,6 +936,10 @@
             if (next !== undefined && next.start < s.start) continue;
             if (pbest >= 0) {
               const p = taskPolls[pbest];
+              // A poll closed without its own PollEnd (a block_in_place
+              // handoff, or a lost PollEnd) ran for an unknown time past its
+              // recorded end, so the wake may have landed inside it.
+              if (p.openEnded) continue;
               // Preserve original semantics: only an earlier poll counts, and
               // the wake must fall within it (start <= wake is guaranteed by
               // the search above).
@@ -1010,6 +1025,9 @@
       }
       // An earlier poll starting after the wake already consumed it.
       if (pbest + 1 < pi && polls[pbest + 1].start < s.start) continue;
+      // A poll closed without its own PollEnd ran for an unknown time past its
+      // recorded end, so the wake may have landed inside it.
+      if (pbest >= 0 && polls[pbest].openEnded) continue;
       if (pbest >= 0 && wake.timestamp <= polls[pbest].end) effectiveWake = polls[pbest].end;
       const delay = s.start - effectiveWake;
       if (!inCompleteWindow(completeWindow, effectiveWake, s.start)) continue;

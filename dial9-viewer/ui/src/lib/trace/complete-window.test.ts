@@ -158,34 +158,80 @@ describe("a poll cut at the load's head", () => {
   // Task 7 is polled on w0 from +1000us to +5000us and woken at +1100us
   // during that poll, so its next poll at +5010us waited 10us. The load starts
   // at +1050us (a Set Range, or a file opened then), so the PollStart is not
-  // here and the wake looks idle: 3910us would be reported.
+  // here and the wake looks idle: 3910us would be reported. Tasks 11 (woken
+  // +1200us, polled +1300us) and 9 (+5100us, +5200us) are clear of the cut
+  // poll's end and keep their 100us.
   const pollEnd = (workerId: number, atUs: number) =>
     ({ eventType: EVENT_TYPES.PollEnd, timestamp: atUs * US, workerId }) as unknown as TraceEvent;
   const CUT: TraceEvent[] = [
     ...poll(1, 2, 1060),
     wake(7, 1100),
+    wake(11, 1200),
+    ...poll(1, 11, 1300),
     pollEnd(0, 5000),
     ...poll(0, 7, 5010),
+    wake(9, 5100),
+    ...poll(1, 9, 5200),
     ...poll(1, 2, 6000),
   ].sort((a, b) => a.timestamp - b.timestamp);
+  const cuts = [5000 * US];
 
-  it("starts the window at the orphan PollEnd, on a complete load too", () => {
-    expect(deriveCompleteWindow(CUT, false)).toEqual({ start: 5000 * US, end: Number.MAX_VALUE });
-    // The file's open cannot pull it back.
-    expect(deriveCompleteWindow(CUT, { head: true, tail: false }, 1050 * US)!.start).toBe(5000 * US);
+  it("lists the orphan PollEnd as a cut, on a complete load too", () => {
+    expect(deriveCompleteWindow(CUT, false)).toEqual({ start: -Number.MAX_VALUE, end: Number.MAX_VALUE, cutPollEnds: cuts });
+    // The file's open still bounds a ragged head; the cut is kept.
+    expect(deriveCompleteWindow(CUT, { head: true, tail: false }, 1050 * US)).toEqual({
+      start: 1050 * US,
+      end: Number.MAX_VALUE,
+      cutPollEnds: cuts,
+    });
   });
 
-  it("drops the wake that may have landed in the cut poll (fat and columnar)", () => {
+  it("drops only the wake that may have landed in the cut poll (fat, columnar, inspector)", () => {
     const r = buildWorkerSpans(CUT, WORKERS, 6010 * US);
     const store = ColumnarWorkerSpans.fromWorkerSpans(r.workerSpans as never);
-    const of7 = (completeWindow: { start: number; end: number } | null) => {
+    const delays = (completeWindow: { start: number; end: number } | null) => {
       const fat = computeSchedulingDelays(r.workerSpans, WORKERS, r.wakesByTask, { completeWindow });
       const col = [...store.schedulingDelays(WORKERS, WakeIndex.fromRecords(r.wakesByTask), completeWindow)];
       expect(col.map((d) => [d.pollTime, d.delay])).toEqual(fat.map((d) => [d.pollTime, d.delay]));
-      return fat.filter((d) => d.taskId === 7).map((d) => [d.pollTime / US, d.delay / US]);
+      return fat.filter((d) => d.taskId !== 2).map((d) => [d.taskId, d.pollTime / US, d.delay / US]);
     };
-    expect(of7(null)).toEqual([[5010, 3910]]);
-    expect(of7(deriveCompleteWindow(CUT, false))).toEqual([]);
+    expect(delays(null)).toEqual([[7, 5010, 3910], [11, 1300, 100], [9, 5200, 100]]);
+    const completeWindow = deriveCompleteWindow(CUT, false);
+    expect(delays(completeWindow)).toEqual([[11, 1300, 100], [9, 5200, 100]]);
+    const polls7 = r.workerSpans[0]!.polls.filter((p) => p.taskId === 7);
+    expect(computePollWakes(polls7, r.wakesByTask[7], { completeWindow })).toEqual([null]);
+  });
+});
+
+describe("a poll closed without its own PollEnd", () => {
+  // block_in_place: task 7's poll starts on w0 at +1000us; the replacement
+  // thread polls task 3 on w0 at +1020us, closing 7's poll there (openEnded).
+  // Task 7 is still running: it is woken at +1100us, its PollEnd lands on the
+  // UNKNOWN sentinel at +5000us, and its next poll is at +5010us.
+  const pollEnd = (workerId: number, atUs: number) =>
+    ({ eventType: EVENT_TYPES.PollEnd, timestamp: atUs * US, workerId }) as unknown as TraceEvent;
+  const start = (workerId: number, taskId: number, atUs: number) =>
+    poll(workerId, taskId, atUs)[0]!;
+  const HANDOFF: TraceEvent[] = [
+    start(0, 7, 1000),
+    ...poll(0, 3, 1020),
+    wake(7, 1100),
+    pollEnd(255, 5000),
+    ...poll(0, 7, 5010),
+    ...poll(1, 2, 1000),
+    ...poll(1, 2, 6000),
+  ].sort((a, b) => a.timestamp - b.timestamp);
+
+  it("infers no wake for the next poll of its task (fat, columnar, inspector)", () => {
+    const r = buildWorkerSpans(HANDOFF, WORKERS, 6010 * US);
+    const polls7 = r.workerSpans[0]!.polls.filter((p) => p.taskId === 7);
+    expect(polls7.map((p) => [p.start / US, !!p.openEnded])).toEqual([[1000, true], [5010, false]]);
+    const fat = computeSchedulingDelays(r.workerSpans, WORKERS, r.wakesByTask);
+    expect(fat.filter((d) => d.taskId === 7)).toEqual([]);
+    const store = ColumnarWorkerSpans.fromWorkerSpans(r.workerSpans as never);
+    const col = [...store.schedulingDelays(WORKERS, WakeIndex.fromRecords(r.wakesByTask))];
+    expect(col.filter((d) => d.taskId === 7)).toEqual([]);
+    expect(computePollWakes(polls7, r.wakesByTask[7])).toEqual([null, null]);
   });
 });
 

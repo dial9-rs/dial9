@@ -195,7 +195,7 @@ pub(crate) fn decode_samples_with_stats(
         &runtimes,
         segment_complete == Some(false),
     ) {
-        stats.readiness_outside_complete_window = poll_timeline.drop_readiness_outside(window);
+        stats.readiness_outside_complete_window = poll_timeline.drop_readiness_outside(&window);
     }
     stats.poll_reconstruct = t_polls.elapsed();
     stats.polls_end_unproven = poll_timeline.end_unproven();
@@ -884,13 +884,19 @@ mod tests {
     /// Task 7 is polled on worker 0 from 1000 to 5000 and woken at 1100 during
     /// that poll; its next poll starts at 5010. The poll's start is in the
     /// previous file, so this file shows only its PollEnd and the wake looks
-    /// idle: 3910ns would be reported instead of 10ns. On any file, inferred
-    /// readiness before a worker's leading PollEnd is dropped.
+    /// idle: 3910ns would be reported instead of 10ns. On any file, a pairing
+    /// across a worker's leading PollEnd is dropped. Tasks 11 (woken 1200,
+    /// polled 1300) and 9 (5100, 5200) are clear of it and keep their 100ns,
+    /// unless the file was sealed incomplete: then both lie outside the window
+    /// (worker 0's first event is 5000 and its last 5020).
     #[rstest::rstest]
-    #[case::complete(Some("true"))]
-    #[case::incomplete(Some("false"))]
-    #[case::unsealed(None)]
-    fn a_wake_before_a_leading_poll_end_is_not_paired(#[case] segment_complete: Option<&str>) {
+    #[case::complete(Some("true"), Some(100))]
+    #[case::incomplete(Some("false"), None)]
+    #[case::unsealed(None, Some(100))]
+    fn a_wake_before_a_leading_poll_end_is_not_paired(
+        #[case] segment_complete: Option<&str>,
+        #[case] clear_delay: Option<u64>,
+    ) {
         use dial9_trace_format::TraceEvent;
         use dial9_trace_format::encoder::Encoder;
 
@@ -936,11 +942,25 @@ mod tests {
             .unwrap();
         };
         poll(1, 2, 1060);
+        poll(1, 11, 1300);
+        poll(1, 9, 5200);
         poll(1, 2, 6000);
         enc.write(&WakeEventEvent {
             timestamp_ns: 1100,
             waker_task_id: 2,
             woken_task_id: 7,
+        })
+        .unwrap();
+        enc.write(&WakeEventEvent {
+            timestamp_ns: 5100,
+            waker_task_id: 2,
+            woken_task_id: 9,
+        })
+        .unwrap();
+        enc.write(&WakeEventEvent {
+            timestamp_ns: 1200,
+            waker_task_id: 2,
+            woken_task_id: 11,
         })
         .unwrap();
         enc.write(&PollEndEvent {
@@ -969,12 +989,91 @@ mod tests {
 
         let ((_, _, polls, _), stats) =
             decode_samples_with_stats(&enc.into_inner(), "test").unwrap();
+        let delay_at = |task_id, start| {
+            polls
+                .iter()
+                .find(|poll| poll.task_id == task_id && poll.start_ns == start)
+                .unwrap()
+                .scheduling_delay_ns
+        };
+        assert_eq!(delay_at(7, 5010), None);
+        assert_eq!(delay_at(9, 5200), clear_delay);
+        assert_eq!(delay_at(11, 1300), clear_delay);
+        assert_eq!(
+            stats.readiness_outside_complete_window,
+            1 + 2 * u64::from(clear_delay.is_none())
+        );
+    }
+
+    /// `block_in_place`: task 7's poll starts on worker 0 at 1000, and the
+    /// replacement thread polls task 3 on worker 0 at 1020, so 7's poll closes
+    /// there without its own PollEnd. Task 7 is still running: it is woken at
+    /// 1100, its PollEnd lands on the UNKNOWN sentinel at 5000, and it is
+    /// polled again at 5010. The wake may be inside the unfinished poll, so
+    /// the 5010 poll gets no inferred delay (3910ns before).
+    #[test]
+    fn a_wake_after_a_poll_closed_without_its_poll_end_is_not_paired() {
+        use dial9_trace_format::TraceEvent;
+        use dial9_trace_format::encoder::Encoder;
+
+        #[derive(TraceEvent)]
+        struct PollStartEvent {
+            #[traceevent(timestamp)]
+            timestamp_ns: u64,
+            worker_id: u64,
+            task_id: u64,
+        }
+        #[derive(TraceEvent)]
+        struct PollEndEvent {
+            #[traceevent(timestamp)]
+            timestamp_ns: u64,
+            worker_id: u64,
+        }
+        #[derive(TraceEvent)]
+        struct WakeEventEvent {
+            #[traceevent(timestamp)]
+            timestamp_ns: u64,
+            waker_task_id: u64,
+            woken_task_id: u64,
+        }
+
+        let mut enc = Encoder::new();
+        let mut start = |worker_id, task_id, timestamp_ns| {
+            enc.write(&PollStartEvent {
+                timestamp_ns,
+                worker_id,
+                task_id,
+            })
+            .unwrap();
+        };
+        start(1, 2, 990);
+        start(0, 7, 1000);
+        start(0, 3, 1020);
+        start(0, 7, 5010);
+        let mut end = |worker_id, timestamp_ns| {
+            enc.write(&PollEndEvent {
+                timestamp_ns,
+                worker_id,
+            })
+            .unwrap();
+        };
+        end(1, 995);
+        end(0, 1030);
+        end(255, 5000);
+        end(0, 5020);
+        enc.write(&WakeEventEvent {
+            timestamp_ns: 1100,
+            waker_task_id: 2,
+            woken_task_id: 7,
+        })
+        .unwrap();
+
+        let ((_, _, polls, _), _) = decode_samples_with_stats(&enc.into_inner(), "test").unwrap();
         let poll = polls
             .iter()
             .find(|poll| poll.task_id == 7 && poll.start_ns == 5010)
             .unwrap();
         assert_eq!(poll.scheduling_delay_ns, None);
-        assert_eq!(stats.readiness_outside_complete_window, 1);
     }
 
     fn load_demo_trace() -> Vec<u8> {

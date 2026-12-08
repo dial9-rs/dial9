@@ -53,14 +53,17 @@ pub(crate) struct PollRecord {
 /// The end is the earliest last event of any worker: an idle worker cannot be
 /// told from one whose events went to the next file, so it can be tighter than
 /// needed, never looser.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CompleteWindow {
-    /// The latest first event of any worker (or the file's open, when
-    /// earlier), and never before a worker's leading PollEnd.
+    /// The latest first event of any worker, or the file's open when earlier.
     pub(crate) start: MonoNs,
     /// The earliest last event of any worker. Before `start` when no instant
     /// has every worker in view.
     pub(crate) end: MonoNs,
+    /// Sorted ends of polls that started in an earlier file (a worker's
+    /// leading PollEnd). Readiness at or before one may have landed inside
+    /// that poll, so it cannot explain a poll after it.
+    pub(crate) cut_poll_ends: Vec<MonoNs>,
 }
 
 impl CompleteWindow {
@@ -75,8 +78,8 @@ impl CompleteWindow {
     ///
     /// On any file, a worker whose first event is a PollEnd was mid-poll as
     /// the file starts, and that poll's start is in an earlier file. A wake
-    /// before that PollEnd may have landed inside it, so the start is never
-    /// before it.
+    /// before that PollEnd may have landed inside it, so pairings across it
+    /// are dropped (`cut_poll_ends`); a complete file gets unbounded edges.
     ///
     /// `runtimes` holds the worker lists the writer named for its runtimes. A
     /// task is polled only by its runtime's workers, so a listed worker with no
@@ -122,15 +125,18 @@ impl CompleteWindow {
                 })
                 .or_insert((timestamp, timestamp, is_poll_end));
         }
-        let floor = bounds
+        let mut cut_poll_ends: Vec<MonoNs> = bounds
             .values()
             .filter(|(_, _, mid_poll)| *mid_poll)
             .map(|(first, _, _)| *first)
-            .max();
+            .collect();
+        cut_poll_ends.sort_unstable();
+        cut_poll_ends.dedup();
         if !ragged {
-            return floor.map(|start| Self {
-                start,
+            return (!cut_poll_ends.is_empty()).then_some(Self {
+                start: MonoNs(0),
                 end: MonoNs(u64::MAX),
+                cut_poll_ends,
             });
         }
         let latest_first = bounds.values().map(|(first, _, _)| *first).max()?;
@@ -147,15 +153,22 @@ impl CompleteWindow {
             (start, end)
         };
         Some(Self {
-            start: floor.map_or(start, |floor| floor.max(start)),
+            start,
             end,
+            cut_poll_ends,
         })
     }
 
     /// Whether readiness at `ready` explaining a poll starting at `poll_start`
     /// lies inside the window.
     fn contains(&self, ready: MonoNs, poll_start: MonoNs) -> bool {
-        ready >= self.start && poll_start <= self.end
+        let cut = self.cut_poll_ends.partition_point(|end| *end < ready);
+        ready >= self.start
+            && poll_start <= self.end
+            && self
+                .cut_poll_ends
+                .get(cut)
+                .is_none_or(|end| *end >= poll_start)
     }
 }
 
@@ -264,6 +277,10 @@ struct TaskState {
     instrumented: Option<bool>,
     polling: bool,
     terminated: bool,
+    /// The last poll closed without its own PollEnd (a `block_in_place`
+    /// handoff or a lost PollEnd), so it may still have been running: a wake
+    /// before the next poll may have landed inside it.
+    end_unknown: bool,
 }
 
 /// Why a poll span is being closed, which decides whether its `end` is
@@ -325,6 +342,7 @@ impl Reconstructor {
                 instrumented: event.instrumented,
                 polling: false,
                 terminated: false,
+                end_unknown: false,
             },
         );
     }
@@ -354,7 +372,7 @@ impl Reconstructor {
                 // first one until the readiness transition is consumed.
                 open.wake_during_poll.get_or_insert(evidence);
             }
-        } else {
+        } else if !state.end_unknown {
             state.ready.get_or_insert(evidence);
         }
     }
@@ -386,6 +404,7 @@ impl Reconstructor {
 
         let state = self.tasks.entry(event.task_id).or_default();
         state.terminated = false;
+        state.end_unknown = false;
         let readiness = state.ready.take();
         let task_instrumented = state.instrumented;
         state.polling = true;
@@ -442,6 +461,7 @@ impl Reconstructor {
 
         let state = self.tasks.entry(open.task_id).or_default();
         state.polling = false;
+        state.end_unknown = reason != CloseReason::Explicit;
         // Only an explicit PollEnd proves when the task stopped running, so only
         // it can turn a wake seen mid-poll into readiness for the next poll.
         if reason == CloseReason::Explicit
@@ -571,7 +591,7 @@ impl PollTimeline {
     /// Drop inferred readiness (spawn or wake evidence) whose pairing with its
     /// poll is not inside `window`, and return how many polls lost it. Direct
     /// `TaskMeta` measurements are kept: they do not depend on other events.
-    pub(crate) fn drop_readiness_outside(&mut self, window: CompleteWindow) -> u64 {
+    pub(crate) fn drop_readiness_outside(&mut self, window: &CompleteWindow) -> u64 {
         let mut dropped = 0;
         for poll in &mut self.records {
             if poll
@@ -908,12 +928,13 @@ mod tests {
             window,
             CompleteWindow {
                 start: MonoNs(300),
-                end: MonoNs(430)
+                end: MonoNs(430),
+                cut_poll_ends: vec![],
             }
         );
 
         let mut timeline = PollTimeline::reconstruct(&events);
-        assert_eq!(timeline.drop_readiness_outside(window), 1);
+        assert_eq!(timeline.drop_readiness_outside(&window), 1);
         let delays: Vec<_> = timeline
             .resolved(None, "host", "service", "date")
             .into_iter()
@@ -945,7 +966,7 @@ mod tests {
         ];
         let window = CompleteWindow::of(&events, None, &FxHashMap::default(), true).unwrap();
         let mut timeline = PollTimeline::reconstruct(&events);
-        assert_eq!(timeline.drop_readiness_outside(window), 0);
+        assert_eq!(timeline.drop_readiness_outside(&window), 0);
         let delays: Vec<_> = timeline
             .resolved(None, "host", "service", "date")
             .into_iter()
@@ -985,7 +1006,7 @@ mod tests {
             CompleteWindow::of(&events, opened.map(MonoNs), &FxHashMap::default(), true).unwrap();
         assert_eq!(window.start, MonoNs(expected_start));
         let mut timeline = PollTimeline::reconstruct(&events);
-        timeline.drop_readiness_outside(window);
+        timeline.drop_readiness_outside(&window);
         let delay = timeline
             .resolved(None, "host", "service", "date")
             .into_iter()
@@ -1036,7 +1057,8 @@ mod tests {
             CompleteWindow::of(&events, None, &FxHashMap::default(), true),
             Some(CompleteWindow {
                 start: MonoNs(100),
-                end: MonoNs(910)
+                end: MonoNs(910),
+                cut_poll_ends: vec![],
             })
         );
     }
@@ -1057,7 +1079,7 @@ mod tests {
         let window = CompleteWindow::of(&events, None, &FxHashMap::default(), true).unwrap();
         assert!(window.start > window.end);
         let mut timeline = PollTimeline::reconstruct(&events);
-        assert_eq!(timeline.drop_readiness_outside(window), 1);
+        assert_eq!(timeline.drop_readiness_outside(&window), 1);
         assert!(
             timeline
                 .resolved(None, "host", "service", "date")

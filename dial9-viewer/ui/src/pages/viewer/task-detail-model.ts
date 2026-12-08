@@ -790,7 +790,7 @@ export function buildTaskDetailRenderModel(
       x2: x1 + w,
       type: "idle",
       detail: incomplete
-        ? `Unknown — ${formatHumanDuration(dur)} reaching where the trace is incomplete; a wake or poll of this task may be missing, so no wake delay is inferred`
+        ? `Unknown — ${formatHumanDuration(dur)} reaching where the trace is incomplete; a wake or poll of this task may be missing, so no wake delay is inferred${hasDump ? " (click for async stack trace)" : ""}`
         : hasDump
           ? `Idle — waiting ${formatHumanDuration(dur)} (click for async stack trace)`
           : nextReadyTs === null

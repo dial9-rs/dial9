@@ -11,14 +11,26 @@ import type { CompleteWindow } from "../../types/trace.js";
 export type { CompleteWindow };
 
 /** Whether readiness at `readyTs` explaining a poll at `pollStart` lies where
- *  every worker's events are present. No window means the load is complete. */
+ *  every worker's events are present, and on one side of every cut poll's end
+ *  (`cutPollEnds`: a poll whose start is not loaded ended there, and readiness
+ *  at or before it may have landed inside it). No window means the load is
+ *  complete. */
 export function inCompleteWindow(
   completeWindow: CompleteWindow | null | undefined,
   readyTs: number,
   pollStart: number,
 ): boolean {
-  return (
-    completeWindow == null ||
-    (readyTs >= completeWindow.start && pollStart <= completeWindow.end)
-  );
+  if (completeWindow == null) return true;
+  if (readyTs < completeWindow.start || pollStart > completeWindow.end) return false;
+  const cuts = completeWindow.cutPollEnds;
+  if (cuts && cuts.length > 0) {
+    let lo = 0, hi = cuts.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (cuts[mid]! < readyTs) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo < cuts.length && cuts[lo]! < pollStart) return false;
+  }
+  return true;
 }

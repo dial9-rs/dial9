@@ -1726,8 +1726,10 @@
      * - On any load, a worker whose first event is a PollEnd was mid-poll
      *   when the load starts, and that poll's start (and task) is not here. A
      *   wake before that PollEnd may have landed inside it, where it would be
-     *   measured from the poll's end. So the start is never before such a
-     *   PollEnd, even when the head is not otherwise ragged.
+     *   measured from the poll's end. Those PollEnds are `cutPollEnds`
+     *   (sorted): a pairing whose readiness and poll lie on either side of one
+     *   is not inferred. Only such pairings are affected, so a complete load
+     *   with cut polls has unbounded edges.
      * - `runtimeWorkers` holds the worker lists the writer named in its
      *   `runtime.<name>` metadata. A task is polled only by its runtime's
      *   workers, so a listed worker with no events here matters only when
@@ -1741,11 +1743,12 @@
      * (finite, so it survives JSON). `start >= end` when no instant has every
      * worker in view. Exported for tests.
      *
+     * @returns {{start: number, end: number, cutPollEnds?: number[]}|null}
+     *
      * @param {{eventType: ArrayLike<number>, ts: ArrayLike<number>, workerId: ArrayLike<number>, length: number}|Array<{eventType:number,timestamp:number,workerId:number}>} events
      * @param {boolean|{head: boolean, tail: boolean}} ragged  `true` for both edges
      * @param {number|null} [openTs]
      * @param {Iterable<ArrayLike<number>>|null} [runtimeWorkers]  e.g. `ParsedTrace.runtimeWorkers.values()`
-     * @returns {{start: number, end: number}|null}
      */
     function deriveCompleteWindow(events, ragged, openTs, runtimeWorkers) {
         const head = typeof ragged === "object" ? !!ragged.head : !!ragged;
@@ -1782,9 +1785,10 @@
             }
         }
         if (first.size === 0) return null;
-        let floor = -UNBOUNDED;
-        for (const worker of midPoll) floor = Math.max(floor, first.get(worker));
-        if (!head && !tail && floor === -UNBOUNDED) return null;
+        const cutPollEnds = [...new Set([...midPoll].map((worker) => first.get(worker)))].sort(
+            (a, b) => a - b,
+        );
+        if (!head && !tail && cutPollEnds.length === 0) return null;
         let unseen = false;
         for (const ids of runtimeWorkers ?? []) {
             let seen = false;
@@ -1802,13 +1806,12 @@
             else for (const ts of first.values()) if (ts > start) start = ts;
             if (openTs != null && openTs > 0 && openTs < start) start = openTs;
         }
-        start = Math.max(start, floor);
         let end = UNBOUNDED;
         if (tail) {
             if (unseen) end = -UNBOUNDED;
             else for (const ts of last.values()) if (ts < end) end = ts;
         }
-        return { start, end };
+        return cutPollEnds.length > 0 ? { start, end, cutPollEnds } : { start, end };
     }
 
     /**
@@ -1984,6 +1987,7 @@
         // poll: infer readiness only from the range start on.
         if (hasTimeFilter && startTime > 0) {
             completeWindow = {
+                ...completeWindow,
                 start: Math.max(completeWindow?.start ?? -UNBOUNDED, startTime),
                 end: completeWindow?.end ?? UNBOUNDED,
             };

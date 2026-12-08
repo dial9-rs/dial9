@@ -1091,7 +1091,7 @@ export class ColumnarWorkerSpans {
     completeWindow?: CompleteWindow | null,
   ): Generator<number, ColumnarSchedDelays, void> {
     // Shared per-task poll CSR (cached; also used by buildSpanDataColumnar).
-    const { slotOf: slot, off, start: pStart, end: pEnd } = this.pollsByTaskCSR();
+    const { slotOf: slot, off, start: pStart, end: pEnd, openEnded: pOpen } = this.pollsByTaskCSR();
     let total = 0;
     for (const w of workerIds) total += this.byWorker.get(w)?.n ?? 0;
     total ||= 1;
@@ -1146,6 +1146,9 @@ export class ColumnarWorkerSpans {
           // of the task in between already consumed it.
           const next = pbest >= 0 ? pbest + 1 : off[s]!;
           if (next < off[s + 1]! && pStart[next]! < sStart) continue;
+          // A poll closed without its own PollEnd ran for an unknown time past
+          // its recorded end, so the wake may have landed inside it.
+          if (pbest >= 0 && pOpen[pbest] === 1) continue;
           if (pbest >= 0 && pStart[pbest]! < sStart && wakeTs <= pEnd[pbest]!) {
             effectiveWake = pEnd[pbest]!;
           }

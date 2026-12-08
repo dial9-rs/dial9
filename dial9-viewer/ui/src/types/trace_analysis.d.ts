@@ -238,7 +238,7 @@ declare module "*/trace_analysis.js" {
    * including when an earlier poll already consumed that wake.
    */
   export function computePollWakes(
-    polls: readonly { start: number; end: number }[],
+    polls: readonly { start: number; end: number; openEnded?: boolean }[],
     wakes: readonly TaskWake[] | null | undefined,
     opts?: ReadinessPairingOptions
   ): ({ wake: TaskWake; effectiveWake: number } | null)[];

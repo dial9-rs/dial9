@@ -492,6 +492,17 @@ describe("task detail on a trace sealed incomplete", () => {
     expect(idle[1]).toMatch(/^Unknown — .* the trace is incomplete; a wake or poll of this task may be missing/);
   });
 
+  it("keeps the stack-trace hint on a hatched gap that has task dumps", () => {
+    const data = detailData({
+      polls: [poll(200, 250, 1), poll(900, 950, 1)],
+      completeWindow,
+    });
+    const withDump = { ...data, taskDumps: [{ timestamp: 220 } as never] };
+    const m = buildTaskDetailRenderModel({ data: withDump, viewStart: 0, viewEnd: 1000, drawW: 1000 });
+    expect(m.idleBands.map((b) => [b.incomplete, b.hasDump])).toEqual([[true, true]]);
+    expect(m.hitRegions.find((r) => r.type === "idle")!.detail).toMatch(/\(click for async stack trace\)$/);
+  });
+
   it("does not hatch a gap whose next poll has a measured delay", () => {
     const data = detailData({
       polls: [poll(200, 250, 1), { ...poll(900, 950, 1), schedulingDelay: 100 }],
