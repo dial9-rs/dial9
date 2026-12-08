@@ -808,9 +808,10 @@ pub(crate) struct DecodedTrace {
     /// `segment.complete` from the last `SegmentMetadataEvent` that carries it
     /// (the seal record). `None` for files written before the key existed.
     pub(crate) segment_complete: Option<bool>,
-    /// Worker ids the writer listed in its `runtime.<name>` metadata entries.
+    /// Worker ids per runtime from the writer's `runtime.<name>` metadata
+    /// entries, the last value per name winning as in the writer's merge.
     /// Only named runtimes are listed.
-    pub(crate) runtime_workers: FxHashSet<u64>,
+    pub(crate) runtimes: FxHashMap<String, Vec<u64>>,
     pub(crate) legacy_enters: Vec<(String, LegacySpanEnterEvent)>,
     pub(crate) legacy_exits: Vec<(String, LegacySpanExitEvent)>,
     pub(crate) legacy_closes: Vec<LegacySpanCloseEvent>,
@@ -835,7 +836,7 @@ pub(crate) fn decode_trace(data: &[u8], source_key: &str) -> anyhow::Result<Deco
     // extraction which cannot claim cross-file stability.
     let mut segment_metadata_boot_id: Option<String> = None;
     let mut segment_complete: Option<bool> = None;
-    let mut runtime_workers: FxHashSet<u64> = FxHashSet::default();
+    let mut runtimes: FxHashMap<String, Vec<u64>> = FxHashMap::default();
     // Monotonically increasing counter assigned to span enter/exit events in
     // wire decode order. Used to break timestamp ties deterministically.
     let mut span_decode_sequence: u64 = 0;
@@ -935,11 +936,12 @@ pub(crate) fn decode_trace(data: &[u8], source_key: &str) -> anyhow::Result<Deco
                         // `runtime.<name>` is the writer's CSV of the runtime's
                         // resolved worker ids (`RuntimeContext::metadata_entry`).
                         for (key, ids) in &meta.entries {
-                            if key.starts_with("runtime.") {
-                                runtime_workers.extend(
-                                    ids.split(',')
-                                        .filter_map(|id| id.trim().parse::<u64>().ok()),
-                                );
+                            if let Some(name) = key.strip_prefix("runtime.") {
+                                let ids = ids
+                                    .split(',')
+                                    .filter_map(|id| id.trim().parse::<u64>().ok())
+                                    .collect();
+                                runtimes.insert(name.to_string(), ids);
                             }
                         }
                     }
@@ -1082,7 +1084,7 @@ pub(crate) fn decode_trace(data: &[u8], source_key: &str) -> anyhow::Result<Deco
         first_clock_sync_mono,
         segment_metadata_boot_id,
         segment_complete,
-        runtime_workers,
+        runtimes,
         legacy_enters,
         legacy_exits,
         legacy_closes,

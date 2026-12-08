@@ -115,18 +115,25 @@ describe("deriveCompleteWindow", () => {
     const onlyW0 = EVENTS.filter((e) => (e as { workerId?: number }).workerId !== 1);
 
     it("leaves no window at a ragged tail when a listed worker has no events", () => {
-      const w = deriveCompleteWindow(onlyW0, { head: false, tail: true }, null, [0, 1])!;
+      const w = deriveCompleteWindow(onlyW0, { head: false, tail: true }, null, [[0, 1]])!;
       expect(w.end).toBe(-Number.MAX_VALUE);
     });
 
     it("falls back to the file's open at a ragged head, or to nothing without it", () => {
-      expect(deriveCompleteWindow(onlyW0, { head: true, tail: false }, 80 * US, [0, 1])!.start).toBe(80 * US);
-      expect(deriveCompleteWindow(onlyW0, { head: true, tail: false }, null, [0, 1])!.start).toBe(Number.MAX_VALUE);
+      expect(deriveCompleteWindow(onlyW0, { head: true, tail: false }, 80 * US, [[0, 1]])!.start).toBe(80 * US);
+      expect(deriveCompleteWindow(onlyW0, { head: true, tail: false }, null, [[0, 1]])!.start).toBe(Number.MAX_VALUE);
     });
 
     it("changes nothing when every listed worker is seen, or for the sentinels", () => {
-      expect(deriveCompleteWindow(EVENTS, true, null, [0, 1, 254, 255])).toEqual(WINDOW);
-      expect(deriveCompleteWindow(EVENTS, false, null, [0, 1, 2])).toBeNull();
+      expect(deriveCompleteWindow(EVENTS, true, null, [[0, 1, 254, 255]])).toEqual(WINDOW);
+      expect(deriveCompleteWindow(EVENTS, false, null, [[0, 1, 2]])).toBeNull();
+    });
+
+    it("ignores a listed runtime with no worker here, like a dropped one the writer still lists", () => {
+      // Its tasks are polled only by its own workers, so none of them is here.
+      const tail = { head: false, tail: true };
+      expect(deriveCompleteWindow(onlyW0, tail, null, [[0], [1]])!.end).toBe(2010 * US);
+      expect(deriveCompleteWindow(onlyW0, tail, null, [[0, 1]])!.end).toBe(-Number.MAX_VALUE);
     });
 
     it("drops the wakes whose polls may be on the unseen worker (fat and columnar)", () => {
@@ -142,8 +149,43 @@ describe("deriveCompleteWindow", () => {
       // and both of task 7's polls get a wake that is not theirs.
       const seenOnly = deriveCompleteWindow(onlyW0, { head: false, tail: true }, null, null);
       expect(both(seenOnly)).toEqual([[400, 200], [1000, 300]]);
-      expect(both(deriveCompleteWindow(onlyW0, { head: false, tail: true }, null, [0, 1]))).toEqual([]);
+      expect(both(deriveCompleteWindow(onlyW0, { head: false, tail: true }, null, [[0, 1]]))).toEqual([]);
     });
+  });
+});
+
+describe("a poll cut at the load's head", () => {
+  // Task 7 is polled on w0 from +1000us to +5000us and woken at +1100us
+  // during that poll, so its next poll at +5010us waited 10us. The load starts
+  // at +1050us (a Set Range, or a file opened then), so the PollStart is not
+  // here and the wake looks idle: 3910us would be reported.
+  const pollEnd = (workerId: number, atUs: number) =>
+    ({ eventType: EVENT_TYPES.PollEnd, timestamp: atUs * US, workerId }) as unknown as TraceEvent;
+  const CUT: TraceEvent[] = [
+    ...poll(1, 2, 1060),
+    wake(7, 1100),
+    pollEnd(0, 5000),
+    ...poll(0, 7, 5010),
+    ...poll(1, 2, 6000),
+  ].sort((a, b) => a.timestamp - b.timestamp);
+
+  it("starts the window at the orphan PollEnd, on a complete load too", () => {
+    expect(deriveCompleteWindow(CUT, false)).toEqual({ start: 5000 * US, end: Number.MAX_VALUE });
+    // The file's open cannot pull it back.
+    expect(deriveCompleteWindow(CUT, { head: true, tail: false }, 1050 * US)!.start).toBe(5000 * US);
+  });
+
+  it("drops the wake that may have landed in the cut poll (fat and columnar)", () => {
+    const r = buildWorkerSpans(CUT, WORKERS, 6010 * US);
+    const store = ColumnarWorkerSpans.fromWorkerSpans(r.workerSpans as never);
+    const of7 = (completeWindow: { start: number; end: number } | null) => {
+      const fat = computeSchedulingDelays(r.workerSpans, WORKERS, r.wakesByTask, { completeWindow });
+      const col = [...store.schedulingDelays(WORKERS, WakeIndex.fromRecords(r.wakesByTask), completeWindow)];
+      expect(col.map((d) => [d.pollTime, d.delay])).toEqual(fat.map((d) => [d.pollTime, d.delay]));
+      return fat.filter((d) => d.taskId === 7).map((d) => [d.pollTime / US, d.delay / US]);
+    };
+    expect(of7(null)).toEqual([[5010, 3910]]);
+    expect(of7(deriveCompleteWindow(CUT, false))).toEqual([]);
   });
 });
 

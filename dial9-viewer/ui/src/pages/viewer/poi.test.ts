@@ -455,6 +455,8 @@ describe("incomplete-trace note", () => {
 
   it("says nothing is inferred when no span has every worker", () => {
     expect(incompleteNoteFor("wake-delay", { start: 2e9, end: 1.5e9 }, minTs)).toMatch(/^Wake delays are not inferred/);
+    // A ragged head with an unseen listed worker and no file open.
+    expect(incompleteNoteFor("wake-delay", { start: MAX, end: MAX }, minTs)).toMatch(/^Wake delays are not inferred/);
   });
 
   it("is absent for complete traces and for detectors that measure directly", () => {

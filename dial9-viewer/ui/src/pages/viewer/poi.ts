@@ -818,7 +818,7 @@ export function incompleteNoteFor(
   if (filter !== "wake-delay" && filter !== "spawn-delay") return null;
   const what = filter === "wake-delay" ? "Wake delays" : "Spawn delays";
   const { start, end } = completeWindow;
-  if (start > end) {
+  if (start >= end) {
     return `${what} are not inferred: the trace is incomplete, and no span has every worker's events.`;
   }
   // A bound at or before the first event clips nothing in view.

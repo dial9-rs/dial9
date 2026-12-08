@@ -1611,8 +1611,9 @@
                         const name = key.slice("runtime.".length);
                         const ids = value
                             .split(",")
-                            .map(Number)
-                            .filter((n) => !isNaN(n));
+                            .map((id) => id.trim())
+                            .filter((id) => /^\d+$/.test(id))
+                            .map(Number);
                         if (ids.length > 0) runtimeWorkers.set(name, ids);
                     }
                 }
@@ -1722,28 +1723,37 @@
      *   the bytes were cut mid-frame. It is bounded by the earliest last event
      *   of any worker. An idle worker cannot be told from one whose events
      *   went elsewhere, so this can be tighter than needed, never looser.
-     * - `expectedWorkers` lists the workers the writer named in its
-     *   `runtime.<name>` metadata. A listed worker with no events here (a
-     *   lightly loaded worker whose whole buffer went to the next file, or an
-     *   idle one) may hide polls anywhere in the load: the head falls back to
-     *   `openTs` (empty when unknown) and a ragged tail leaves no window.
+     * - On any load, a worker whose first event is a PollEnd was mid-poll
+     *   when the load starts, and that poll's start (and task) is not here. A
+     *   wake before that PollEnd may have landed inside it, where it would be
+     *   measured from the poll's end. So the start is never before such a
+     *   PollEnd, even when the head is not otherwise ragged.
+     * - `runtimeWorkers` holds the worker lists the writer named in its
+     *   `runtime.<name>` metadata. A task is polled only by its runtime's
+     *   workers, so a listed worker with no events here matters only when
+     *   another worker of the same runtime is here: it may be a lightly loaded
+     *   worker whose whole buffer went to the next file. Then the head falls
+     *   back to `openTs` (empty when unknown) and a ragged tail leaves no
+     *   window. A runtime with no worker here is ignored: the writer keeps a
+     *   dropped runtime's entry.
      *
-     * An edge that is not ragged is `-Number.MAX_VALUE` / `Number.MAX_VALUE`
-     * (finite, so it survives JSON). `start > end` when no instant has every
+     * An edge that is not bounded is `-Number.MAX_VALUE` / `Number.MAX_VALUE`
+     * (finite, so it survives JSON). `start >= end` when no instant has every
      * worker in view. Exported for tests.
      *
      * @param {{eventType: ArrayLike<number>, ts: ArrayLike<number>, workerId: ArrayLike<number>, length: number}|Array<{eventType:number,timestamp:number,workerId:number}>} events
      * @param {boolean|{head: boolean, tail: boolean}} ragged  `true` for both edges
      * @param {number|null} [openTs]
-     * @param {Iterable<number>|null} [expectedWorkers]
+     * @param {Iterable<ArrayLike<number>>|null} [runtimeWorkers]  e.g. `ParsedTrace.runtimeWorkers.values()`
      * @returns {{start: number, end: number}|null}
      */
-    function deriveCompleteWindow(events, ragged, openTs, expectedWorkers) {
+    function deriveCompleteWindow(events, ragged, openTs, runtimeWorkers) {
         const head = typeof ragged === "object" ? !!ragged.head : !!ragged;
         const tail = typeof ragged === "object" ? !!ragged.tail : !!ragged;
-        if (!head && !tail) return null;
         const first = new Map();
         const last = new Map();
+        // Workers whose first event is a PollEnd: mid-poll as the load starts.
+        const midPoll = new Set();
         const note = (type, ts, worker) => {
             // PollStart, PollEnd, WorkerPark, WorkerUnpark: the per-worker stream.
             if (type > EVENT_TYPES.WorkerUnpark) return;
@@ -1751,7 +1761,13 @@
             // on a thread that gave its worker away), not a worker's stream.
             if (worker == null || worker >= 254) return;
             const f = first.get(worker);
-            if (f === undefined || ts < f) first.set(worker, ts);
+            if (f === undefined || ts < f) {
+                first.set(worker, ts);
+                if (type === EVENT_TYPES.PollEnd) midPoll.add(worker);
+                else midPoll.delete(worker);
+            } else if (ts === f && type === EVENT_TYPES.PollEnd) {
+                midPoll.add(worker);
+            }
             const l = last.get(worker);
             if (l === undefined || ts > l) last.set(worker, ts);
         };
@@ -1766,9 +1782,19 @@
             }
         }
         if (first.size === 0) return null;
+        let floor = -UNBOUNDED;
+        for (const worker of midPoll) floor = Math.max(floor, first.get(worker));
+        if (!head && !tail && floor === -UNBOUNDED) return null;
         let unseen = false;
-        for (const worker of expectedWorkers ?? []) {
-            if (worker < 254 && !first.has(worker)) unseen = true;
+        for (const ids of runtimeWorkers ?? []) {
+            let seen = false;
+            let missing = false;
+            for (const worker of Array.from(ids)) {
+                if (worker >= 254) continue;
+                if (first.has(worker)) seen = true;
+                else missing = true;
+            }
+            if (seen && missing) unseen = true;
         }
         let start = -UNBOUNDED;
         if (head) {
@@ -1776,6 +1802,7 @@
             else for (const ts of first.values()) if (ts > start) start = ts;
             if (openTs != null && openTs > 0 && openTs < start) start = openTs;
         }
+        start = Math.max(start, floor);
         let end = UNBOUNDED;
         if (tail) {
             if (unseen) end = -UNBOUNDED;
@@ -1950,7 +1977,7 @@
                     state.truncatedTail,
             },
             state.firstClockSyncTs,
-            [...runtimeWorkers.values()].flat(),
+            runtimeWorkers.values(),
         );
         // Set Range drops runtime events before `startTime` but keeps spawns
         // (an uncapped frame), so a spawn before the range lost its first

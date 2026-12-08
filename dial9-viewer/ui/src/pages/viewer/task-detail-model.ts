@@ -793,7 +793,9 @@ export function buildTaskDetailRenderModel(
         ? `Unknown — ${formatHumanDuration(dur)} reaching where the trace is incomplete; a wake or poll of this task may be missing, so no wake delay is inferred`
         : hasDump
           ? `Idle — waiting ${formatHumanDuration(dur)} (click for async stack trace)`
-          : `Idle — waiting ${formatHumanDuration(dur)} for waker (no wake received yet)`,
+          : nextReadyTs === null
+            ? `Idle — ${formatHumanDuration(dur)} until the next poll; no wake of its own was recorded`
+            : `Idle — waiting ${formatHumanDuration(dur)} for waker (no wake received yet)`,
       dumps: hasDump ? gapDumps : null,
     });
   }

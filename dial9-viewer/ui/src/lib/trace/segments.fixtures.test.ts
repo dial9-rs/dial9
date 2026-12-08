@@ -254,12 +254,24 @@ describe("multi-runtime fixture (#596)", () => {
     );
   });
 
-  it("a capped parse that has not yet seen a listed runtime's workers infers no readiness", async () => {
-    // The first five events are on workers 0..3 only. The `journal` workers'
+  it("a capped parse that has seen only part of a listed runtime infers no readiness", async () => {
+    // The first six events reach only journal worker 64. Its other workers'
     // polls could be anywhere, so no instant has every worker in view.
+    const journal = Object.values(manifest.multiRuntime.runtimes)[0]!;
+    const trace = await parseTraceBuffer(readFixture(manifest.multiRuntime.file), { maxEvents: 6 });
+    const seen = new Set(trace.events.map((e) => e.workerId));
+    expect(journal.filter((id) => seen.has(id))).toEqual([64]);
+    expect(trace.completeWindow?.end).toBe(-Number.MAX_VALUE);
+  });
+
+  it("a listed runtime with no worker in view does not bound the window", async () => {
+    // As for a dropped runtime, whose entry the writer keeps: its tasks have
+    // no polls here, so the workers that are here bound the tail as usual.
+    const journal = Object.values(manifest.multiRuntime.runtimes)[0]!;
     const trace = await parseTraceBuffer(readFixture(manifest.multiRuntime.file), { maxEvents: 5 });
     const seen = new Set(trace.events.map((e) => e.workerId));
-    for (const id of Object.values(manifest.multiRuntime.runtimes)[0]!) expect(seen.has(id)).toBe(false);
-    expect(trace.completeWindow?.end).toBe(-Number.MAX_VALUE);
+    expect(journal.some((id) => seen.has(id))).toBe(false);
+    const lastOf = (w: number) => Math.max(...trace.events.filter((e) => e.workerId === w).map((e) => e.timestamp));
+    expect(trace.completeWindow?.end).toBe(Math.min(...[...seen].map(lastOf)));
   });
 });

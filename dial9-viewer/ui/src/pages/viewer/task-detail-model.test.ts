@@ -486,7 +486,9 @@ describe("task detail on a trace sealed incomplete", () => {
       [350, 900, true],
     ]);
     const idle = m.hitRegions.filter((r) => r.type === "idle").map((r) => r.detail);
-    expect(idle[0]).toMatch(/^Idle/);
+    // The next poll proves a wake happened; it is just not on record (for
+    // example, an earlier poll consumed the latest one).
+    expect(idle[0]).toMatch(/^Idle — .* until the next poll; no wake of its own was recorded$/);
     expect(idle[1]).toMatch(/^Unknown — .* the trace is incomplete; a wake or poll of this task may be missing/);
   });
 

@@ -213,7 +213,9 @@ inferred delay rather than one spanning the earlier poll. Pass
 (the first or last file was sealed incomplete, the parse was capped, the bytes
 were cut mid-frame, or a `startTime` filter dropped earlier polls), `trace.completeWindow` is the span in which every
 worker's events are present, and inferred delays outside it are dropped because
-the wake or poll that would contradict them may be in another file. Direct
+the wake or poll that would contradict them may be in another file. On any
+load it also starts no earlier than a worker's leading PollEnd (a poll whose
+start is not loaded, which a wake before it may have landed in). Direct
 Tokio measurements (`poll.schedulingDelay`) are always kept.
 
 ## filterPointsOfInterest(filterType, workerSpans, workerIds, schedDelays, opts)

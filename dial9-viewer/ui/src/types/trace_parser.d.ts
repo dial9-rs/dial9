@@ -284,14 +284,15 @@ declare module "*/trace_parser.js" {
     displayMaxTs?: number | null;
     truncated: boolean;
     /**
-     * The span (ns) in which every worker's event stream is present. Set only
-     * when an edge of the load is ragged (the first or last file was sealed
-     * incomplete, the parse was capped, or the bytes were cut mid-frame), so
-     * some workers' events there may be missing; null (or absent, in older
-     * parsed caches) otherwise. An edge that is not ragged is
-     * `-Number.MAX_VALUE` / `Number.MAX_VALUE`. `start > end` when no instant
-     * has every worker in view. Readiness-to-poll pairings outside it are not
-     * inferred.
+     * The span (ns) in which every worker's event stream is present. Set when
+     * an edge of the load is ragged (the first or last file was sealed
+     * incomplete, the parse was capped, the bytes were cut mid-frame, or a
+     * `startTime` filter), so some workers' events there may be missing, or
+     * when a worker's first event is a PollEnd (a poll whose start is not
+     * loaded; the span starts no earlier); null (or absent, in older parsed
+     * caches) otherwise. An unbounded edge is `-Number.MAX_VALUE` /
+     * `Number.MAX_VALUE`. `start >= end` when no instant has every worker in
+     * view. Readiness-to-poll pairings outside it are not inferred.
      */
     completeWindow?: CompleteWindow | null;
     timeFiltered: boolean;
@@ -608,11 +609,13 @@ declare module "*/trace_parser.js" {
 
   /**
    * The span in which every worker's event stream is present, or null when
-   * neither edge is ragged or no worker events exist. `ragged: true` means
-   * both edges; `openTs` (the first file's first ClockSync) can only widen
-   * the head. A worker in `expectedWorkers` (the writer's `runtime.<name>`
-   * lists) with no events here closes a ragged tail and moves a ragged head
-   * to `openTs` (or past every event without it).
+   * nothing bounds it. `ragged: true` means both edges; `openTs` (the first
+   * file's first ClockSync) can only widen a ragged head. On any load the
+   * start is never before a worker's first event when that event is a PollEnd
+   * (a poll whose start is not here). A listed runtime (`runtimeWorkers`, the
+   * writer's `runtime.<name>` lists) with some but not all workers here
+   * closes a ragged tail and moves a ragged head to `openTs` (or past every
+   * event without it).
    */
   export function deriveCompleteWindow(
     events:
@@ -625,6 +628,6 @@ declare module "*/trace_parser.js" {
         },
     ragged: boolean | { head: boolean; tail: boolean },
     openTs?: number | null,
-    expectedWorkers?: Iterable<number> | null
+    runtimeWorkers?: Iterable<ArrayLike<number>> | null
   ): CompleteWindow | null;
 }

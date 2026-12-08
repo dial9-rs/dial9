@@ -7,7 +7,7 @@
 
 use std::rc::Rc;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 
 use super::attribution::AttributionInterval;
 use super::clock::{ClockOffset, MonoNs};
@@ -55,7 +55,8 @@ pub(crate) struct PollRecord {
 /// needed, never looser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CompleteWindow {
-    /// The latest first event of any worker.
+    /// The latest first event of any worker (or the file's open, when
+    /// earlier), and never before a worker's leading PollEnd.
     pub(crate) start: MonoNs,
     /// The earliest last event of any worker. Before `start` when no instant
     /// has every worker in view.
@@ -64,28 +65,39 @@ pub(crate) struct CompleteWindow {
 
 impl CompleteWindow {
     /// Derive the window from the per-worker events (poll start/end, park,
-    /// unpark). `None` when there are none.
+    /// unpark). `None` when nothing bounds it.
     ///
-    /// `opened` is the file's first clock sync, written as the segment opens.
-    /// Every event after it is in this file or a later one, so it bounds the
-    /// start even when a worker parked across the open has no early events.
+    /// `ragged` is whether the file was sealed incomplete; then both edges are
+    /// bounded. `opened` is the file's first clock sync, written as the segment
+    /// opens. Every event after it is in this file or a later one, so it
+    /// bounds the start even when a worker parked across the open has no
+    /// early events.
     ///
-    /// `expected` holds the workers the writer listed for its named runtimes.
-    /// A listed worker with no events here (idle, or a lightly loaded worker
-    /// whose whole buffer went to the next file) may hide polls anywhere in
-    /// the file, so the window is empty.
+    /// On any file, a worker whose first event is a PollEnd was mid-poll as
+    /// the file starts, and that poll's start is in an earlier file. A wake
+    /// before that PollEnd may have landed inside it, so the start is never
+    /// before it.
+    ///
+    /// `runtimes` holds the worker lists the writer named for its runtimes. A
+    /// task is polled only by its runtime's workers, so a listed worker with no
+    /// events here matters when another worker of its runtime is here: it may
+    /// be a lightly loaded worker whose whole buffer went to the next file, so
+    /// the window is empty. A runtime with no worker here is ignored, since the
+    /// writer keeps a dropped runtime's entry.
     pub(crate) fn of(
         events: &[TraceEvent],
         opened: Option<MonoNs>,
-        expected: &FxHashSet<u64>,
+        runtimes: &FxHashMap<String, Vec<u64>>,
+        ragged: bool,
     ) -> Option<Self> {
-        let mut bounds: FxHashMap<u64, (MonoNs, MonoNs)> = FxHashMap::default();
+        // worker -> (first, last, whether the first event is a PollEnd)
+        let mut bounds: FxHashMap<u64, (MonoNs, MonoNs, bool)> = FxHashMap::default();
         for event in events {
-            let (worker_id, timestamp) = match event {
-                TraceEvent::PollStart(e) => (e.worker_id, e.timestamp_ns),
-                TraceEvent::PollEnd(e) => (e.worker_id, e.timestamp_ns),
-                TraceEvent::WorkerPark(e) => (e.worker_id, e.timestamp_ns),
-                TraceEvent::WorkerUnpark(e) => (e.worker_id, e.timestamp_ns),
+            let (worker_id, timestamp, is_poll_end) = match event {
+                TraceEvent::PollStart(e) => (e.worker_id, e.timestamp_ns, false),
+                TraceEvent::PollEnd(e) => (e.worker_id, e.timestamp_ns, true),
+                TraceEvent::WorkerPark(e) => (e.worker_id, e.timestamp_ns, false),
+                TraceEvent::WorkerUnpark(e) => (e.worker_id, e.timestamp_ns, false),
                 TraceEvent::TaskSpawn(_)
                 | TraceEvent::TaskTerminate(_)
                 | TraceEvent::Wake(_)
@@ -99,25 +111,45 @@ impl CompleteWindow {
             let timestamp = MonoNs(timestamp);
             bounds
                 .entry(worker_id)
-                .and_modify(|(first, last)| {
-                    *first = (*first).min(timestamp);
+                .and_modify(|(first, last, mid_poll)| {
+                    if timestamp < *first {
+                        *first = timestamp;
+                        *mid_poll = is_poll_end;
+                    } else if timestamp == *first {
+                        *mid_poll |= is_poll_end;
+                    }
                     *last = (*last).max(timestamp);
                 })
-                .or_insert((timestamp, timestamp));
+                .or_insert((timestamp, timestamp, is_poll_end));
         }
-        let latest_first = bounds.values().map(|(first, _)| *first).max()?;
-        if expected
-            .iter()
-            .any(|worker| *worker < 254 && !bounds.contains_key(worker))
-        {
-            return Some(Self {
-                start: opened.unwrap_or(MonoNs(u64::MAX)),
-                end: MonoNs(0),
+        let floor = bounds
+            .values()
+            .filter(|(_, _, mid_poll)| *mid_poll)
+            .map(|(first, _, _)| *first)
+            .max();
+        if !ragged {
+            return floor.map(|start| Self {
+                start,
+                end: MonoNs(u64::MAX),
             });
         }
-        let start = opened.map_or(latest_first, |opened| opened.min(latest_first));
-        let end = bounds.values().map(|(_, last)| *last).min()?;
-        Some(Self { start, end })
+        let latest_first = bounds.values().map(|(first, _, _)| *first).max()?;
+        let unseen = runtimes.values().any(|ids| {
+            let mut ids = ids.iter().filter(|worker| **worker < 254);
+            ids.clone().any(|worker| bounds.contains_key(worker))
+                && ids.any(|worker| !bounds.contains_key(worker))
+        });
+        let (start, end) = if unseen {
+            (opened.unwrap_or(MonoNs(u64::MAX)), MonoNs(0))
+        } else {
+            let start = opened.map_or(latest_first, |opened| opened.min(latest_first));
+            let end = bounds.values().map(|(_, last, _)| *last).min()?;
+            (start, end)
+        };
+        Some(Self {
+            start: floor.map_or(start, |floor| floor.max(start)),
+            end,
+        })
     }
 
     /// Whether readiness at `ready` explaining a poll starting at `poll_start`
@@ -871,7 +903,7 @@ mod tests {
             TraceEvent::PollStart(start_on(0, 900, 1)),
             TraceEvent::PollEnd(end_on(0, 910)),
         ];
-        let window = CompleteWindow::of(&events, None, &FxHashSet::default()).unwrap();
+        let window = CompleteWindow::of(&events, None, &FxHashMap::default(), true).unwrap();
         assert_eq!(
             window,
             CompleteWindow {
@@ -911,7 +943,7 @@ mod tests {
             TraceEvent::PollStart(start_on(0, 900, 1)),
             TraceEvent::PollEnd(end_on(0, 910)),
         ];
-        let window = CompleteWindow::of(&events, None, &FxHashSet::default()).unwrap();
+        let window = CompleteWindow::of(&events, None, &FxHashMap::default(), true).unwrap();
         let mut timeline = PollTimeline::reconstruct(&events);
         assert_eq!(timeline.drop_readiness_outside(window), 0);
         let delays: Vec<_> = timeline
@@ -950,7 +982,7 @@ mod tests {
             TraceEvent::PollEnd(end_on(0, 910)),
         ];
         let window =
-            CompleteWindow::of(&events, opened.map(MonoNs), &FxHashSet::default()).unwrap();
+            CompleteWindow::of(&events, opened.map(MonoNs), &FxHashMap::default(), true).unwrap();
         assert_eq!(window.start, MonoNs(expected_start));
         let mut timeline = PollTimeline::reconstruct(&events);
         timeline.drop_readiness_outside(window);
@@ -961,6 +993,32 @@ mod tests {
             .unwrap()
             .scheduling_delay_ns;
         assert_eq!(delay, expected_delay);
+    }
+
+    /// Only a runtime with a worker here can hide polls of a task that is
+    /// here; the writer keeps a dropped runtime's entry.
+    #[rstest::rstest]
+    #[case::runtime_partly_here(&[("main", &[0, 1][..])], None)]
+    #[case::dropped_runtime_ignored(&[("main", &[0][..]), ("init", &[5, 6][..])], Some(910))]
+    fn a_listed_runtime_bounds_the_window_only_when_partly_here(
+        #[case] runtimes: &[(&str, &[u64])],
+        #[case] end: Option<u64>,
+    ) {
+        let events = [
+            TraceEvent::PollStart(start_on(0, 100, 1)),
+            TraceEvent::PollEnd(end_on(0, 110)),
+            TraceEvent::PollStart(start_on(0, 900, 1)),
+            TraceEvent::PollEnd(end_on(0, 910)),
+        ];
+        let runtimes = runtimes
+            .iter()
+            .map(|(name, ids)| (name.to_string(), ids.to_vec()))
+            .collect();
+        let window = CompleteWindow::of(&events, None, &runtimes, true).unwrap();
+        match end {
+            Some(end) => assert_eq!(window.end, MonoNs(end)),
+            None => assert!(window.start > window.end),
+        }
     }
 
     #[test]
@@ -975,7 +1033,7 @@ mod tests {
             TraceEvent::PollEnd(end_on(0, 910)),
         ];
         assert_eq!(
-            CompleteWindow::of(&events, None, &FxHashSet::default()),
+            CompleteWindow::of(&events, None, &FxHashMap::default(), true),
             Some(CompleteWindow {
                 start: MonoNs(100),
                 end: MonoNs(910)
@@ -996,7 +1054,7 @@ mod tests {
             TraceEvent::PollStart(start_on(1, 300, 2)),
             TraceEvent::PollEnd(end_on(1, 310)),
         ];
-        let window = CompleteWindow::of(&events, None, &FxHashSet::default()).unwrap();
+        let window = CompleteWindow::of(&events, None, &FxHashMap::default(), true).unwrap();
         assert!(window.start > window.end);
         let mut timeline = PollTimeline::reconstruct(&events);
         assert_eq!(timeline.drop_readiness_outside(window), 1);

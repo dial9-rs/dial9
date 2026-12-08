@@ -233,7 +233,9 @@ pub struct DecodeStats {
     /// was dropped because it falls outside the file's complete window: the
     /// file was sealed incomplete, and outside the span in which every worker
     /// was observed the wake or poll that would contradict the pairing may be
-    /// in another file. Direct Tokio measurements are never dropped.
+    /// in another file; or, in any file, it precedes a worker's leading
+    /// PollEnd, whose poll started in an earlier file. Direct Tokio
+    /// measurements are never dropped.
     pub readiness_outside_complete_window: u64,
     /// Phase: the sample loop (symbolication + per-sample poll attribution).
     pub sample_resolve: std::time::Duration,

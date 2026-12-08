@@ -124,7 +124,7 @@ pub(crate) fn decode_samples_with_stats(
         mut first_clock_sync_mono,
         segment_metadata_boot_id,
         segment_complete,
-        runtime_workers,
+        runtimes,
         legacy_enters,
         legacy_exits,
         legacy_closes,
@@ -187,10 +187,14 @@ pub(crate) fn decode_samples_with_stats(
 
     let t_polls = Instant::now();
     let mut poll_timeline = polls::PollTimeline::reconstruct(&events);
-    if segment_complete == Some(false)
-        && let Some(window) =
-            polls::CompleteWindow::of(&events, first_clock_sync_mono, &runtime_workers)
-    {
+    // A file sealed incomplete bounds both edges; any file bounds its head
+    // where a poll's start is in an earlier file.
+    if let Some(window) = polls::CompleteWindow::of(
+        &events,
+        first_clock_sync_mono,
+        &runtimes,
+        segment_complete == Some(false),
+    ) {
         stats.readiness_outside_complete_window = poll_timeline.drop_readiness_outside(window);
     }
     stats.poll_reconstruct = t_polls.elapsed();
@@ -783,11 +787,14 @@ mod tests {
     /// its events are in the file. The writer still lists it under its
     /// runtime, so no instant has every worker in view and the 300ns pairing
     /// is dropped. Without the listing the window cannot know about it.
+    /// A later entry for the same runtime replaces the earlier one, as in the
+    /// writer's merge.
     #[rstest::rstest]
-    #[case::listed_worker_unseen("0,1", None)]
-    #[case::every_listed_worker_seen("0", Some(300))]
+    #[case::listed_worker_unseen(&["0,1"], None)]
+    #[case::every_listed_worker_seen(&["0"], Some(300))]
+    #[case::replaced_by_a_later_entry(&["0,1", "0"], Some(300))]
     fn a_listed_worker_with_no_events_leaves_no_complete_window(
-        #[case] runtime_workers: &str,
+        #[case] runtime_entries: &[&str],
         #[case] expected: Option<u64>,
     ) {
         use dial9_trace_format::TraceEvent;
@@ -821,11 +828,13 @@ mod tests {
         }
 
         let mut enc = Encoder::new();
-        enc.write(&SegmentMetadataEvent {
-            timestamp_ns: 50,
-            entries: vec![("runtime.main".to_string(), runtime_workers.to_string())],
-        })
-        .unwrap();
+        for (i, workers) in runtime_entries.iter().enumerate() {
+            enc.write(&SegmentMetadataEvent {
+                timestamp_ns: 50 + i as u64,
+                entries: vec![("runtime.main".to_string(), workers.to_string())],
+            })
+            .unwrap();
+        }
         let mut poll = |task_id, start| {
             enc.write(&PollStartEvent {
                 timestamp_ns: start,
@@ -870,6 +879,102 @@ mod tests {
             .find(|poll| poll.task_id == 7 && poll.start_ns == 1000)
             .unwrap();
         assert_eq!(poll.scheduling_delay_ns, expected);
+    }
+
+    /// Task 7 is polled on worker 0 from 1000 to 5000 and woken at 1100 during
+    /// that poll; its next poll starts at 5010. The poll's start is in the
+    /// previous file, so this file shows only its PollEnd and the wake looks
+    /// idle: 3910ns would be reported instead of 10ns. On any file, inferred
+    /// readiness before a worker's leading PollEnd is dropped.
+    #[rstest::rstest]
+    #[case::complete(Some("true"))]
+    #[case::incomplete(Some("false"))]
+    #[case::unsealed(None)]
+    fn a_wake_before_a_leading_poll_end_is_not_paired(#[case] segment_complete: Option<&str>) {
+        use dial9_trace_format::TraceEvent;
+        use dial9_trace_format::encoder::Encoder;
+
+        #[derive(TraceEvent)]
+        struct PollStartEvent {
+            #[traceevent(timestamp)]
+            timestamp_ns: u64,
+            worker_id: u64,
+            task_id: u64,
+        }
+        #[derive(TraceEvent)]
+        struct PollEndEvent {
+            #[traceevent(timestamp)]
+            timestamp_ns: u64,
+            worker_id: u64,
+        }
+        #[derive(TraceEvent)]
+        struct WakeEventEvent {
+            #[traceevent(timestamp)]
+            timestamp_ns: u64,
+            waker_task_id: u64,
+            woken_task_id: u64,
+        }
+        #[derive(TraceEvent)]
+        struct SegmentMetadataEvent {
+            #[traceevent(timestamp)]
+            timestamp_ns: u64,
+            entries: Vec<(String, String)>,
+        }
+
+        let mut enc = Encoder::new();
+        let mut poll = |worker_id, task_id, start| {
+            enc.write(&PollStartEvent {
+                timestamp_ns: start,
+                worker_id,
+                task_id,
+            })
+            .unwrap();
+            enc.write(&PollEndEvent {
+                timestamp_ns: start + 10,
+                worker_id,
+            })
+            .unwrap();
+        };
+        poll(1, 2, 1060);
+        poll(1, 2, 6000);
+        enc.write(&WakeEventEvent {
+            timestamp_ns: 1100,
+            waker_task_id: 2,
+            woken_task_id: 7,
+        })
+        .unwrap();
+        enc.write(&PollEndEvent {
+            timestamp_ns: 5000,
+            worker_id: 0,
+        })
+        .unwrap();
+        enc.write(&PollStartEvent {
+            timestamp_ns: 5010,
+            worker_id: 0,
+            task_id: 7,
+        })
+        .unwrap();
+        enc.write(&PollEndEvent {
+            timestamp_ns: 5020,
+            worker_id: 0,
+        })
+        .unwrap();
+        if let Some(complete) = segment_complete {
+            enc.write(&SegmentMetadataEvent {
+                timestamp_ns: 6100,
+                entries: vec![("segment.complete".to_string(), complete.to_string())],
+            })
+            .unwrap();
+        }
+
+        let ((_, _, polls, _), stats) =
+            decode_samples_with_stats(&enc.into_inner(), "test").unwrap();
+        let poll = polls
+            .iter()
+            .find(|poll| poll.task_id == 7 && poll.start_ns == 5010)
+            .unwrap();
+        assert_eq!(poll.scheduling_delay_ns, None);
+        assert_eq!(stats.readiness_outside_complete_window, 1);
     }
 
     fn load_demo_trace() -> Vec<u8> {
