@@ -10,21 +10,21 @@ pub(super) const SPACE: u128 = 1u128 << 64;
 /// Null encodes the entire 64-bit space, without losing precision in JSON.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(transparent)]
-pub(super) struct Cutoff(pub(super) Option<u64>);
+pub(crate) struct Cutoff(pub(super) Option<u64>);
 impl Cutoff {
     pub(super) fn value(&self) -> u128 {
         self.0.map_or(SPACE, u128::from)
     }
-    pub(super) fn probability(&self) -> f64 {
+    pub(crate) fn probability(&self) -> f64 {
         self.value() as f64 / SPACE as f64
     }
     pub(super) fn threshold(value: u128) -> Self {
         Self((value < SPACE).then_some(value as u64))
     }
-    pub(super) fn from_probability(probability: f64) -> Self {
+    pub(crate) fn from_probability(probability: f64) -> Self {
         Self::threshold((probability.clamp(0.0, 1.0) * SPACE as f64) as u128)
     }
-    pub(super) fn includes(&self, rank: u64) -> bool {
+    pub(crate) fn includes(&self, rank: u64) -> bool {
         u128::from(rank) < self.value()
     }
 }

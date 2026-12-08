@@ -5,6 +5,7 @@
 )]
 
 mod object_key;
+mod probability;
 mod protocol;
 
 mod registration;
@@ -22,6 +23,7 @@ pub mod backend;
 #[cfg(feature = "s3")]
 pub mod s3;
 
+pub use probability::{ProbabilitySampling, ProbabilityStartup};
 pub use protocol::StartupFailure;
 
 use backend::SamplingStore;
@@ -32,6 +34,9 @@ use tokio::runtime::Runtime;
 ///
 /// Dimensions allow grouping processes into separate groups. This allows having
 /// a target population for e.g. a specific instance type, cell, etc.
+///
+/// For a fixed probability without storage, end the builder with
+/// [`startup_probability`](SamplingBuilder::startup_probability) instead.
 ///
 /// If a decision can't be reached within `startup_timeout` (default 1s), the `if_failed` behavior will be used.
 ///
@@ -99,6 +104,79 @@ impl<S: sampling_builder::State> SamplingBuilder<S> {
     pub fn add_dimension(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.dimensions.push((name.into(), value.into()));
         self
+    }
+}
+
+impl<S: sampling_builder::State> SamplingBuilder<S>
+where
+    S::NumTargetProfilers: sampling_builder::IsUnset,
+    S::IfFailed: sampling_builder::IsUnset,
+    S::StartupTimeout: sampling_builder::IsUnset,
+{
+    /// Admit each process independently with a fixed `probability`, keyed by a
+    /// caller-provided random source, without storage.
+    ///
+    /// This replaces [`num_target_profilers`](Self::num_target_profilers),
+    /// [`if_failed`](Self::if_failed) and [`startup_timeout`](Self::startup_timeout):
+    /// nothing is coordinated, so the decision is immediate and cannot fail.
+    /// Registered recorders carry an expansion weight of `1 / probability` in
+    /// their segment metadata, so traces can be unsampled as on the coordinated
+    /// path. Below `2^-12` the probability is rounded down to a multiple of
+    /// `2^-64` before use, and the weight is the inverse of the rounded
+    /// probability. Dimensions still name the pool in that metadata, and also
+    /// salt the selection (see [`ProbabilitySampling::with_random_source`]).
+    ///
+    /// A probability of zero disables profiling. A probability outside `0..=1`,
+    /// NaN, a nonzero probability below `2^-64`, a blank source (unless the
+    /// probability is 0 or 1), and a blank or repeated
+    /// dimension name or a blank value are invalid configuration: profiling is
+    /// disabled and a warning is logged.
+    ///
+    /// ```rust
+    /// use dial9_sampling::{Sampling, SamplingStatus};
+    ///
+    /// fn main() -> std::io::Result<()> {
+    ///     let instance_id = "i-0123456789abcdef0";
+    ///     Sampling::builder()
+    ///         .add_dimension("service", "checkout")
+    ///         .startup_probability(0.05)
+    ///         .with_random_source(instance_id)
+    ///         .start_application(|sampler| {
+    ///             let SamplingStatus { enabled, .. } = sampler;
+    ///             let recorder = if enabled {
+    ///                 dial9::recorder(dial9::MemoryBuffer::new(16 * 1024 * 1024)?).build()
+    ///             } else {
+    ///                 dial9::recorder_disabled()
+    ///             };
+    ///             // Segment metadata carries `dial9.sampling.weight` = 20.
+    ///             sampler.register_recorder(&recorder);
+    ///             // Run the application, then drain the recorder.
+    ///             recorder.graceful_shutdown(std::time::Duration::from_secs(5));
+    ///             Ok(())
+    ///         })
+    /// }
+    /// ```
+    ///
+    /// Coordinated settings cannot be combined with a fixed probability:
+    ///
+    /// ```compile_fail
+    /// use dial9_sampling::Sampling;
+    /// Sampling::builder().num_target_profilers(4).startup_probability(0.05);
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use dial9_sampling::{Sampling, StartupFailure};
+    /// Sampling::builder().if_failed(StartupFailure::disabled()).startup_probability(0.05);
+    /// ```
+    ///
+    /// ```compile_fail
+    /// use dial9_sampling::Sampling;
+    /// use std::time::Duration;
+    /// Sampling::builder().startup_timeout(Duration::from_secs(5)).startup_probability(0.05);
+    /// ```
+    #[must_use = "call with_random_source and start_application to decide sampling"]
+    pub fn startup_probability(self, probability: f64) -> ProbabilitySampling {
+        ProbabilitySampling::new(self.dimensions, probability)
     }
 }
 
