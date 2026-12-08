@@ -921,6 +921,7 @@ mod cpu_sample_round_trip_tests {
 #[cfg(test)]
 mod thread_name_tests {
     use super::*;
+    use crate::test_support::ctimer_state_lock;
     use dial9_core::source::Source;
 
     /// Run `on_thread_stop` twice on a new thread, optionally naming it
@@ -949,6 +950,8 @@ mod thread_name_tests {
     /// API in `tests/thread_name_eviction.rs`.
     #[test]
     fn named_thread_stopping_twice_is_pending_once() {
+        // `Auto` falls back to ctimer when perf is blocked.
+        let _ctimer = ctimer_state_lock();
         let Ok(mut profiler) = CpuProfiler::start(CpuProfilingConfig::default()) else {
             eprintln!("skipping: CpuProfiler::start failed (likely no perf access)");
             return;
@@ -962,6 +965,8 @@ mod thread_name_tests {
     /// paused.
     #[test]
     fn unnamed_thread_stop_records_nothing() {
+        // `Auto` falls back to ctimer when perf is blocked.
+        let _ctimer = ctimer_state_lock();
         let Ok(mut profiler) = CpuProfiler::start(CpuProfilingConfig::default()) else {
             eprintln!("skipping: CpuProfiler::start failed (likely no perf access)");
             return;
@@ -1043,6 +1048,7 @@ mod sampler_config_tests {
 #[cfg(test)]
 mod metadata_tests {
     use super::*;
+    use crate::test_support::ctimer_state_lock;
     use dial9_core::source::Source;
 
     /// Leaf-caller recovery is opt-in, and the trace records which way it was
@@ -1076,6 +1082,8 @@ mod metadata_tests {
     /// configured. This test runs on Linux where `start` resolves Auto.
     #[test]
     fn cpu_profiler_metadata_reports_active_backend_not_auto() {
+        // `Auto` falls back to ctimer when perf is blocked.
+        let _ctimer = ctimer_state_lock();
         // CpuProfiler::start may fail in CI without perf access and without
         // ctimer (rare). If it succeeds, the metadata must not say "auto".
         let config = CpuProfilingConfig::default(); // backend = Auto
@@ -1140,6 +1148,8 @@ mod metadata_tests {
     ))]
     #[test]
     fn cpu_profiler_metadata_reports_effective_kallsyms_snapshot() {
+        // `Auto` falls back to ctimer when perf is blocked.
+        let _ctimer = ctimer_state_lock();
         let Ok(mut requested) =
             CpuProfiler::start(CpuProfilingConfig::default().snapshot_kallsyms(true))
         else {
@@ -1218,6 +1228,7 @@ mod metadata_tests {
     /// EventSource. ctimer uses CLOCK_THREAD_CPUTIME_ID which is a CPU clock.
     #[test]
     fn ctimer_always_reports_cpu_clock_event_source() {
+        let _ctimer = ctimer_state_lock();
         // Use the explicit Ctimer backend with a non-default event source to
         // verify the override works.
         let config =

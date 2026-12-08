@@ -263,12 +263,8 @@ pub fn unregister_thread() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use crate::test_support::ctimer_state_lock;
     use std::sync::atomic::AtomicU64;
-
-    // Serializes tests touching process-global state: RUNNING,
-    // DISARM_REQUESTED, INTERVAL_NS, and the SIGPROF handler.
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     extern "C" fn dummy_handler(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {}
 
@@ -286,7 +282,7 @@ mod tests {
 
     #[test]
     fn register_thread_fails_when_not_running() {
-        let _g = TEST_LOCK.lock().unwrap();
+        let _g = ctimer_state_lock();
         RUNNING.store(false, Ordering::Release);
         let err = register_thread().unwrap_err();
         assert!(err.to_string().contains("not running"));
@@ -394,7 +390,7 @@ mod tests {
 
     #[test]
     fn register_thread_fires_samples_under_cpu_load() {
-        let _g = TEST_LOCK.lock().unwrap();
+        let _g = ctimer_state_lock();
         SAMPLE_COUNT.store(0, Ordering::Relaxed);
 
         // ~1000 samples/sec.
