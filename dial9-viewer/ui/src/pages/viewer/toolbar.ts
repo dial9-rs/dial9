@@ -11,9 +11,16 @@
 
 import { html, type TemplateResult } from "lit-html";
 import { classMap } from "lit-html/directives/class-map.js";
+import { keyed } from "lit-html/directives/keyed.js";
+import { repeat } from "lit-html/directives/repeat.js";
 import type { ViewerStore } from "../../store/store.js";
 import type { StoreState, ViewportSlice } from "../../types/state.js";
-import type { ParsedTrace, SegmentIdentity } from "../../types/trace.js";
+import type {
+  ParsedTrace,
+  PointOfInterest,
+  PointOfInterestType,
+  SegmentIdentity,
+} from "../../types/trace.js";
 import type { KeyBinding } from "../../lib/interact/keyboard.js";
 import { parseGotoTime, type GotoTime } from "../../lib/interact/goto-time.js";
 import {
@@ -25,7 +32,27 @@ import {
   type IdentityField,
   type ReconciledIdentity,
 } from "../../lib/trace/index.js";
-import { poiSourceFor, redFlagLabel, redFlagSummary } from "./poi.js";
+import {
+  durationLabel,
+  kindLabel,
+  poiSourceFor,
+  poisForFilter,
+  POI_WORST_N_DEFAULT,
+  redFlagLabel,
+  redFlagSummary,
+  relTimeLabel,
+  workerLabel,
+  type PoiSource,
+  type RedFlag,
+} from "./poi.js";
+import {
+  isRanked,
+  redFlagsOverview,
+  severityTier,
+  stallAxisPosition,
+  STALL_AXIS_TICKS,
+  type RankedFlag,
+} from "./red-flags.js";
 import { traceDisplayBounds } from "./trace-bounds.js";
 import { createInfoMenu } from "./info-menu.js";
 import { copyValue } from "../../components/copy-value.js";
@@ -39,6 +66,10 @@ export interface ToolbarDeps {
   onOpenFieldCharts(): void;
   /** Open a whole-trace analysis in the inspector. */
   onOpenAnalysis(kind: AnalysisKind): void;
+  /** List a detector in the issues rail, without moving the view. */
+  onShowInRail(type: PointOfInterestType): void;
+  /** Show a detector in the issues rail and jump to one of its occurrences. */
+  onJumpToOccurrence(type: PointOfInterestType, poi: PointOfInterest): void;
   /** Set a time-range filter from the current viewport (reparse). */
   onSetRange(range: { startNs: number; endNs: number }): void;
   /** Clear the active time-range filter (reparse). */
@@ -56,7 +87,7 @@ export interface ToolbarDeps {
 export interface ToolbarController {
   /** File info: filename + structured meta. Fills the file-info slot. */
   fileInfoTemplate(state: StoreState, sourceLabel: string): TemplateResult;
-  /** Red-flags chip + analysis buttons + info menu. Fills the Analysis slot. */
+  /** Red-flags summary + analysis buttons + info menu. Fills the Analysis slot. */
   analysisTemplate(state: StoreState, sourceLabel: string): TemplateResult;
   /** Time toggles + goto + Set/Clear Range. Fills the Time slot. */
   timeTemplate(state: StoreState): TemplateResult;
@@ -120,6 +151,7 @@ export function createToolbar(
   deps: ToolbarDeps,
 ): ToolbarController {
   const menu = createInfoMenu();
+  const flagsMenu = createInfoMenu();
   /** Apply the goto input's value: parse -> move viewport, or ignore junk. */
   function applyGoto(raw: string): void {
     const goto = parseGotoTime(raw);
@@ -170,12 +202,13 @@ export function createToolbar(
     fileInfoTemplate: (state, sourceLabel) =>
       fileInfoTemplate(state, sourceLabel, keyDerivedIdentity),
     analysisTemplate: (state, sourceLabel) =>
-      analysisTemplate(state, sourceLabel, deps, menu.onToggle),
+      analysisTemplate(state, sourceLabel, deps, menu.onToggle, flagsMenu.onToggle),
     timeTemplate: (state) =>
       timeTemplate(state, { toggleTimeMode, toggleTz, onGotoKey, setRange, onClearRange: deps.onClearRange }),
     keyBindings,
     dispose(): void {
       menu.dispose();
+      flagsMenu.dispose();
     },
   };
 }
@@ -189,13 +222,18 @@ function fileInfoTemplate(
 ): TemplateResult {
   const trace = state.trace.trace;
   const identity = reconcileIdentity(readSegmentIdentity(trace), keyDerived);
-  return html`
+  const meta = fileMetaText(trace);
+  const chips = (identity.service ? 1 : 0) + (identity.host ? 1 : 0);
+  // One group so the toolbar can ellipsize it, rather than wrap, when space
+  // runs short; each part tooltips its full text. The chip count sets the
+  // group's minimum width (viewer.css).
+  return html`<span class="d9-file-info" data-chips=${chips}>
     <span class="d9-file-name" title=${sourceLabel}>${sourceLabel}</span>
     ${identityTemplate(identity)}
-    <span class="d9-file-meta" data-file-meta id="toolbar-row-data"
-      >${fileMetaText(trace)}</span
+    <span class="d9-file-meta" data-file-meta id="toolbar-row-data" title=${meta}
+      >${meta}</span
     >
-  `;
+  </span>`;
 }
 
 /**
@@ -222,29 +260,33 @@ function identityChip(
       ? `${field}: ${info.value} (trace metadata; S3 key says "${info.keyDerived}")`
       : `${field}: ${info.value} (from ${info.fromMetadata ? "trace metadata" : "S3 key"})`;
   return html`<span class="d9-file-identity-item" data-identity=${field} title=${title}
-    ><span class="d9-file-identity-key">${field}</span>${info.value}</span
+    ><span class="d9-file-identity-key">${field}</span
+    ><span class="d9-file-identity-value">${info.value}</span></span
   >`;
 }
 
-/** The stats line: events, workers, duration, plus truncation/filter notes. */
+/** The stats line: truncation/filter notes first (they stay visible when the
+ *  toolbar shortens the line), then events, workers, duration. */
 export function fileMetaText(trace: ParsedTrace | null): string {
   if (trace === null) return "no trace loaded";
   const workers = new Set(trace.tidToWorker.values()).size;
-  const parts = [`${trace.events.length.toLocaleString()} events`, `${workers} workers`];
-  const bounds = traceDisplayBounds(trace);
-  if (bounds !== null) parts.push(formatHumanDuration(bounds.maxTs - bounds.minTs));
+  const parts: string[] = [];
   if (trace.truncated) parts.push("truncated");
   if (trace.timeFiltered) parts.push("range-filtered");
+  parts.push(`${trace.events.length.toLocaleString()} events`, `${workers} workers`);
+  const bounds = traceDisplayBounds(trace);
+  if (bounds !== null) parts.push(formatHumanDuration(bounds.maxTs - bounds.minTs));
   return parts.join(" · ");
 }
 
-// ── red-flags chip + analysis buttons + info menu ─────────────────────────
+// ── red-flags summary + analysis buttons + info menu ──────────────────────
 
 function analysisTemplate(
   state: StoreState,
   sourceLabel: string,
   deps: ToolbarDeps,
   onInfoToggle: (event: Event) => void,
+  onFlagsToggle: (event: Event) => void,
 ): TemplateResult {
   const trace = state.trace.trace;
   if (trace === null) {
@@ -257,7 +299,7 @@ function analysisTemplate(
   const uninstrumented = uninstrumentedCount(trace);
 
   return html`
-    ${redFlagsChip(trace, state.poi.spawnThresholdUs)}
+    ${redFlagsMenu(trace, state.poi.spawnThresholdUs, state.viewport.minTs, onFlagsToggle, deps)}
     ${fieldChartsButton(deps.onOpenFieldCharts)}
     ${schedCount > 0
       ? analysisButton(
@@ -316,31 +358,177 @@ function fieldChartsButton(onClick: () => void): TemplateResult {
   `;
 }
 
-/** The red-flags summary chip: existing detectors' COUNTS only. Non-zero
- *  detectors only. */
-function redFlagsChip(
+/** Occurrences listed per detector before "More in the issues rail". */
+const OCCURRENCES_SHOWN = 5;
+
+/** The red-flags control's visible and accessible name: every detector
+ *  finding is gathered behind it. */
+const PROBLEM_AREAS = "Problem areas";
+
+/**
+ * The red flags, as one control named "Problem areas": the toolbar shows the
+ * single worst stall (colored by severity) and how many other detectors fired,
+ * under that name. Clicking it opens
+ * a floating panel: the ranked detectors worst first on a shared log time axis,
+ * then the counted ones, each opening onto its worst occurrences. Each
+ * occurrence jumps the viewer to that exact point, as its issues-rail row does.
+ */
+function redFlagsMenu(
   trace: ParsedTrace,
   spawnThresholdUs: number,
+  minTs: number,
+  onToggle: (event: Event) => void,
+  deps: ToolbarDeps,
 ): TemplateResult | string {
-  const summary = redFlagSummary(poiSourceFor(trace), spawnThresholdUs);
+  const source = poiSourceFor(trace);
+  const summary = redFlagSummary(source, spawnThresholdUs);
   if (summary.length === 0) return "";
-  const title = summary.map(redFlagLabel).join(", ");
-  return html`
-    <span
-      class="d9-redflags"
-      data-redflags
-      role="status"
-      title=${`Worst in this trace: ${title}`}
-    >
-      ${summary.map(
-        (s, i) =>
-          html`${i > 0 ? html`<span class="d9-redflags-sep">·</span>` : ""}<span
-              class="d9-redflags-item"
-              >${redFlagLabel(s)}</span
-            >`,
-      )}
-    </span>
+  const { ranked, counted } = redFlagsOverview(summary);
+  const worst = ranked[0];
+  const others = summary.length - 1;
+  const tier = worst === undefined ? "low" : severityTier(worst.worstNs);
+  const headline =
+    worst === undefined
+      ? redFlagLabel(counted[0]!)
+      : `${kindLabel(worst.type)} ${formatHumanDuration(worst.worstNs)}`;
+  const label = `${worst === undefined ? "" : "worst "}${headline}`;
+  const ariaLabel = `${PROBLEM_AREAS}: ${label}${
+    others > 0 ? `, ${others} more detector${others === 1 ? "" : "s"}` : ""
+  }`;
+  const title = `Worst in this trace: ${summary.map(redFlagLabel).join(", ")}`;
+  // Close the panel and hand focus back to its summary (the button it hid
+  // would otherwise drop focus to <body>), then act.
+  const closeThen = (event: Event, then: () => void): void => {
+    const menu = (event.currentTarget as HTMLElement).closest(".d9-redflags-menu");
+    if (menu instanceof HTMLDetailsElement) {
+      menu.open = false;
+      menu.querySelector<HTMLElement>(":scope > summary")?.focus();
+    }
+    then();
+  };
+  const ctx: FlagContext = {
+    source,
+    spawnThresholdUs,
+    minTs,
+    jump: (type, poi) => (event) =>
+      closeThen(event, () => deps.onJumpToOccurrence(type, poi)),
+    showInRail: (type) => (event) => closeThen(event, () => deps.onShowInRail(type)),
+  };
+  // Groups are keyed by detector, so one the user expanded or collapsed keeps
+  // that state when the ranking changes; `?open` is re-applied only when a
+  // group gains or loses first place. A new trace (New File, Set Range)
+  // rebuilds them, so it starts with only its worst detector open.
+  const body = html`
+    ${ranked.length > 0
+      ? html`<div class="d9-redflags-heading">Worst stall by detector</div>
+          <div class="d9-redflags-axis" aria-hidden="true">
+            ${STALL_AXIS_TICKS.map(
+              (t) =>
+                html`<span style=${`left: ${stallAxisPosition(t.ns) * 100}%`}>${t.label}</span>`,
+            )}
+          </div>
+          ${repeat(ranked, (f) => f.type, (f, i) => flagGroup(f, i === 0, ctx))}`
+      : ""}
+    ${counted.length > 0
+      ? html`<div class="d9-redflags-heading">Instrumentation</div>
+          ${repeat(
+            counted,
+            (f) => f.type,
+            // Only one group starts open: the worst ranked one, else the first.
+            (f, i) => flagGroup(f, worst === undefined && i === 0, ctx),
+          )}`
+      : ""}
   `;
+  // The status span announces the summary when it changes (a disclosure
+  // button cannot itself be a live region).
+  return html`
+    <span class="d9-sr-only" role="status">${ariaLabel}</span>
+    <details class="d9-redflags-menu" data-redflags data-tier=${tier} @toggle=${onToggle}>
+      <summary
+        class="d9-redflags-summary"
+        data-tier=${tier}
+        title=${title}
+        aria-label=${ariaLabel}
+      >
+        <!-- The aria-label is the accessible name; hiding the visible copy
+             keeps screen readers from reading it again as a description. -->
+        <span class="d9-redflags-name" aria-hidden="true">${PROBLEM_AREAS}</span>
+        <span class="d9-redflags-line" aria-hidden="true">
+          <span class="d9-redflags-dot"></span>
+          <span
+            >${worst === undefined ? "" : html`<span class="d9-redflags-label">worst </span>`}<span
+              class="d9-redflags-headline"
+              >${headline}</span
+            ></span
+          >
+          ${others > 0 ? html`<span class="d9-redflags-more">+${others}</span>` : ""}
+        </span>
+      </summary>
+      <div class="d9-info-menu-body d9-redflags-panel" role="group" aria-label=${PROBLEM_AREAS}>
+        ${keyed(trace, body)}
+      </div>
+    </details>
+  `;
+}
+
+interface FlagContext {
+  source: PoiSource;
+  spawnThresholdUs: number;
+  minTs: number;
+  jump(type: PointOfInterestType, poi: PointOfInterest): (event: Event) => void;
+  showInRail(type: PointOfInterestType): (event: Event) => void;
+}
+
+/** One detector: its summary row (a disclosure) and its worst occurrences. */
+function flagGroup(flag: RedFlag, open: boolean, ctx: FlagContext): TemplateResult {
+  const occurrences = poisForFilter(
+    ctx.source, flag.type, ctx.spawnThresholdUs, POI_WORST_N_DEFAULT,
+  ).slice(0, OCCURRENCES_SHOWN);
+  return html`<details class="d9-redflags-group" data-detector=${flag.type} ?open=${open}>
+    <summary class="d9-redflags-group-head">
+      ${isRanked(flag) ? rankedRow(flag) : countedRow(flag)}
+    </summary>
+    <ol class="d9-redflags-occurrences">
+      ${occurrences.map(
+        (poi) => html`<li>
+          <button
+            type="button"
+            class="d9-redflags-occurrence"
+            title=${`Jump to this ${kindLabel(poi.type)}`}
+            @click=${ctx.jump(flag.type, poi)}
+          >
+            <span class="d9-redflags-occ-worker">${workerLabel(poi.worker)}</span>
+            <span class="d9-redflags-occ-time">${relTimeLabel(poi.time, ctx.minTs)}</span>
+            <span class="d9-redflags-occ-value">${durationLabel(poi)}</span>
+          </button>
+        </li>`,
+      )}
+    </ol>
+    ${flag.count > occurrences.length
+      ? html`<button type="button" class="d9-redflags-all" @click=${ctx.showInRail(flag.type)}>
+          More in the issues rail
+        </button>`
+      : ""}
+  </details>`;
+}
+
+function rankedRow(flag: RankedFlag): TemplateResult {
+  const pct = Math.max(2, stallAxisPosition(flag.worstNs) * 100);
+  const value = formatHumanDuration(flag.worstNs);
+  return html`<span class="d9-redflags-row" data-tier=${severityTier(flag.worstNs)}>
+    <span class="d9-redflags-kind">${kindLabel(flag.type)}</span>
+    <span class="d9-redflags-track">
+      ${STALL_AXIS_TICKS.map(
+        (t) => html`<span class="d9-redflags-grid" style=${`left: ${stallAxisPosition(t.ns) * 100}%`}></span>`,
+      )}
+      <span class="d9-redflags-bar" style=${`width: ${pct}%`}></span>
+    </span>
+    <span class="d9-redflags-value">${value}</span>
+  </span>`;
+}
+
+function countedRow(flag: RedFlag): TemplateResult {
+  return html`<span class="d9-redflags-note">${redFlagLabel(flag)}</span>`;
 }
 
 function analysisButton(

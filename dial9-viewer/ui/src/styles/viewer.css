@@ -38,8 +38,9 @@ body {
 .d9-toolbar {
     display: flex;
     align-items: center;
-    /* Wrap on narrow screens: the spacer fills row 1, so the time slot (and any
-       other overflow) drops onto a second row instead of running off-screen. */
+    /* Wrap on narrow screens, once the file info has shrunk (below): the
+       trailing group (and any other overflow) drops onto another row instead
+       of running off-screen. */
     flex-wrap: wrap;
     column-gap: 12px;
     row-gap: 6px;
@@ -68,14 +69,66 @@ body {
 }
 .d9-browser-link:hover { text-decoration: underline; }
 .d9-browser-link:focus-visible { outline: 2px solid var(--d9-accent); outline-offset: 2px; }
+/* File name, identity chips and stats. A zero basis lets the group shrink
+   (its parts ellipsize; each has a tooltip) before the toolbar wraps; on a row
+   with room it grows back to its natural width. Each part keeps a readable
+   minimum, and the group's minimum is their sum (by chip count), so below
+   that the toolbar wraps rather than squeeze a part further. Never wider than
+   the toolbar line: on a phone-width window the stats are clipped instead. */
+.d9-file-info {
+    --d9-name-min: 90px;
+    --d9-part-min: 78px;
+    display: inline-flex;
+    align-items: center;
+    gap: 12px;
+    /* Outweighs the controls' grow, so free space fills this group first. */
+    flex: 10000 1 0;
+    min-width: min(calc(var(--d9-name-min) + 12px + var(--d9-part-min)), 100%);
+    max-width: max-content;
+    overflow: hidden;
+}
+.d9-file-info[data-chips="1"] {
+    min-width: min(calc(var(--d9-name-min) + 2 * (12px + var(--d9-part-min))), 100%);
+}
+.d9-file-info[data-chips="2"] {
+    min-width: min(
+        calc(var(--d9-name-min) + 2 * (12px + var(--d9-part-min)) + 6px + var(--d9-part-min)),
+        100%
+    );
+}
+/* Above their minimums the parts fill in priority order (each grows from zero
+   up to its natural width, and the weights make one fill before the next):
+   the name, then the chips, then the stats, which the info menu repeats. */
+.d9-file-info > * { max-width: max-content; }
+.d9-file-name { flex: 10000 1 0; min-width: var(--d9-name-min); }
+.d9-file-identity {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: 100 1 0;
+    min-width: 0;
+    overflow: hidden;
+}
+.d9-file-info[data-chips="1"] .d9-file-identity { min-width: var(--d9-part-min); }
+.d9-file-info[data-chips="2"] .d9-file-identity { min-width: calc(2 * var(--d9-part-min) + 6px); }
+.d9-file-meta { flex: 1 1 0; min-width: var(--d9-part-min); }
+.d9-file-name,
+.d9-file-meta,
+.d9-file-identity-value {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
 .d9-file-name { font-size: 0.85em; color: var(--d9-fg); }
 .d9-file-meta { font-size: 0.8em; color: var(--d9-fg-muted); }
 /* Trace-embedded service/host identity chips. */
-.d9-file-identity { display: inline-flex; align-items: center; gap: 6px; }
 .d9-file-identity-item {
     display: inline-flex;
     align-items: baseline;
     gap: 4px;
+    flex: 1 1 0;
+    min-width: var(--d9-part-min);
+    max-width: max-content;
     font-size: 0.8em;
     color: var(--d9-fg);
     padding: 0 7px;
@@ -83,8 +136,35 @@ body {
     border-radius: 999px;
     white-space: nowrap;
 }
-.d9-file-identity-key { color: var(--d9-fg-muted); }
-.d9-toolbar-spacer { flex: 1; }
+.d9-file-identity-value { min-width: 0; }
+.d9-file-identity-key { color: var(--d9-fg-muted); flex-shrink: 0; }
+/* The analysis actions and the trailing group wrap as one unit: either the
+   whole bar fits on one row (the file info shrinks for it), or they move to
+   the next row together and the file info keeps its natural width. */
+.d9-toolbar-controls {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    column-gap: 12px;
+    row-gap: 6px;
+    /* Fills what the file info leaves of its row, so the trailing group can
+       sit at the right edge. */
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: 100%;
+}
+/* Time controls, New File and Help travel together and stay right-aligned on
+   whichever row they land on. */
+.d9-toolbar-end {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    column-gap: 12px;
+    row-gap: 6px;
+    max-width: 100%;
+    margin-left: auto;
+}
 .d9-toolbar-slot {
     display: inline-flex;
     align-items: center;
@@ -132,26 +212,164 @@ body {
     border: 0;
 }
 
-/* Red-flags summary chip (concept-2): existing detectors' counts. */
-.d9-redflags {
-    display: inline-flex;
-    align-items: center;
-    /* Wrap the detector counts between items on narrow screens (each item stays
-       nowrap); the chip flows onto multiple lines rather than running off-edge. */
-    flex-wrap: wrap;
-    gap: 5px;
-    row-gap: 2px;
-    max-width: 100%;
-    font-size: 0.74em;
+/* Red flags: one summary control named "Problem areas" (worst stall + count
+   of other detectors) that opens a ranked panel. Severity tiers come from
+   red-flags.ts. */
+.d9-redflags-menu {
+    position: relative;
+    flex-shrink: 0;
+    /* Gives back the chip's 2px vertical padding from the slot's own 2px, so
+       the slot stays within 0.5px of the app title and a one-row toolbar keeps
+       its height. On the <details> (not the summary) so the panel still opens
+       4px below the visible chip. */
+    margin: -2px 0;
+}
+.d9-redflags-summary {
+    list-style: none;
+    /* Two lines: the name, then the dot, headline and count. The 2px padding
+       keeps both lines' glyphs off the border at any zoom. Block-level, so it
+       sits on no line box (an inline column would hang from its first line's
+       baseline and add the font's descent below). */
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    font-size: 0.76em;
     padding: 2px 8px;
     border-radius: 4px;
-    background: rgba(255, 107, 107, 0.14);
-    border: 1px solid #b0504f;
-    color: #ffc9c9;
-    flex-shrink: 1;
+    border: 1px solid #555;
+    background: #23233f;
+    color: var(--d9-fg);
+    cursor: pointer;
+    white-space: nowrap;
 }
-.d9-redflags-sep { color: #8a6a6a; }
-.d9-redflags-item { white-space: nowrap; }
+.d9-redflags-summary::-webkit-details-marker { display: none; }
+.d9-redflags-summary:hover { background: #33335a; }
+.d9-redflags-summary:focus-visible { outline: 2px solid var(--d9-accent); outline-offset: 1px; }
+.d9-redflags-summary[data-tier="high"] { border-color: #e05555; background: rgba(224, 85, 85, 0.16); }
+.d9-redflags-summary[data-tier="high"]:hover { background: rgba(224, 85, 85, 0.3); }
+.d9-redflags-summary[data-tier="elevated"] { border-color: #d9a441; background: rgba(217, 164, 65, 0.14); }
+/* 0.24, not more: the muted name and label keep 4.5:1 on the hover. */
+.d9-redflags-summary[data-tier="elevated"]:hover { background: rgba(217, 164, 65, 0.24); }
+.d9-redflags-dot {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: #8a8aa0;
+}
+.d9-redflags-summary[data-tier="high"] .d9-redflags-dot { background: #ff6b6b; }
+.d9-redflags-summary[data-tier="elevated"] .d9-redflags-dot { background: #f2b84b; }
+/* The name sits on its own line, so it adds no width. Its 1em line box keeps
+   both lines within the app title's height. It is left-aligned with the
+   headline, past the dot. When the toolbar wraps, the row holding the chip is
+   1-2.5px taller than it was with a one-line chip. */
+.d9-redflags-name {
+    color: var(--d9-fg-muted);
+    font-size: 0.85em;
+    line-height: 1;
+    padding-left: 14px; /* the dot (8px) and the line gap (6px) */
+}
+.d9-redflags-line { display: inline-flex; align-items: center; gap: 6px; line-height: 1.15; }
+.d9-redflags-label { color: var(--d9-fg-muted); }
+.d9-redflags-headline { font-weight: 600; }
+.d9-redflags-more {
+    padding: 0 5px;
+    border-radius: 999px;
+    background: #3a3a5a;
+    color: var(--d9-fg-muted);
+    font-size: 0.9em;
+}
+
+.d9-info-menu-body.d9-redflags-panel { width: min(440px, calc(100vw - 24px)); }
+.d9-redflags-heading {
+    color: var(--d9-accent);
+    font-weight: 600;
+    margin: 4px 0 4px;
+}
+.d9-redflags-heading:not(:first-child) { margin-top: 10px; }
+/* Tick labels over the bar column (kind | track | value). */
+.d9-redflags-axis {
+    position: relative;
+    height: 1.2em;
+    margin: 0 64px 0 122px;
+    color: var(--d9-fg-muted);
+    font-size: 0.85em;
+}
+.d9-redflags-axis > span { position: absolute; transform: translateX(-50%); white-space: nowrap; }
+/* A narrow panel has room for every other tick label only. */
+@media (max-width: 520px) {
+    .d9-redflags-axis > span:nth-child(odd) { display: none; }
+}
+/* A stall detector's row inside its <summary> (which owns hover/focus). */
+.d9-redflags-row {
+    display: grid;
+    grid-template-columns: 102px 1fr 56px;
+    align-items: center;
+    column-gap: 8px;
+    padding: 3px 0;
+}
+.d9-redflags-kind { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.d9-redflags-track { position: relative; height: 10px; background: #15152a; border-radius: 2px; }
+.d9-redflags-grid { position: absolute; top: 0; bottom: 0; width: 1px; background: #2e2e4a; }
+.d9-redflags-bar {
+    position: absolute; left: 0; top: 1px; bottom: 1px;
+    border-radius: 2px;
+    background: #8a8aa0;
+}
+.d9-redflags-row[data-tier="high"] .d9-redflags-bar { background: #ff6b6b; }
+.d9-redflags-row[data-tier="elevated"] .d9-redflags-bar { background: #f2b84b; }
+.d9-redflags-value { text-align: right; font-variant-numeric: tabular-nums; }
+.d9-redflags-note { display: block; padding: 2px 0; color: var(--d9-fg-muted); }
+/* The panel takes the chip's severity border. */
+.d9-redflags-menu[data-tier="high"] .d9-redflags-panel { border-color: #e05555; }
+.d9-redflags-menu[data-tier="elevated"] .d9-redflags-panel { border-color: #d9a441; }
+.d9-redflags-group > summary {
+    list-style: none;
+    position: relative;
+    padding-left: 12px;
+    cursor: pointer;
+    border-radius: 3px;
+}
+.d9-redflags-group > summary::-webkit-details-marker { display: none; }
+.d9-redflags-group > summary::before {
+    content: "\25B8";
+    position: absolute;
+    left: 0;
+    top: 50%;
+    transform: translateY(-50%);
+    color: var(--d9-fg-muted);
+    font-size: 0.85em;
+}
+.d9-redflags-group[open] > summary::before { content: "\25BE"; }
+.d9-redflags-group > summary:hover { background: #1c1c33; }
+.d9-redflags-group > summary:focus-visible { outline: 2px solid var(--d9-accent); }
+.d9-redflags-occurrences { list-style: none; margin: 2px 0 6px 122px; padding: 0; }
+.d9-redflags-occurrence {
+    display: grid;
+    grid-template-columns: 36px 1fr auto;
+    column-gap: 8px;
+    width: 100%;
+    padding: 2px 6px;
+    background: none;
+    border: 0;
+    border-radius: 3px;
+    color: var(--d9-fg);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+.d9-redflags-occurrence:hover { background: #26264a; color: #fff; }
+.d9-redflags-occurrence:focus-visible { outline: 2px solid var(--d9-accent); }
+.d9-redflags-occ-worker { color: var(--d9-fg-muted); }
+.d9-redflags-occ-time { font-variant-numeric: tabular-nums; color: var(--d9-fg-muted); }
+.d9-redflags-occ-value { font-variant-numeric: tabular-nums; }
+.d9-redflags-all {
+    margin: 0 0 6px 122px;
+    padding: 0 6px;
+    background: none;
+    border: 0;
+    color: var(--d9-accent);
+    font: inherit;
+    cursor: pointer;
+}
+.d9-redflags-all:hover { text-decoration: underline; }
 
 /* Goto-time input. */
 .d9-goto-label { display: inline-flex; align-items: center; flex-shrink: 0; }
