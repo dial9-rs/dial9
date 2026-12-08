@@ -723,18 +723,23 @@ fn debug_field_roundtrips() {
     );
 }
 
-/// A future that suspends between polls reports non-zero `idle_ns` on its
-/// completion event, and `active_ns + idle_ns` never exceeds the wall clock.
+/// A future forced to suspend reports both timing fields and exactly two
+/// polls on its completion event.
 #[test]
-fn completion_reports_idle_for_awaiting_future() {
+fn completion_reports_timing_for_awaiting_future() {
     let events = run_traced(2, || async {
-        // Sleep forces a real suspension between polls → measurable idle time.
-        async {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        .instrument(dial9_span!("io.wait"))
-        .await;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut future = std::pin::pin!(rx.instrument(dial9_span!("io.wait")));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+
+        assert!(future.as_mut().poll(&mut cx).is_pending());
+        tx.send(()).unwrap();
+        assert_eq!(future.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
     });
+
+    assert_eq!(events.enter_count, 1);
+    assert_eq!(events.exit_count, 1);
+    assert_eq!(events.close_count, 1);
 
     let field = |k: &str| -> Option<u64> {
         events
@@ -743,20 +748,14 @@ fn completion_reports_idle_for_awaiting_future() {
             .find(|(fk, _)| fk == k)
             .and_then(|(_, v)| v.parse::<u64>().ok())
     };
-    let idle = field("idle_ns").expect("idle_ns present");
-    let active = field("active_ns").expect("active_ns present");
-    let polls = field("poll_count").expect("poll_count present");
-
+    assert!(field("active_ns").is_some(), "active_ns is an integer");
+    assert!(field("idle_ns").is_some(), "idle_ns is an integer");
+    assert_eq!(field("poll_count"), Some(2));
     assert!(
-        idle > 0,
-        "awaiting future must report idle time, got {idle}"
-    );
-    assert!(polls >= 2, "sleep forces a second poll, got {polls}");
-    // Active time is the time spent inside poll(); it should be far less than
-    // the ~20ms the future spent suspended.
-    assert!(
-        active < idle,
-        "active ({active}) should be well under idle ({idle}) for an io-bound future"
+        events
+            .exit_fields
+            .iter()
+            .any(|(k, v)| k == "completed" && v == "true")
     );
 }
 

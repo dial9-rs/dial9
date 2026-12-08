@@ -108,6 +108,7 @@ dial9-trace-format = { workspace = true, features = ["serde-deserialize"] }
 dial9-utils = { path = ".", features = ["tracing-layer"] }
 criterion = "0.5"
 gungraun = "=0.19.4"
+rstest = "0.26.1"
 tempfile = "3"
 tokio = { version = "1.51.0", features = [
     "rt",

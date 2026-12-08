@@ -2171,6 +2171,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "pin-project-lite",
+ "rstest 0.26.1",
  "shuttle",
  "smallvec",
  "tempfile",
