@@ -499,6 +499,18 @@ describe("task detail on a trace sealed incomplete", () => {
     expect(m.idleBands.map((b) => [b.x1, b.x2, b.incomplete])).toEqual([[250, 800, false]]);
   });
 
+  it("does not hatch a gap whose next poll kept its inferred wake", () => {
+    // The gap starts before the window, but the wake at 350 is inside it, so
+    // its pairing (and the delay band) stands.
+    const data = detailData({
+      polls: [poll(200, 250, 1), poll(400, 450, 1)],
+      pollWakes: [null, wakeInfo(350, 5, "io")],
+      completeWindow: { start: 300, end: 500 },
+    });
+    const m = buildTaskDetailRenderModel({ data, viewStart: 0, viewEnd: 1000, drawW: 1000 });
+    expect(m.idleBands.map((b) => [b.x1, b.x2, b.incomplete])).toEqual([[250, 350, false]]);
+  });
+
   it("draws no spawn delay when the spawn precedes the window", () => {
     const data = detailData({ polls: [poll(300, 350, 1)], spawnTs: 50, completeWindow });
     const m = buildTaskDetailRenderModel({ data, viewStart: 0, viewEnd: 1000, drawW: 1000 });

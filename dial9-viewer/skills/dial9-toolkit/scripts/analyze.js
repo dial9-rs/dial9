@@ -62,7 +62,7 @@ function findToolkitDir() {
 const TOOLKIT_DIR = findToolkitDir();
 function resolve(name) { return path.join(TOOLKIT_DIR, name); }
 
-const { parseTrace, EVENT_TYPES, formatFrame, symbolizeChain, deduplicateSamples, deriveCapabilities, deriveCompleteWindow } = require(resolve('trace_parser.js'));
+const { parseTrace, EVENT_TYPES, formatFrame, symbolizeChain, deduplicateSamples, deriveCapabilities, TRACE_CACHE_VERSION } = require(resolve('trace_parser.js'));
 const { activeTaskSeries, buildWorkerSpans, attachCpuSamples, buildActiveTaskTimeline,
         computeSchedulingDelays, buildSpanData, analyzeAllocations,
         globalQueueSeries } = require(resolve('trace_analysis.js'));
@@ -993,7 +993,8 @@ async function parseWorkerMain(traceFile, cachePath) {
   const stream = fs.createWriteStream(tmpPath);
   function writeLine(obj) { stream.write(JSON.stringify(obj) + '\n'); }
 
-  writeLine({ t: 'm', d: {
+  // `t` then `v` first: parseTrace checks this prefix to validate the cache.
+  writeLine({ t: 'm', v: TRACE_CACHE_VERSION, d: {
     magic: trace.magic, version: trace.version,
     minTs: trace.minTs, maxTs: trace.maxTs,
     recordMinTs: trace.recordMinTs, recordMaxTs: trace.recordMaxTs,
@@ -1065,8 +1066,6 @@ function loadCacheFile(cachePath) {
   // Cache files written before the seal counters, and traces whose files carry
   // no seal record.
   if (raw.sealedFiles === undefined) { raw.sealedFiles = 0; raw.incompleteFiles = 0; }
-  // Cache files written before the complete window.
-  if (raw.completeWindow === undefined) raw.completeWindow = deriveCompleteWindow(events, raw.incompleteFiles > 0 || raw.truncated);
   // Pre-capability cache files: re-derive from the cached metadata and spawn times.
   if (raw.hasFullTaskCoverage === undefined) Object.assign(raw, deriveCapabilities(raw.segmentMetadata, raw.taskSpawnTimes ?? new Map()));
   raw.allocEvents = allocEvents; raw.freeEvents = freeEvents;

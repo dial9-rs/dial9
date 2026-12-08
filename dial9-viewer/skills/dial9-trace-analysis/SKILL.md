@@ -204,13 +204,14 @@ that were already alive when a partial trace began.
 
 Returns `[{wakeTime, pollTime, delay, taskId, wakerTaskId, worker, poll}]` sorted by wakeTime. Delay is `pollStart - wakeTime`.
 
-A wake explains only the first poll of its task that starts at or after it. A poll
+A wake explains only the first poll of its task that starts after it (a wake at
+a poll's own start lands within that poll and explains the next one). A poll
 whose latest wake was already followed by another poll has no observed wake of
 its own (it was lost, or sits in a file that is not loaded), so it gets no
 inferred delay rather than one spanning the earlier poll. Pass
 `{ completeWindow: trace.completeWindow }`: when an edge of the load is ragged
-(the first or last file was sealed incomplete, the parse was capped, or the
-bytes were cut mid-frame), `trace.completeWindow` is the span in which every
+(the first or last file was sealed incomplete, the parse was capped, the bytes
+were cut mid-frame, or a `startTime` filter dropped earlier polls), `trace.completeWindow` is the span in which every
 worker's events are present, and inferred delays outside it are dropped because
 the wake or poll that would contradict them may be in another file. Direct
 Tokio measurements (`poll.schedulingDelay`) are always kept.

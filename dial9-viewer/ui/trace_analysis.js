@@ -884,12 +884,14 @@
         }
         const wakes = wakesByTask[s.taskId];
         if (!wakes || !wakes.length) continue;
+        // Latest wake strictly before the poll: a wake at the poll's own start
+        // lands within it and explains the next poll (see below).
         let lo = 0,
           hi = wakes.length - 1,
           best = -1;
         while (lo <= hi) {
           const mid = (lo + hi) >> 1;
-          if (wakes[mid].timestamp <= s.start) {
+          if (wakes[mid].timestamp < s.start) {
             best = mid;
             lo = mid + 1;
           } else hi = mid - 1;
@@ -917,17 +919,15 @@
                 plo = pmid + 1;
               } else phi = pmid - 1;
             }
-            // The wake belongs to the first poll starting at or after it.
-            // Another poll of the task in between already consumed it.
-            let q = pbest;
-            while (q >= 0 && taskPolls[q].start === wake.timestamp) q--;
-            const consumer = taskPolls[q + 1];
-            if (consumer !== undefined && consumer.start < s.start) continue;
+            // The wake belongs to the first poll starting after it. Another
+            // poll of the task in between already consumed it.
+            const next = taskPolls[pbest + 1];
+            if (next !== undefined && next.start < s.start) continue;
             if (pbest >= 0) {
               const p = taskPolls[pbest];
               // Preserve original semantics: only an earlier poll counts, and
-              // the wake must fall within it (start < wake: a poll starting
-              // at the wake consumed it above).
+              // the wake must fall within it (start <= wake is guaranteed by
+              // the search above).
               if (p.start < s.start && wake.timestamp <= p.end)
                 effectiveWake = p.end;
             }
@@ -969,8 +969,8 @@
    * per-poll linear scan over earlier polls costs for a task polled millions
    * of times. (This mirrors the binary-search fix in computeSchedulingDelays.)
    *
-   * A wake explains only the first poll that starts at or after it, so a poll
-   * whose latest preceding wake was already followed by an earlier poll gets null
+   * A wake explains only the first poll that starts after it, so a poll whose
+   * latest preceding wake was already followed by an earlier poll gets null
    * (its own wake was not observed), and so does a pairing outside
    * `opts.completeWindow`.
    *
@@ -985,11 +985,12 @@
     if (!wakes || wakes.length === 0) return result;
     for (let pi = 0; pi < polls.length; pi++) {
       const s = polls[pi];
-      // Rightmost wake at or before this poll's start.
+      // Rightmost wake strictly before this poll's start. A wake at the poll's
+      // own start lands within it and explains the next poll instead.
       let lo = 0, hi = wakes.length - 1, bi = -1;
       while (lo <= hi) {
         const mid = (lo + hi) >> 1;
-        if (wakes[mid].timestamp <= s.start) { bi = mid; lo = mid + 1; }
+        if (wakes[mid].timestamp < s.start) { bi = mid; lo = mid + 1; }
         else hi = mid - 1;
       }
       if (bi < 0) continue;
@@ -1013,10 +1014,8 @@
         if (polls[pmid].start <= wake.timestamp) { pbest = pmid; plo = pmid + 1; }
         else phi = pmid - 1;
       }
-      // An earlier poll starting at or after the wake already consumed it.
-      let q = pbest;
-      while (q >= 0 && polls[q].start === wake.timestamp) q--;
-      if (q + 1 < pi && polls[q + 1].start < s.start) continue;
+      // An earlier poll starting after the wake already consumed it.
+      if (pbest + 1 < pi && polls[pbest + 1].start < s.start) continue;
       if (pbest >= 0 && wake.timestamp <= polls[pbest].end) {
         while (pbest > 0 && polls[pbest - 1].end >= wake.timestamp) pbest--;
         effectiveWake = polls[pbest].end;

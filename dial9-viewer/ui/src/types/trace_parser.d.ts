@@ -25,6 +25,8 @@ declare module "*/trace_parser.js" {
    * Samples falling inside a block-in-place gap are rewritten to this value.
    */
   export const OFF_WORKER_WORKER_ID: number;
+  /** Version of the `.d9-cache` format; older cache files are re-parsed. */
+  export const TRACE_CACHE_VERSION: number;
 
   /**
    * A normalized runtime event. The parser materializes every field with a

@@ -220,8 +220,9 @@ declare module "*/trace_analysis.js" {
   }
 
   /**
-   * A wake explains only the first poll of its task that starts at or after it; a
-   * poll without an observed wake of its own gets no inferred delay.
+   * A wake explains only the first poll of its task that starts after it (one
+   * at a poll's own start lands within that poll); a poll without an observed
+   * wake of its own gets no inferred delay.
    */
   export function computeSchedulingDelays(
     workerSpans: Record<number, WorkerLane>,

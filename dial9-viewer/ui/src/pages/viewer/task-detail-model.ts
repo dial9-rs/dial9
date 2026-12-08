@@ -770,9 +770,11 @@ export function buildTaskDetailRenderModel(
 
     const hasDump = gapDumps.length > 0;
     const dur = (nextReadyTs !== null ? nextReadyTs : gapEnd) - gapStart;
-    // A Tokio-measured delay on the next poll needs no other event.
+    // Hatch only a gap whose next poll has no readiness at all: a measured
+    // delay needs no other event, and a kept wake pairing already passed the
+    // window check.
     const incomplete =
-      nextPoll.schedulingDelay == null &&
+      nextReadyTs === null &&
       !inCompleteWindow(data.completeWindow, gapStart, gapEnd);
     idleBands.push({
       x1,

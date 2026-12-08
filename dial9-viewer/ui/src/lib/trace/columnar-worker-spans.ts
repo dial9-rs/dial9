@@ -1123,11 +1123,12 @@ export class ColumnarWorkerSpans {
         const taskWakes = wakes.forTask(taskId);
         if (taskWakes.length === 0) continue;
         const sStart = c.start[i]!;
-        // latest wake with timestamp <= sStart
+        // latest wake with timestamp < sStart: a wake at the poll's own start
+        // lands within it and explains the next poll
         let lo = 0, hi = taskWakes.length - 1, best = -1;
         while (lo <= hi) {
           const mid = (lo + hi) >> 1;
-          if (taskWakes.timestampAt(mid) <= sStart) { best = mid; lo = mid + 1; } else hi = mid - 1;
+          if (taskWakes.timestampAt(mid) < sStart) { best = mid; lo = mid + 1; } else hi = mid - 1;
         }
         if (best < 0) continue;
         const wakeTs = taskWakes.timestampAt(best);
@@ -1141,12 +1142,10 @@ export class ColumnarWorkerSpans {
             const pmid = (plo + phi) >> 1;
             if (pStart[pmid]! <= wakeTs) { pbest = pmid; plo = pmid + 1; } else phi = pmid - 1;
           }
-          // The wake belongs to the first poll starting at or after it.
-          // Another poll of the task in between already consumed it.
-          let q = pbest >= 0 ? pbest : off[s]! - 1;
-          while (q >= off[s]! && pStart[q]! === wakeTs) q--;
-          const consumer = q + 1;
-          if (consumer < off[s + 1]! && pStart[consumer]! < sStart) continue;
+          // The wake belongs to the first poll starting after it. Another poll
+          // of the task in between already consumed it.
+          const next = pbest >= 0 ? pbest + 1 : off[s]!;
+          if (next < off[s + 1]! && pStart[next]! < sStart) continue;
           if (pbest >= 0 && pStart[pbest]! < sStart && wakeTs <= pEnd[pbest]!) {
             effectiveWake = pEnd[pbest]!;
           }

@@ -1,5 +1,5 @@
 // Wake->poll pairing on a synthetic file sealed incomplete: a wake explains only
-// the first poll of its task that starts at or after it, and no readiness is inferred
+// the first poll of its task that starts after it, and no readiness is inferred
 // outside the span in which every worker's events are present. The fat core
 // (trace_analysis.js) and the columnar store must agree.
 
@@ -64,6 +64,14 @@ describe("deriveCompleteWindow", () => {
     expect(deriveCompleteWindow(EVENTS, true)).toEqual(WINDOW);
   });
 
+  it("ignores the BLOCKING/UNKNOWN worker sentinels", () => {
+    const sentinels = [255, 254].map(
+      (workerId) => ({ eventType: EVENT_TYPES.PollEnd, timestamp: 300 * US, workerId }) as unknown as TraceEvent,
+    );
+    // Counted as workers, each would pin both bounds to +300us.
+    expect(deriveCompleteWindow([...EVENTS, ...sentinels], true)).toEqual(WINDOW);
+  });
+
   it("reads columnar events the same way", () => {
     const n = EVENTS.length;
     const columnar = {
@@ -120,6 +128,35 @@ describe("a trace cut mid-frame", () => {
     const w = (await parseOne(cut)).completeWindow!;
     expect(w.start).toBe(-Number.MAX_VALUE);
     expect(w.end).toBeLessThan(Number.MAX_VALUE);
+  });
+
+  it("has a ragged head too when no seal record survives", async () => {
+    // This fixture predates seal records, so the cut leaves no verdict at all.
+    const unsealed = new Uint8Array(
+      gunzipSync(readFileSync(fileURLToPath(new URL("../../../test-traces/block_in_place.bin", import.meta.url)))),
+    );
+    expect((await parseOne(unsealed)).completeWindow).toBeNull();
+    const w = (await parseOne(unsealed.slice(0, unsealed.length - 3))).completeWindow!;
+    expect(w.start).toBeGreaterThan(-Number.MAX_VALUE);
+    expect(w.end).toBeLessThan(Number.MAX_VALUE);
+  });
+
+  it("starts at the range start under Set Range, where spawns before it lost their first poll", async () => {
+    const whole = await parseOne(raw);
+    const startTime = whole.minTs! + (whole.maxTs! - whole.minTs!) / 2;
+    const ranged = await parseOne(raw, { startTime, endTime: whole.maxTs! });
+    expect(ranged.completeWindow).toEqual({ start: startTime, end: Number.MAX_VALUE });
+
+    const workerIds = [...new Set(ranged.events.map((e) => e.workerId))].filter((w) => w < 254);
+    const { workerSpans } = buildWorkerSpans(ranged.events, workerIds, ranged.maxTs!);
+    const spawnPoints = (completeWindow: typeof ranged.completeWindow) =>
+      filterPointsOfInterest("spawn-delay", workerSpans, workerIds, [], {
+        taskSpawnTimes: ranged.taskSpawnTimes,
+        completeWindow,
+      });
+    // The fixture has tasks spawned before the range and polled inside it.
+    expect(spawnPoints(null).some((p) => p.time < startTime)).toBe(true);
+    expect(spawnPoints(ranged.completeWindow).every((p) => p.time >= startTime)).toBe(true);
   });
 
   it("has the same ragged tail when streamed", async () => {
@@ -179,9 +216,11 @@ describe("computePollWakes", () => {
 });
 
 describe("a wake at exactly a poll's start", () => {
-  // Task 5: wake +200, polls at +200 and +400. The +200 poll is the first at or
-  // after the wake, so it consumes it; the +400 poll has no wake of its own.
+  // Task 5: wake +200 at the start of its +200 poll, so it lands within that
+  // poll and explains the +400 one, measured from the +200 poll's end. The +200
+  // poll's own wake is the earlier unconsumed one at +150.
   const TIE: TraceEvent[] = [
+    wake(5, 150),
     wake(5, 200),
     ...poll(0, 5, 200),
     ...poll(0, 5, 400),
@@ -189,20 +228,26 @@ describe("a wake at exactly a poll's start", () => {
     ...poll(1, 2, 500),
   ].sort((a, b) => a.timestamp - b.timestamp);
 
-  it("is consumed by that poll (fat and columnar)", () => {
+  it("explains the next poll only (fat and columnar)", () => {
     const r = buildWorkerSpans(TIE, WORKERS, 600 * US);
-    const fat = computeSchedulingDelays(r.workerSpans, WORKERS, r.wakesByTask).filter((d) => d.taskId === 5);
-    // Before the fix the +400 poll reported 190us from the +200 wake.
-    expect(fat).toEqual([]);
+    const fat = computeSchedulingDelays(r.workerSpans, WORKERS, r.wakesByTask)
+      .filter((d) => d.taskId === 5)
+      .map((d) => [d.wakeTime / US, d.pollTime / US]);
+    // Before the fix the +200 poll took the +200 wake (zero, not listed) and so
+    // never saw its own +150 wake.
+    expect(fat).toEqual([[150, 200], [210, 400]]);
     const store = ColumnarWorkerSpans.fromWorkerSpans(r.workerSpans as never);
-    const col = [...store.schedulingDelays(WORKERS, WakeIndex.fromRecords(r.wakesByTask))].filter((d) => d.taskId === 5);
-    expect(col).toEqual([]);
+    const col = [...store.schedulingDelays(WORKERS, WakeIndex.fromRecords(r.wakesByTask))]
+      .filter((d) => d.taskId === 5)
+      .map((d) => [d.wakeTime / US, d.pollTime / US]);
+    expect(col).toEqual(fat);
   });
 
-  it("is not handed to a later poll by computePollWakes", () => {
+  it("is not also given to the poll starting at it by computePollWakes", () => {
     const polls = [200, 400].map((s) => ({ start: s * US, end: (s + 10) * US }));
     const wakes = [{ timestamp: 200 * US, wakerTaskId: 1 }];
-    expect(computePollWakes(polls, wakes as never).map((m) => (m ? m.effectiveWake / US : null))).toEqual([200, null]);
+    // Before the fix both polls reported the +200 wake.
+    expect(computePollWakes(polls, wakes as never).map((m) => (m ? m.effectiveWake / US : null))).toEqual([null, 210]);
   });
 });
 

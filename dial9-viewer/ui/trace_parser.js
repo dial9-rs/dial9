@@ -1741,6 +1741,9 @@
         const note = (type, ts, worker) => {
             // PollStart, PollEnd, WorkerPark, WorkerUnpark: the per-worker stream.
             if (type > EVENT_TYPES.WorkerUnpark) return;
+            // 254/255 are dial9's BLOCKING/UNKNOWN sentinels (e.g. a PollEnd
+            // on a thread that gave its worker away), not a worker's stream.
+            if (worker == null || worker >= 254) return;
             const f = first.get(worker);
             if (f === undefined || ts < f) first.set(worker, ts);
             const l = last.get(worker);
@@ -1918,6 +1921,32 @@
             cpuSamples,
         );
 
+        let completeWindow = deriveCompleteWindow(
+            events,
+            {
+                // A cut load with no seal record at all lost its verdict
+                // with the cut, so its head is as unknown as its tail.
+                head:
+                    state.firstSealComplete === false ||
+                    (state.firstSealComplete === null &&
+                        state.truncatedTail),
+                tail:
+                    state.lastSealComplete === false ||
+                    events.length >= maxEvents ||
+                    state.truncatedTail,
+            },
+            state.firstClockSyncTs,
+        );
+        // Set Range drops runtime events before `startTime` but keeps spawns
+        // (an uncapped frame), so a spawn before the range lost its first
+        // poll: infer readiness only from the range start on.
+        if (hasTimeFilter && startTime > 0) {
+            completeWindow = {
+                start: Math.max(completeWindow?.start ?? -UNBOUNDED, startTime),
+                end: completeWindow?.end ?? UNBOUNDED,
+            };
+        }
+
         return {
             magic: "D9TF",
             version,
@@ -1942,17 +1971,7 @@
             ...deriveCapabilities(segmentMetadata, taskSpawnTimes),
             sealedFiles: state.sealedFiles,
             incompleteFiles: state.incompleteFiles,
-            completeWindow: deriveCompleteWindow(
-                events,
-                {
-                    head: state.firstSealComplete === false,
-                    tail:
-                        state.lastSealComplete === false ||
-                        events.length >= maxEvents ||
-                        state.truncatedTail,
-                },
-                state.firstClockSyncTs,
-            ),
+            completeWindow,
             spawnLocations,
             taskSpawnLocs,
             taskSpawnTimes,
@@ -2250,6 +2269,36 @@
         return new Map(arr);
     }
 
+    /**
+     * Version of the `.d9-cache` NDJSON that analyze.js's parse worker writes.
+     * Bump it when a cached field changes meaning, or when a new field cannot
+     * be re-derived from an older cache: older files are then re-parsed. The
+     * meta record must start with {@link traceCacheMetaPrefix}, so a cache is
+     * checked without reading it whole.
+     *
+     * v2: `completeWindow`. An older cache cannot tell that its file was cut
+     * mid-frame, so it cannot re-derive one.
+     */
+    const TRACE_CACHE_VERSION = 2;
+
+    /** The first bytes of a current cache file's meta record. */
+    function traceCacheMetaPrefix() {
+        return `{"t":"m","v":${TRACE_CACHE_VERSION},`;
+    }
+
+    /** Whether the cache file at `cachePath` was written in the current format. */
+    function hasCurrentCacheFormat(fs, cachePath) {
+        const want = Buffer.from(traceCacheMetaPrefix());
+        const got = Buffer.alloc(want.length);
+        const fd = fs.openSync(cachePath, "r");
+        try {
+            const n = fs.readSync(fd, got, 0, want.length, 0);
+            return n === want.length && got.equals(want);
+        } finally {
+            fs.closeSync(fd);
+        }
+    }
+
     /** Load a cached ParsedTrace from NDJSON, reconstructing Maps. */
     async function loadCachedTrace(cachePath) {
         const fs = require("fs");
@@ -2330,19 +2379,6 @@
         }
         raw.events = events;
         raw.cpuSamples = cpuSamples;
-        // Cache files written before the seal counters or the complete
-        // window. Without the cached edge flags, treat both edges as ragged
-        // when anything was flagged, as `parseTrace` does for one file.
-        if (raw.sealedFiles === undefined) {
-            raw.sealedFiles = 0;
-            raw.incompleteFiles = 0;
-        }
-        if (raw.completeWindow === undefined) {
-            raw.completeWindow = deriveCompleteWindow(
-                events,
-                raw.incompleteFiles > 0 || !!raw.truncated,
-            );
-        }
         if (!raw.segmentMetadata) raw.segmentMetadata = new Map();
         if (!raw.runtimeMetrics) raw.runtimeMetrics = [];
         if (!raw.legacyActiveTaskSamples) raw.legacyActiveTaskSamples = [];
@@ -2454,7 +2490,10 @@
             try {
                 const cacheStat = fs.statSync(cp);
                 const srcStat = fs.statSync(path.join(dirPath, file));
-                return cacheStat.mtimeMs > srcStat.mtimeMs;
+                return (
+                    cacheStat.mtimeMs > srcStat.mtimeMs &&
+                    hasCurrentCacheFormat(fs, cp)
+                );
             } catch {
                 return false;
             }
@@ -3105,6 +3144,7 @@
             deriveBlockInPlaceGaps,
             deriveCapabilities,
             deriveCompleteWindow,
+            TRACE_CACHE_VERSION,
             // Exported for focused backwards-compatibility tests. Not part of
             // the browser API.
             decodeLegacyActiveTaskSample,

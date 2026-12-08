@@ -82,6 +82,11 @@ impl CompleteWindow {
                 | TraceEvent::Wake(_)
                 | TraceEvent::CpuSample(_) => continue,
             };
+            // BLOCKING=254 and UNKNOWN=255 are sentinels (e.g. a PollEnd on a
+            // thread that gave its worker away), not a worker's stream.
+            if worker_id >= 254 {
+                continue;
+            }
             let timestamp = MonoNs(timestamp);
             bounds
                 .entry(worker_id)
@@ -900,11 +905,19 @@ mod tests {
         assert_eq!(delays, [Some(15)]);
     }
 
-    #[test]
-    fn a_worker_parked_across_the_file_open_does_not_narrow_the_window() {
-        // Worker 1's first event is at 300, but the file opened at 150: every
-        // event after that is in this file, so worker 1 was parked, not cut,
-        // and the spawn at 200 still explains task 7's first poll.
+    /// Worker 1's first event is at 300. `opened_before`: the file opened at
+    /// 150, so every event after that is in this file, worker 1 was parked,
+    /// not cut, and the spawn at 200 still explains task 7's first poll.
+    /// `opened_after`: an open after the latest first event cannot narrow it.
+    #[rstest::rstest]
+    #[case::opened_before(Some(150), 150, Some(100))]
+    #[case::opened_after(Some(350), 300, None)]
+    #[case::open_unknown(None, 300, None)]
+    fn a_worker_parked_across_the_file_open_does_not_narrow_the_window(
+        #[case] opened: Option<u64>,
+        #[case] expected_start: u64,
+        #[case] expected_delay: Option<u64>,
+    ) {
         let events = [
             TraceEvent::PollStart(start_on(0, 100, 1)),
             TraceEvent::PollEnd(end_on(0, 110)),
@@ -918,24 +931,37 @@ mod tests {
             TraceEvent::PollStart(start_on(0, 900, 1)),
             TraceEvent::PollEnd(end_on(0, 910)),
         ];
-        let window = CompleteWindow::of(&events, Some(MonoNs(150))).unwrap();
-        assert_eq!(window.start, MonoNs(150));
-        // An open after the latest first event cannot narrow it.
-        assert_eq!(
-            CompleteWindow::of(&events, Some(MonoNs(350)))
-                .unwrap()
-                .start,
-            MonoNs(300)
-        );
+        let window = CompleteWindow::of(&events, opened.map(MonoNs)).unwrap();
+        assert_eq!(window.start, MonoNs(expected_start));
         let mut timeline = PollTimeline::reconstruct(&events);
-        assert_eq!(timeline.drop_readiness_outside(window), 0);
+        timeline.drop_readiness_outside(window);
         let delay = timeline
             .resolved(None, "host", "service", "date")
             .into_iter()
             .find(|poll| poll.task_id == 7)
             .unwrap()
             .scheduling_delay_ns;
-        assert_eq!(delay, Some(100));
+        assert_eq!(delay, expected_delay);
+    }
+
+    #[test]
+    fn sentinel_worker_ids_do_not_bound_the_window() {
+        // A PollEnd on the UNKNOWN (255) or BLOCKING (254) sentinel is not a
+        // worker's stream; counted as one, it would collapse the window to 500.
+        let events = [
+            TraceEvent::PollStart(start_on(0, 100, 1)),
+            TraceEvent::PollEnd(end_on(255, 500)),
+            TraceEvent::PollEnd(end_on(254, 500)),
+            TraceEvent::PollStart(start_on(0, 900, 1)),
+            TraceEvent::PollEnd(end_on(0, 910)),
+        ];
+        assert_eq!(
+            CompleteWindow::of(&events, None),
+            Some(CompleteWindow {
+                start: MonoNs(100),
+                end: MonoNs(910)
+            })
+        );
     }
 
     #[test]
