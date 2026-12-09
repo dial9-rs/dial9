@@ -906,6 +906,7 @@ mod worker_pipeline_tests {
         let gz_path = dir.path().join("trace.0.bin.gz");
         check!(gz_path.exists());
         check!(std::fs::read(&gz_path).unwrap() == b"payload");
+        check!(!dir.path().join("trace.0.bin.gz.partial").exists());
     }
 
     #[tokio::test]
@@ -976,6 +977,54 @@ mod worker_pipeline_tests {
         check!(result.is_ok());
 
         check!(std::fs::read(&seg_path).unwrap() == b"new");
+        check!(!dir.path().join("trace.0.bin.partial").exists());
+    }
+
+    /// Writes `dest` and cuts the write off after its first chunk, as when the
+    /// process exits during a write-back left running after a drain timeout. A
+    /// panic in the chunk iterator stands in for the exit.
+    fn cut_off_write_back(dest: &Path) {
+        let first: &[u8] = b"new bytes";
+        let chunks = std::iter::once(first).chain(std::iter::from_fn(|| -> Option<&[u8]> {
+            panic!("write-back cut off")
+        }));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::worker::processors::write_back_file(dest, chunks)
+        }));
+        check!(result.is_err(), "the write-back should have been cut off");
+    }
+
+    /// An in-place write-back cut off part-way leaves the sealed segment intact.
+    #[test]
+    fn cut_off_write_back_in_place_keeps_the_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg_path = dir.path().join("trace.0.bin");
+        std::fs::write(&seg_path, b"sealed segment").unwrap();
+
+        cut_off_write_back(&seg_path);
+
+        check!(std::fs::read(&seg_path).unwrap() == b"sealed segment");
+    }
+
+    /// A write-back cut off part-way leaves no truncated file under the
+    /// destination name. What it leaves is in the segment's file family, so
+    /// eviction removes it with the segment.
+    #[test]
+    fn cut_off_write_back_leaves_no_truncated_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("trace.0.bin.gz");
+
+        cut_off_write_back(&dest);
+
+        check!(!dest.exists());
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            check!(
+                sealed::parse_segment_artifact(&name, "trace")
+                    == Some(sealed::SegmentArtifact::Retained { index: 0 }),
+                "{name} is not in trace.0's family"
+            );
+        }
     }
 
     /// The full GzipCompressor → WriteBackProcessor pipeline writes a `.bin.gz`
