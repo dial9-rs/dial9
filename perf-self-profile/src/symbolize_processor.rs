@@ -15,7 +15,9 @@ use std::time::Duration;
 /// [`OfflineSymbolizer`](crate::offline_symbolize::OfflineSymbolizer)
 /// running on a dedicated thread, so blazesym's per-ELF DWARF cache
 /// stays warm across segments. Without this, every segment paid the
-/// full ELF parse cost (hundreds of ms — see #462).
+/// full ELF parse cost (hundreds of ms — see #462). That thread runs at
+/// lower priority than the application; see `OfflineSymbolizer` for the
+/// cost.
 pub struct SymbolizeProcessor {
     symbolizer: std::sync::Arc<crate::offline_symbolize::OfflineSymbolizer>,
 }
