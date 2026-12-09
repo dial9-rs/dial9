@@ -9,61 +9,64 @@ controls the number of hosts enabled for profiling.
 When enabled, the trace files will include metadata to help "unsample" the profiling information so that
 an accurate whole-fleet profile can be created.
 
+The example below needs `dial9` with the `worker-s3` feature and `dial9-sampling` with the `s3` feature.
+
 ```rust,no_run
-# #[cfg(feature = "s3")]
-# fn example() -> std::io::Result<()> {
-# use dial9::{Dial9HandleTokioExt, MemoryBuffer, TokioAttachOptions};
-# use dial9_destinations_s3::S3Config;
-# use dial9_sampling::{Sampling, SamplingStatus, StartupFailure, s3::S3SamplingStore};
-# use std::{io, time::Duration};
-#
-# fn configure_application(
-#     enabled: bool,
-#     _s3: &S3Config,
-# ) -> io::Result<(dial9::Recorder, tokio::runtime::Runtime)> {
-#     let recorder = if enabled {
-#         dial9::recorder(MemoryBuffer::new(16 * 1024 * 1024)?).build()
-#     } else {
-#         dial9::recorder_disabled()
-#     };
-#     let mut builder = tokio::runtime::Builder::new_multi_thread();
-#     builder.enable_all();
-#     let runtime = recorder.handle().attach_tokio_runtime(
-#         builder,
-#         TokioAttachOptions::default(),
-#     )?;
-#     Ok((recorder, runtime))
-# }
-#
-let s3 = S3Config::builder()
-    .bucket("dial9-traces-my-service")
-    .service_name("checkout")
-    .build();
+use dial9::s3::S3Config;
+use dial9::{Dial9HandleTokioExt, MemoryBuffer, RecorderPipelineExt, TokioAttachOptions};
+use dial9_sampling::{Sampling, SamplingStatus, StartupFailure, s3::S3SamplingStore};
+use std::{io, time::Duration};
 
-Sampling::builder()
-    .add_dimension("environment", "production")
-    .add_dimension("instance-type", "m7i.large")
-    .add_dimension("az", "us-east-1a")
-    // aim to have 4 nodes reporting profiling information
-    .num_target_profilers(4)
-    // if S3 is unavailable, disable profiling
-    .if_failed(StartupFailure::disabled())
-    .build()
-    .with_storage(async {
-        S3SamplingStore::builder().config(s3.clone()).build().await
-    })
-    .start_application(|sampler| {
-        let SamplingStatus { enabled, .. } = sampler;
-        let (recorder, runtime) = configure_application(enabled, &s3)?;
+fn main() -> io::Result<()> {
+    let s3 = S3Config::builder()
+        .bucket("dial9-traces-my-service")
+        .service_name("checkout")
+        .build();
 
-        sampler.register_recorder(&recorder);
-        // Run main, drop the application runtime, and drain the recorder here.
-#       drop(runtime);
-#       recorder.graceful_shutdown(Duration::from_secs(5));
-        Ok(())
-    })
-# }
-# fn main() {}
+    Sampling::builder()
+        .add_dimension("environment", "production")
+        .add_dimension("instance-type", "m7i.large")
+        .add_dimension("az", "us-east-1a")
+        // aim to have 4 nodes reporting profiling information
+        .num_target_profilers(4)
+        // if S3 is unavailable, disable profiling
+        .if_failed(StartupFailure::disabled())
+        .build()
+        .with_storage(async {
+            S3SamplingStore::builder().config(s3.clone()).build().await
+        })
+        .start_application(|sampler| {
+            let SamplingStatus { enabled, .. } = sampler;
+            let (recorder, runtime) = configure_application(enabled, &s3)?;
+
+            sampler.register_recorder(&recorder);
+            // Run main on `runtime` here, then drop the runtime and drain the recorder.
+            drop(runtime);
+            recorder.graceful_shutdown(Duration::from_secs(5));
+            Ok(())
+        })
+}
+
+/// Builds the recorder, which uploads traces to `s3` (or a disabled recorder when
+/// this process was not sampled), and the Tokio runtime it instruments.
+fn configure_application(
+    enabled: bool,
+    s3: &S3Config,
+) -> io::Result<(dial9::Recorder, tokio::runtime::Runtime)> {
+    let recorder = if enabled {
+        dial9::recorder(MemoryBuffer::new(16 * 1024 * 1024)?)
+            .with_s3_uploader(s3.clone())
+            .build()
+    } else {
+        dial9::recorder_disabled()
+    };
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all();
+    let runtime = recorder
+        .handle()
+        .attach_tokio_runtime(builder, TokioAttachOptions::default())?;
+    Ok((recorder, runtime))
+}
 ```
 
 For more details see the [complete runnable example](https://github.com/dial9-rs/dial9/blob/HEAD/dial9/examples/manual_sampling.rs).

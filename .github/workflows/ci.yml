@@ -666,6 +666,11 @@ jobs:
         run: cargo test -p dial9 --doc --all-features
         env:
           RUSTFLAGS: "--cfg tokio_unstable"
+      # Default features: the README example relies on dev-dependency features.
+      - name: Run dial9-sampling doctests
+        run: cargo test -p dial9-sampling --doc
+        env:
+          RUSTFLAGS: "--cfg tokio_unstable"
 
   fuzz:
     name: Fuzz (${{ matrix.target }})
