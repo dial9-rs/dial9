@@ -688,6 +688,109 @@ mod worker_pipeline_tests {
         Duration::from_secs(1)
     }
 
+    /// A worker that drains and exits by itself, because its writer is done,
+    /// before the stop signal arrives (the memory backend always does) still
+    /// waits, within the drain timeout the signal carries, for blocking work a
+    /// processor did not await. Real time, not paused: the wait is the runtime's
+    /// shutdown, which no test clock drives.
+    #[test]
+    fn worker_that_exits_before_the_signal_waits_for_unawaited_blocking_work() {
+        use crate::pipeline::{PipelineStatus, StopCause};
+        use crate::worker::state::PipelineState;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        /// Starts blocking work that waits for the test, and returns without
+        /// awaiting it.
+        struct FireAndForget {
+            spawned: mpsc::Sender<()>,
+            release: Option<mpsc::Receiver<()>>,
+            finished: Arc<AtomicBool>,
+        }
+        impl SegmentProcessor for FireAndForget {
+            fn name(&self) -> &'static str {
+                "FireAndForget"
+            }
+            fn process(
+                &mut self,
+                data: SegmentData,
+            ) -> Pin<Box<dyn Future<Output = Result<SegmentData, ProcessError>> + Send + '_>>
+            {
+                let spawned = self.spawned.clone();
+                let release = self.release.take();
+                let finished = Arc::clone(&self.finished);
+                Box::pin(async move {
+                    if let Some(release) = release {
+                        drop(tokio::task::spawn_blocking(move || {
+                            release.recv().expect("the test releases the work");
+                            finished.store(true, Ordering::SeqCst);
+                        }));
+                        spawned.send(()).expect("the test is waiting");
+                    }
+                    Ok(data)
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("trace.0.bin"), b"seg0").unwrap();
+        let fs = fs_for(dir.path());
+        fs.mark_writer_done();
+        let (spawned_tx, spawned_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let finished = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(PipelineState::new(vec!["FireAndForget"]));
+        let mut config = BackgroundTaskConfig::builder()
+            .trace_dir(dir.path())
+            .trace_stem("trace")
+            .poll_interval(Duration::from_millis(10))
+            .processors(vec![Box::new(FireAndForget {
+                spawned: spawned_tx,
+                release: Some(release_rx),
+                finished: Arc::clone(&finished),
+            }) as Box<dyn SegmentProcessor>])
+            .build();
+        config.set_state(Arc::clone(&state));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            run_background_task(config, shutdown_rx, fs);
+            done_tx.send(()).expect("the test is waiting");
+        });
+        spawned_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the processor never ran");
+        // `Stopped` is published before the worker waits for the signal.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !matches!(
+            state.status(),
+            PipelineStatus::Stopped {
+                cause: StopCause::Exited,
+                ..
+            }
+        ) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the worker never exited"
+            );
+            std::thread::yield_now();
+        }
+        shutdown_tx
+            .send(Duration::from_secs(30))
+            .expect("the worker waits for the signal");
+        let returned_early = done_rx.recv_timeout(Duration::from_millis(200));
+        release_tx.send(()).expect("the blocking work is waiting");
+        worker.join().expect("worker thread panicked");
+        check!(
+            returned_early.is_err(),
+            "the worker shut down while its blocking work was still running"
+        );
+        check!(
+            finished.load(Ordering::SeqCst),
+            "the worker returned before the blocking work finished"
+        );
+    }
+
     /// Stage that always fails with a retryable transfer error, standing in
     /// for any upload processor that hit a transient failure.
     struct RetryableFail;
