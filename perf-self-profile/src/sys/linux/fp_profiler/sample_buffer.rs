@@ -331,15 +331,14 @@ fn reset_buffer() {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
-    use std::sync::{Arc, Mutex, MutexGuard};
+    use std::sync::{Arc, MutexGuard};
     use std::thread;
     use std::time::Duration;
 
-    // Shared static buffer state means these tests cannot run concurrently.
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-
+    // Shared static buffer state means these tests cannot run concurrently,
+    // nor alongside a ctimer sampler, whose SIGPROF handler writes into it.
     fn test_guard() -> MutexGuard<'static, ()> {
-        TEST_LOCK.lock().expect("test lock poisoned")
+        crate::test_support::ctimer_state_lock()
     }
 
     /// Copy a slice into the slot and set `num_frames`.
