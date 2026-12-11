@@ -2,15 +2,20 @@
 //! and that samples are attributed to the correct worker thread.
 //!
 //! We spawn async tasks that sleep (150ms), burn CPU (80ms), then sleep again.
-//! CPU samples must land within the burn windows. If the perf clock were
-//! CLOCK_MONOTONIC_RAW instead of CLOCK_MONOTONIC, timestamps would be offset
-//! by ~25ms and many samples would spill outside the expected windows.
+//! The burning thread's CPU samples must land within its burn windows. If the
+//! perf clock were CLOCK_MONOTONIC_RAW instead of CLOCK_MONOTONIC, timestamps
+//! would be offset by ~25ms and many samples would spill outside the expected
+//! windows.
+//!
+//! The profiler also samples other threads, such as the recorder's flush
+//! thread, whose CPU time has nothing to do with the windows. Only samples
+//! from the thread that burned are checked against them.
 //!
 //! Worker attribution: because each task is awaited sequentially and the CPU
-//! burn blocks the worker thread, all samples within a burn window must come
-//! from the single worker that was running that task.  We discover that worker
-//! by finding the `PollStart` event whose time interval (PollStart →
-//! corresponding PollEnd) contains the burn window.
+//! burn blocks the worker thread, all of the burning thread's samples within a
+//! burn window must be attributed to the single worker that was running that
+//! task.  We discover that worker by finding the `PollStart` event whose time
+//! interval (PollStart → corresponding PollEnd) contains the burn window.
 
 #![cfg(all(feature = "cpu-profiling", target_os = "linux"))]
 // This test intentionally inspects the deprecated `CpuSampleEvent::worker_id`
@@ -51,7 +56,7 @@ fn cpu_sample_timestamps_align_with_wall_clock() {
 
     // All timestamps are now absolute CLOCK_MONOTONIC nanoseconds.
     let _trace_start = recorder.start_time();
-    let burn_windows: Arc<Mutex<Vec<(u64, u64)>>> = Arc::new(Mutex::new(Vec::new()));
+    let burn_windows: Arc<Mutex<Vec<BurnWindow>>> = Arc::new(Mutex::new(Vec::new()));
 
     // Pattern: 150ms sleep → 80ms burn → 150ms sleep, repeated sequentially.
     // The 150ms gaps are much larger than the ~25ms MONOTONIC_RAW offset,
@@ -61,11 +66,16 @@ fn cpu_sample_timestamps_align_with_wall_clock() {
             let windows = burn_windows.clone();
             dial9_tokio_telemetry::telemetry::spawn(async move {
                 std::thread::sleep(Duration::from_millis(150));
-                let before = clock_monotonic_ns();
+                let tid = nix::unistd::gettid().as_raw() as u32;
+                let start_ns = clock_monotonic_ns();
                 burn_cpu(Duration::from_millis(80));
-                let after = clock_monotonic_ns();
+                let end_ns = clock_monotonic_ns();
                 std::thread::sleep(Duration::from_millis(150));
-                windows.lock().unwrap().push((before, after));
+                windows.lock().unwrap().push(BurnWindow {
+                    start_ns,
+                    end_ns,
+                    tid,
+                });
             })
             .await
             .unwrap();
@@ -81,17 +91,18 @@ fn cpu_sample_timestamps_align_with_wall_clock() {
     let windows = burn_windows.lock().unwrap();
 
     // ── Extract CPU samples ────────────────────────────────────────────────
-    let cpu_samples: Vec<(u64, WorkerId)> = events
+    // (timestamp_ns, tid, worker_id)
+    let cpu_samples: Vec<(u64, u32, WorkerId)> = events
         .iter()
         .filter_map(|e| match e {
             Dial9Event::CpuSampleEvent(s) if s.source == CpuSampleSource::CpuProfile => {
-                Some((s.timestamp_ns, s.worker_id))
+                Some((s.timestamp_ns, s.tid, s.worker_id))
             }
             _ => None,
         })
         .collect();
 
-    let cpu_ts: Vec<u64> = cpu_samples.iter().map(|&(t, _)| t).collect();
+    let cpu_ts: Vec<u64> = cpu_samples.iter().map(|&(t, _, _)| t).collect();
     assert!(!cpu_ts.is_empty(), "expected CPU profile samples");
 
     // ── Build poll intervals: (poll_start_ns, poll_end_ns, worker_id) ─────
@@ -127,28 +138,34 @@ fn cpu_sample_timestamps_align_with_wall_clock() {
     // actual burn.
     let slack_ns = 1_000_000u64; // 1 ms
 
-    for (i, &(burn_start, burn_end)) in windows.iter().enumerate() {
-        // ── Timestamp alignment: at least one sample must fall in the window ──
+    for (i, window) in windows.iter().enumerate() {
+        let (burn_start, burn_end, burn_tid) = (window.start_ns, window.end_ns, window.tid);
+        // ── Timestamp alignment: at least one of the burning thread's samples
+        // must fall in the window ──
         let in_window: Vec<(u64, WorkerId)> = cpu_samples
             .iter()
-            .filter(|&&(t, _)| t >= burn_start.saturating_sub(slack_ns) && t <= burn_end + slack_ns)
-            .copied()
+            .filter(|&&(t, tid, _)| window.contains(t, tid, slack_ns))
+            .map(|&(t, _, worker)| (t, worker))
             .collect();
 
-        let closest = cpu_ts
+        let distance = |t: u64| {
+            if t < burn_start {
+                burn_start - t
+            } else {
+                t.saturating_sub(burn_end)
+            }
+        };
+        // This thread's sample timestamps, nearest the window first.
+        let mut burn_ts: Vec<u64> = cpu_samples
             .iter()
-            .map(|&t| {
-                if t < burn_start {
-                    burn_start - t
-                } else {
-                    t.saturating_sub(burn_end)
-                }
-            })
-            .min()
-            .unwrap_or(u64::MAX);
+            .filter(|&&(_, tid, _)| tid == burn_tid)
+            .map(|&(t, _, _)| t)
+            .collect();
+        burn_ts.sort_by_key(|&t| distance(t));
+        let closest = burn_ts.first().map_or(u64::MAX, |&t| distance(t));
 
         eprintln!(
-            "burn window {i}: [{burn_start}..{burn_end}] ({}ms), {} samples in window, closest: {}us",
+            "burn window {i}: [{burn_start}..{burn_end}] ({}ms) on tid {burn_tid}, {} samples in window, closest: {}us",
             (burn_end - burn_start) / 1_000_000,
             in_window.len(),
             closest / 1_000,
@@ -156,11 +173,11 @@ fn cpu_sample_timestamps_align_with_wall_clock() {
 
         assert!(
             !in_window.is_empty(),
-            "burn window {i} ({}ms) had no CPU samples within {slack_ns}ns slack.\n\
+            "burn window {i} ({}ms) had no CPU samples from tid {burn_tid} within {slack_ns}ns slack.\n\
              closest was {closest}ns away.\n\
-             timestamps (first 20): {:?}",
+             tid {burn_tid} timestamps nearest the window (up to 20): {:?}",
             (burn_end - burn_start) / 1_000_000,
-            &cpu_ts[..cpu_ts.len().min(20)]
+            &burn_ts[..burn_ts.len().min(20)]
         );
 
         // ── Worker attribution: find the poll interval covering this burn ──
@@ -177,8 +194,8 @@ fn cpu_sample_timestamps_align_with_wall_clock() {
                 "  burn window {i} owned by worker {expected_worker} \
                  (poll [{ps}..{pe}])"
             );
-            // Every sample that falls inside this burn window must come from
-            // `expected_worker`.  A sample from a different worker would mean
+            // Every sample the burning thread took inside this window must be
+            // attributed to `expected_worker`.  Any other worker would mean
             // the profiler mis-attributed the sample.
             // Skip UNKNOWN_WORKER (255) samples — on CI the profiler can fire
             // before the thread-to-worker mapping is visible.
@@ -204,22 +221,33 @@ fn cpu_sample_timestamps_align_with_wall_clock() {
         }
     }
 
-    // ── Global: ≥90 % of all CPU samples must fall within a burn window ───
+    // ── Global: ≥90 % of the burning threads' samples must fall within
+    // their burn windows ───
     // With correct clocks, nearly 100 % will. With a 25 ms offset, many spill.
-    let total = cpu_ts.len();
-    let in_any_window = cpu_ts
+    // Other threads' samples are left out. `burn_cpu` stops on wall time, so
+    // load cuts the burn thread's samples but not other threads', which do
+    // fixed work; counting them would let load alone push the ratio under 90%.
+    let burn_tids: std::collections::HashSet<u32> = windows.iter().map(|w| w.tid).collect();
+    let burn_samples: Vec<(u64, u32)> = cpu_samples
         .iter()
-        .filter(|&&t| {
-            windows
-                .iter()
-                .any(|&(s, e)| t >= s.saturating_sub(slack_ns) && t <= e + slack_ns)
-        })
+        .filter(|&&(_, tid, _)| burn_tids.contains(&tid))
+        .map(|&(t, tid, _)| (t, tid))
+        .collect();
+    let total = burn_samples.len();
+    let in_any_window = burn_samples
+        .iter()
+        .filter(|&&(t, tid)| windows.iter().any(|w| w.contains(t, tid, slack_ns)))
         .count();
+    let other_threads = cpu_samples.len() - total;
     let pct = in_any_window as f64 / total as f64 * 100.0;
-    eprintln!("{in_any_window}/{total} samples in burn windows ({pct:.1}%)");
+    eprintln!(
+        "{in_any_window}/{total} burn-thread samples in burn windows ({pct:.1}%); \
+         {other_threads} samples from other threads not counted"
+    );
     assert!(
         pct >= 90.0,
-        "only {pct:.1}% of CPU samples fell within burn windows (expected >=90%). \
+        "only {pct:.1}% of the burning threads' CPU samples ({in_any_window}/{total}) fell \
+         within their burn windows (expected >=90%). \
          likely clock domain mismatch (CLOCK_MONOTONIC_RAW vs CLOCK_MONOTONIC)"
     );
 
@@ -230,6 +258,24 @@ fn cpu_sample_timestamps_align_with_wall_clock() {
             t <= now + slack_ns,
             "CPU sample timestamp {t}ns exceeds current time {now}ns"
         );
+    }
+}
+
+/// Wall-clock span, in `CLOCK_MONOTONIC` nanoseconds, during which thread
+/// `tid` burned CPU.
+struct BurnWindow {
+    start_ns: u64,
+    end_ns: u64,
+    tid: u32,
+}
+
+impl BurnWindow {
+    /// Whether a sample taken on `tid` at `t` falls in this window, allowing
+    /// `slack_ns` at each edge.
+    fn contains(&self, t: u64, tid: u32, slack_ns: u64) -> bool {
+        tid == self.tid
+            && t >= self.start_ns.saturating_sub(slack_ns)
+            && t <= self.end_ns + slack_ns
     }
 }
 
