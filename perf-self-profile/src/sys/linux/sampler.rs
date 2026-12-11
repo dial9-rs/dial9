@@ -204,8 +204,9 @@ impl PerfSampler {
 
     /// Create ctimer sampler with the right registration strategy.
     ///
-    /// On Linux, registers the calling thread (process-wide mode).
-    /// On Android, does NOT register the calling thread — the caller is
+    /// On Linux, samples every thread of the process (process-wide mode).
+    /// On Android, samples only threads that register, and does NOT register
+    /// the calling thread — the caller is
     /// typically the main JVM thread whose ART interpreter frames lack
     /// standard frame pointers, causing the unwinder to crash. Worker
     /// threads self-register via `register_current_thread()`.
@@ -227,10 +228,15 @@ impl PerfSampler {
         })
     }
 
-    /// Create ctimer sampler and register the calling thread (process-wide mode).
+    /// Create ctimer sampler that samples every thread of the process,
+    /// including threads that start later (process-wide mode).
     #[cfg(target_os = "linux")]
     fn with_ctimer_process_wide(config: &SamplerConfig) -> io::Result<Self> {
-        let mut sampler = Self::with_ctimer(config)?;
+        let mut sampler = Self {
+            inner: Box::new(CtimerSampler::start_process_wide(config)?),
+        };
+        // Armed by the first scan, if one ran: registering arms it otherwise,
+        // and reports any error arming it.
         sampler.track_current_thread()?;
         Ok(sampler)
     }

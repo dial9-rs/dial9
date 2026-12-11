@@ -15,7 +15,6 @@ use super::fp_profiler::{
 use super::{call_site_addr, gettid};
 
 use super::sampler::SamplerBackend;
-use libc::{timer_getoverrun, timer_settime};
 
 use crate::sampler::{Sample, SamplerConfig};
 
@@ -30,7 +29,11 @@ pub fn is_ctimer_active() -> bool {
 }
 
 #[derive(Debug)]
-pub(crate) struct CtimerSampler {}
+pub(crate) struct CtimerSampler {
+    /// Set for a process-wide sampler.
+    #[cfg(target_os = "linux")]
+    scanner: Option<scanner::ThreadScanner>,
+}
 
 impl CtimerSampler {
     /// Install signal handlers and start the ctimer engine. Does NOT register
@@ -79,7 +82,28 @@ impl CtimerSampler {
 
         CTIMER_ACTIVE.store(true, Ordering::Release);
 
-        Ok(Self {})
+        Ok(Self {
+            #[cfg(target_os = "linux")]
+            scanner: None,
+        })
+    }
+
+    /// Like [`start`](Self::start), but sample every thread of the process:
+    /// arm a timer for each thread now, then every
+    /// [`THREAD_SCAN_INTERVAL`](scanner::THREAD_SCAN_INTERVAL) for each thread
+    /// that started, and delete those of threads that exited. If the thread
+    /// that does this cannot start, only registered threads are sampled.
+    #[cfg(target_os = "linux")]
+    pub fn start_process_wide(config: &SamplerConfig) -> io::Result<Self> {
+        let mut sampler = Self::start(config)?;
+        match scanner::ThreadScanner::start() {
+            Ok(scanner) => sampler.scanner = Some(scanner),
+            Err(e) => tracing::warn!(
+                "ctimer: cannot start the thread that finds the threads to sample, \
+                 so only registered threads are sampled: {e}"
+            ),
+        }
+        Ok(sampler)
     }
 }
 
@@ -152,30 +176,154 @@ impl SamplerBackend for CtimerSampler {
 
 impl Drop for CtimerSampler {
     fn drop(&mut self) {
-        ctimer::disarm_all_timers();
+        // Stopped first, so no scan arms a timer after `stop`.
+        #[cfg(target_os = "linux")]
+        drop(self.scanner.take());
+        ctimer::stop();
         CTIMER_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+/// Process-wide sampling: the thread that finds the threads to sample.
+#[cfg(target_os = "linux")]
+mod scanner {
+    use std::io;
+    use std::sync::{Arc, Condvar, Mutex, PoisonError};
+    use std::thread;
+    use std::time::Duration;
+
+    use dial9_core::rate_limited;
+
+    use super::ctimer;
+
+    /// How often a process-wide sampler looks for threads that started or
+    /// exited. A thread that starts is sampled from the next scan, unless it
+    /// registers itself first.
+    pub(super) const THREAD_SCAN_INTERVAL: Duration = Duration::from_millis(100);
+
+    /// The scanner waits at least this many times the CPU time its last scan
+    /// spent listing the threads, so listing uses at most 0.1% of a core, up
+    /// to [`MAX_SCAN_INTERVAL`]. CPU time, not elapsed time, so a scan that
+    /// was descheduled or throttled does not delay the next. Arming a new
+    /// thread's timer is left out: it is paid once per thread, not per scan.
+    /// On a Graviton3, listing costs 0.3 µs of CPU per thread back to back
+    /// (`benches/ctimer_scan.rs`) and 0.8 µs with the caches cold between
+    /// scans, so the interval lengthens past about 150 threads and reaches
+    /// the maximum past about 1000.
+    const SCAN_COST_FACTOR: u32 = 1000;
+
+    /// The longest wait between scans, however many threads there are: a new
+    /// thread waits at most this long for its first sample.
+    pub(super) const MAX_SCAN_INTERVAL: Duration = Duration::from_secs(1);
+
+    /// The wait before the next scan, after one that spent `listed_in` of CPU
+    /// time listing the threads.
+    fn next_scan_in(interval: Duration, listed_in: Duration) -> Duration {
+        interval
+            .max(listed_in.saturating_mul(SCAN_COST_FACTOR))
+            .min(MAX_SCAN_INTERVAL)
+    }
+
+    /// Run one [`ctimer::scan_threads`], logging a failure to list the
+    /// threads. Returns the CPU time it spent listing them.
+    fn scan_threads(tids: &mut Vec<libc::pid_t>) -> Duration {
+        match ctimer::scan_threads(tids) {
+            Ok(scan) => scan.listed_in,
+            Err(e) => {
+                rate_limited!(Duration::from_secs(60), {
+                    tracing::warn!(
+                        "ctimer: cannot list this process's threads to sample them: {e}"
+                    );
+                });
+                Duration::ZERO
+            }
+        }
+    }
+
+    /// The thread that runs [`scan_threads`] every interval, until dropped.
+    #[derive(Debug)]
+    pub(super) struct ThreadScanner {
+        /// Set to `true` to stop the thread.
+        stop: Arc<(Mutex<bool>, Condvar)>,
+        thread: Option<thread::JoinHandle<()>>,
+    }
+
+    impl ThreadScanner {
+        /// Start the thread that scans every interval, then scan on the
+        /// calling thread, so every thread alive now has a timer on return.
+        /// Scans nothing if the thread cannot start.
+        pub(super) fn start() -> io::Result<Self> {
+            let stop = Arc::new((Mutex::new(false), Condvar::new()));
+            let thread = thread::Builder::new().name("dial9-ctimer".into()).spawn({
+                let stop = stop.clone();
+                move || {
+                    let (stopped, wake) = &*stop;
+                    let mut tids = Vec::new();
+                    let mut listed_in = Duration::ZERO;
+                    loop {
+                        let guard = stopped.lock().unwrap_or_else(PoisonError::into_inner);
+                        let wait = next_scan_in(THREAD_SCAN_INTERVAL, listed_in);
+                        let (guard, _) = wake
+                            .wait_timeout_while(guard, wait, |stopped| !*stopped)
+                            .unwrap_or_else(PoisonError::into_inner);
+                        if *guard {
+                            return;
+                        }
+                        drop(guard);
+                        listed_in = scan_threads(&mut tids);
+                    }
+                }
+            })?;
+            scan_threads(&mut Vec::new());
+            Ok(Self {
+                stop,
+                thread: Some(thread),
+            })
+        }
+    }
+
+    impl Drop for ThreadScanner {
+        fn drop(&mut self) {
+            let (stopped, wake) = &*self.stop;
+            *stopped.lock().unwrap_or_else(PoisonError::into_inner) = true;
+            wake.notify_all();
+            if let Some(thread) = self.thread.take()
+                && thread.join().is_err()
+            {
+                tracing::warn!("ctimer: the thread scanner panicked");
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The scanner keeps its interval unless listing the threads costs
+        /// more than 0.1% of it, then waits 1000 times the listing, up to
+        /// `MAX_SCAN_INTERVAL`.
+        #[rstest::rstest]
+        #[case::cheap(Duration::from_micros(70), Duration::from_millis(100))]
+        #[case::at_budget(Duration::from_micros(100), Duration::from_millis(100))]
+        #[case::costly(Duration::from_micros(500), Duration::from_millis(500))]
+        #[case::capped(Duration::from_millis(5), MAX_SCAN_INTERVAL)]
+        #[case::stalled(Duration::from_secs(60), MAX_SCAN_INTERVAL)]
+        fn scans_use_at_most_a_thousandth_of_a_core(
+            #[case] took: Duration,
+            #[case] want: Duration,
+        ) {
+            assert_eq!(next_scan_in(THREAD_SCAN_INTERVAL, took), want);
+        }
     }
 }
 
 // Fired by per-thread CPU timers, must be async-signal-safe.
 extern "C" fn sigprof_handler(
     _signo: libc::c_int,
-    _info: *mut libc::siginfo_t,
+    info: *mut libc::siginfo_t,
     ucontext: *mut libc::c_void,
 ) {
     if !ctimer::is_running() {
-        if ctimer::is_disarm_requested()
-            && let Some(t) = ctimer::current_thread_timer_id()
-        {
-            // Self-disarm so the timer doesn't keep firing for the rest of the
-            // thread's lifetime. timer_settime is async-signal-safe.
-            // SAFETY: `t` is this thread's own live timer_t, zero itimerspec
-            // is valid and disarms without deleting.
-            unsafe {
-                let zero: libc::itimerspec = mem::zeroed();
-                timer_settime(t, 0, &zero, ptr::null_mut());
-            }
-        }
         return;
     }
 
@@ -208,9 +356,7 @@ extern "C" fn sigprof_handler(
 
         // Account for the number of missed timer expirations.
         let interval_ns = ctimer::interval_ns() as u64;
-        let overruns = ctimer::current_thread_timer_id()
-            .map(|t| timer_getoverrun(t).max(0) as u64)
-            .unwrap_or(0);
+        let overruns = ctimer::signal_overrun(info);
         let period = interval_ns.saturating_mul(1 + overruns);
 
         slot.write(pid, tid, time, cpu, period);
@@ -274,5 +420,31 @@ mod tests {
         };
         let err = CtimerSampler::start(&config).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    }
+
+    #[cfg(target_os = "linux")]
+    /// A process-wide sampler has armed the threads already running when it
+    /// returns, without waiting for its first periodic scan.
+    #[test]
+    fn process_wide_start_arms_running_threads_at_once() {
+        let _g = ctimer::test_lock();
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        let (exit_tx, exit_rx) = std::sync::mpsc::channel::<()>();
+        let running = std::thread::spawn(move || {
+            tid_tx.send(gettid()).unwrap();
+            // Returns Err once the sender drops: the signal to exit.
+            while exit_rx.recv().is_ok() {}
+        });
+        let tid = tid_rx.recv().unwrap();
+
+        let sampler = CtimerSampler::start_process_wide(&SamplerConfig::default()).expect("start");
+        let armed = ctimer::armed_tids();
+        drop(sampler);
+        drop(exit_tx);
+        running.join().unwrap();
+        assert!(
+            armed.contains(&tid),
+            "thread {tid} had no timer when start_process_wide returned: {armed:?}"
+        );
     }
 }

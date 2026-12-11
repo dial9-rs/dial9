@@ -76,8 +76,9 @@ fn ctimer_reports_its_backend_and_counts_drained_samples() {
     );
     assert_eq!(samples, 0);
 
-    // ctimer samples only tracked threads. Spin 50ms, then drain; repeat, since
-    // a busy host may starve this thread for a round.
+    // Tracked, so ctimer samples this thread without waiting for its thread
+    // scan. Spin 50ms, then drain; repeat, since a busy host may starve this
+    // thread for a round.
     let tracking = handle.track_current_thread().expect("track this thread");
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut batches = Vec::new();

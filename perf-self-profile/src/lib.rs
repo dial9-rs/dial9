@@ -129,7 +129,11 @@ pub fn is_ctimer_active() -> bool {
 
 /// Register the calling thread with the active profiling backend.
 ///
-/// No-op unless ctimer fallback is active (perf uses `inherit` instead).
+/// No-op unless ctimer fallback is active (perf uses `inherit` instead). On
+/// Linux, the process-wide ctimer sampler also finds unregistered threads on
+/// its own, with a scan every 100 ms (less often in a process with more than
+/// about 150 threads, and at least once a second); registering starts
+/// sampling at once.
 pub fn register_current_thread() -> Result<(), std::io::Error> {
     #[cfg(any(
         target_os = "linux",
@@ -143,7 +147,8 @@ pub fn register_current_thread() -> Result<(), std::io::Error> {
 
 /// Unregister the calling thread from the active profiling backend.
 ///
-/// No-op unless ctimer fallback is active.
+/// No-op unless ctimer fallback is active. On Linux, the process-wide ctimer
+/// sampler, like perf, keeps sampling the thread until it exits.
 pub fn unregister_current_thread() {
     #[cfg(any(
         target_os = "linux",
@@ -206,6 +211,9 @@ pub use symbolize_processor::SymbolizeProcessor;
 ))]
 #[doc(hidden)]
 pub mod __bench_internals {
+    #[cfg(target_os = "linux")]
+    pub use crate::sys::fp_profiler::ctimer::{Scan, scan_threads};
+    pub use crate::sys::fp_profiler::ctimer::{start as start_ctimer, stop as stop_ctimer};
     pub use crate::sys::fp_profiler::install_handler;
     pub use crate::sys::fp_profiler::unwind::unwind;
 }
