@@ -59,10 +59,56 @@ export function formatEpochStr(epoch: number, localTz: boolean): string {
  */
 export function epochSeconds(lastModified: string | number | null | undefined): number {
   if (!lastModified) return 0;
+  if (typeof lastModified === "string") {
+    const utc = utcSecondsEpoch(lastModified);
+    if (utc !== null) return utc;
+  }
   const n = Number(lastModified);
   if (!isNaN(n) && n > 0) return n;
   const ms = new Date(lastModified).getTime();
   return isNaN(ms) ? 0 : ms / 1000;
+}
+
+const DAYS_IN_MONTH = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+/**
+ * Epoch seconds of a `YYYY-MM-DDTHH:MM:SSZ` timestamp, the S3 listing's
+ * `last_modified` form, without the general `Date` parser; `null` for any
+ * other shape or an out-of-range field, which the caller parses as before.
+ */
+function utcSecondsEpoch(value: string): number | null {
+  if (
+    value.length !== 20 || value.charCodeAt(4) !== 45 || value.charCodeAt(7) !== 45 ||
+    value.charCodeAt(10) !== 84 || value.charCodeAt(13) !== 58 ||
+    value.charCodeAt(16) !== 58 || value.charCodeAt(19) !== 90
+  ) {
+    return null;
+  }
+  const field = (start: number, length: number): number => {
+    let n = 0;
+    for (let i = start; i < start + length; i++) {
+      const digit = value.charCodeAt(i) - 48;
+      if (digit < 0 || digit > 9) return -1;
+      n = n * 10 + digit;
+    }
+    return n;
+  };
+  const year = field(0, 4);
+  const month = field(5, 2);
+  const day = field(8, 2);
+  const hour = field(11, 2);
+  const minute = field(14, 2);
+  const second = field(17, 2);
+  // A non-digit field is -1, which every lower bound rejects.
+  if (
+    year < 1970 || month < 1 || month > 12 || day < 1 ||
+    hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59
+  ) {
+    return null;
+  }
+  const leap = month === 2 && (year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0));
+  if (day > DAYS_IN_MONTH[month - 1]! + (leap ? 1 : 0)) return null;
+  return Date.UTC(year, month - 1, day, hour, minute, second) / 1000;
 }
 
 /** Axis/selection tick in the active TZ mode: HH:MM:SS by default; with

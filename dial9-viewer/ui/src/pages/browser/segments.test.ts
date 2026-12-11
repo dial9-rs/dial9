@@ -8,12 +8,16 @@
 // - computeExtent: the union of every segment's normalized span.
 
 import { describe, expect, it } from "vitest";
+import { parseKey } from "../../lib/trace/keys.js";
+import { epochSeconds } from "./format.js";
 import {
   computeExtent,
   toRows,
   toSegments,
   unknownGroupPath,
+  windowSegments,
 } from "./segments.js";
+import type { BrowseObject } from "./state.js";
 
 // Default Hive-style layout.
 const knownKey = (
@@ -188,5 +192,62 @@ describe("computeExtent", () => {
     // segmentSpan already guarantees tMax > tMin. Callers gate on rows.length
     // before asking for an extent, so this shape never reaches a render.
     expect(computeExtent([])).toEqual({ tMin: Infinity, tMax: Infinity });
+  });
+});
+
+/** The browse search's window trim, then `toSegments`, as they were before
+ *  `windowSegments` fused them. */
+function windowedBefore(objects: readonly BrowseObject[], from: number, to: number) {
+  const kept = objects.filter((obj) => {
+    const p = parseKey(obj.key);
+    if (!p.epoch) return true;
+    const end = epochSeconds(obj.last_modified) || p.epoch;
+    return p.epoch <= to && end >= from;
+  });
+  const segments = kept
+    .map((obj) => {
+      const p = parseKey(obj.key);
+      const mtime = epochSeconds(obj.last_modified);
+      const start = p.epoch || mtime;
+      const end = mtime || start;
+      const shared = { key: obj.key, size: obj.size, start, end };
+      if (p.layout === "known") {
+        return { ...shared, layout: "known" as const, service: p.service, host: p.host, bootId: p.bootId };
+      }
+      return { ...shared, layout: "unknown" as const, service: "", host: unknownGroupPath(obj.key), bootId: "" };
+    })
+    .filter((s) => s.start > 0);
+  return { segments, kept: kept.length };
+}
+
+describe("windowSegments", () => {
+  const from = 1_775_761_200; // 2026-04-09T19:00:00Z
+  const to = from + 600;
+  const iso = (epoch: number) => new Date(epoch * 1000).toISOString().replace(".000Z", "Z");
+  // The server serializes a missing last_modified as null.
+  const missing = null as unknown as undefined;
+  const objects: BrowseObject[] = [];
+  for (const epoch of [from - 900, from - 60, from, from + 300, to, to + 1, to + 900]) {
+    for (const lastModified of [iso(epoch + 30), iso(from - 1), String(epoch + 30), missing, undefined]) {
+      objects.push(
+        { key: knownKey(epoch, { seg: objects.length }), size: 10, last_modified: lastModified },
+        { key: unknownKey(epoch), size: 20, last_modified: lastModified },
+      );
+    }
+  }
+  // No epoch in the key: kept without a window test; placed by mtime if any.
+  objects.push(
+    { key: "local/host-0/trace.bin", size: 5, last_modified: iso(from + 10) },
+    { key: "local/host-0/trace-2.bin", size: 5, last_modified: missing },
+    { key: "traces/version=1/date=2026-04-09/service=a%2Fb/time=1905/instance=h/boot=b/" + `${from + 5}-0.bin.gz`, size: 1, last_modified: iso(from + 9) },
+  );
+
+  it("keeps, places and counts exactly what the trim then toSegments did", () => {
+    expect(windowSegments(objects, { from, to })).toEqual(windowedBefore(objects, from, to));
+  });
+
+  it("without a window is toSegments", () => {
+    expect(windowSegments(objects, null).segments).toEqual(toSegments(objects));
+    expect(windowSegments(objects, null).kept).toBe(objects.length);
   });
 });

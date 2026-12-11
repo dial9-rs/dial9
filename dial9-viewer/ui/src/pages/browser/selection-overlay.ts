@@ -19,9 +19,11 @@ export function mountSelectionOverlay({ store, els }: PageCtx): void {
     const drag = state.transient.drag;
     const selEl = els.heatmapSel;
 
-    // Highlight the selected host-label rows.
+    // Highlight the selected host-label rows. Only rows near the viewport
+    // are built; each carries its row index.
     const labelRows = els.heatmapLabels.querySelectorAll(".row");
-    labelRows.forEach((el, i) => {
+    labelRows.forEach((el) => {
+      const i = Number(el.getAttribute("data-row"));
       const inSel = sel && sel.rows && i >= sel.rows[0] && i <= sel.rows[1];
       el.classList.toggle("sel", !!inSel);
     });

@@ -192,6 +192,9 @@ function decodePartition(segment: string, name: string): string | null {
 }
 
 function decodePartitionValue(value: string): string | null {
+  // decodeURIComponent only rewrites `%XX` escapes, so a value without `%`
+  // decodes to itself. Browse parses every listed key, so skip the call.
+  if (!value.includes("%")) return value;
   try {
     return decodeURIComponent(value);
   } catch {

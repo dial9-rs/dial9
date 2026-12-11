@@ -93,64 +93,230 @@ export function mountBrowseView({ store, els, actions }: PageCtx): void {
     return button;
   }
 
+  // The label window in the DOM: rows [labelFirst, labelEnd) of labelRows.
+  // Only rows near the viewport are built, like the canvas strips, plus the
+  // first and last hosts and a focused row, each built apart.
+  let labelRows: readonly HeatmapRow[] | null = null;
+  let labelFirst = 0;
+  let labelEnd = 0;
+
+  /** Rows [first, end) to build around the viewport, one viewport of overscan
+   *  each side. */
+  function labelWindow(rowCount: number): [number, number] {
+    // A hidden or unmeasured body still builds a screenful.
+    const viewport = els.heatmapBody.clientHeight || 40 * ROW_H;
+    const scrollTop = els.heatmapBody.scrollTop;
+    const first = Math.max(0, Math.floor((scrollTop - viewport) / ROW_H));
+    const end = Math.min(rowCount, Math.ceil((scrollTop + 2 * viewport) / ROW_H));
+    return [first, Math.max(first, end)];
+  }
+
+  /** Unknown-layout rows are plain text, with no control to focus. */
+  const isHost = (row: HeatmapRow): boolean => row.segments[0]?.layout !== "unknown";
+
+  /** The first and last rows with a host control, if any. */
+  function hostBounds(rows: readonly HeatmapRow[]): [number, number] | null {
+    let first = 0;
+    while (first < rows.length && !isHost(rows[first]!)) first++;
+    if (first === rows.length) return null;
+    let last = rows.length - 1;
+    while (!isHost(rows[last]!)) last--;
+    return [first, last];
+  }
+
+  /** The row index of the label holding keyboard focus, if any. */
+  function focusedLabelIndex(): number | null {
+    const active = document.activeElement as Element | null;
+    if (!active || !Array.from(els.heatmapLabels.children).includes(active)) return null;
+    const row = active.getAttribute("data-row");
+    return row === null ? null : Number(row);
+  }
+
+  /** Scroll the least that shows row `index`, as focusing a label does. */
+  function scrollRowIntoView(index: number): void {
+    const viewport = els.heatmapBody.clientHeight || 40 * ROW_H;
+    const top = index * ROW_H;
+    if (top < els.heatmapBody.scrollTop) {
+      els.heatmapBody.scrollTop = top;
+    } else if (top + ROW_H > els.heatmapBody.scrollTop + viewport) {
+      els.heatmapBody.scrollTop = top + ROW_H - viewport;
+    }
+  }
+
   // Host labels (one row per service/host; boot count annotated).
   // Unknown-layout groups render their raw directory path instead of a
   // guessed "service / host" split.
+  function labelElement(row: HeatmapRow): HTMLElement {
+    const boots = bootTransitions(row.segments);
+    const unknown = !isHost(row);
+    const label = unknown ? document.createElement("div") : hostButton(row);
+    label.className = "row";
+    if (unknown) {
+      // Raw display: `host` carries the group's raw directory path
+      // (segments.ts unknownGroupPath); no service/host split exists.
+      label.append(document.createTextNode(row.host));
+    } else {
+      const svc = document.createElement("span");
+      svc.className = "svc";
+      svc.textContent = row.service;
+      label.append(svc, document.createTextNode(` / ${row.host}`));
+    }
+    if (boots.length) {
+      label.append(document.createTextNode(" "));
+      const boot = document.createElement("span");
+      boot.className = "boot";
+      boot.title = `boot id changes ${boots.length} time(s) in this window`;
+      boot.textContent = `▏${boots.length + 1} boots`;
+      label.append(boot);
+    }
+    // Unknown-layout rows: the groupByHost label is " / <path>"; the raw
+    // path alone is the honest tooltip.
+    label.title = unknown ? row.host : row.label;
+    return label;
+  }
+
+  /** Build the label rows in [first, end), focusing row `focusIndex`. */
+  function renderLabelWindow(
+    rows: readonly HeatmapRow[],
+    first: number,
+    end: number,
+    focusIndex: number | null,
+  ): void {
+    els.heatmapLabels.textContent = "";
+    // Padding stands in for the unbuilt rows above; the minimum height keeps
+    // the column, and its divider, as tall as every row.
+    els.heatmapLabels.style.paddingTop = `${first * ROW_H}px`;
+    els.heatmapLabels.style.minHeight = `${rows.length * ROW_H}px`;
+    // Built rows carry the selection highlight from the start, as the
+    // selection overlay re-applies it only when the store renders.
+    const sel = store.getState().browse.selection?.rows;
+    const build = (r: number): HTMLElement => {
+      const label = labelElement(rows[r]!);
+      label.setAttribute("data-row", String(r));
+      // Stripes follow the row index, as only some rows are built.
+      if (r % 2) label.classList.toggle("odd", true);
+      if (sel && r >= sel[0] && r <= sel[1]) label.classList.toggle("sel", true);
+      els.heatmapLabels.appendChild(label);
+      return label;
+    };
+    // Rows built outside the window sit out of the flow, at their own offset.
+    const buildApart = (r: number): HTMLElement => {
+      const label = build(r);
+      label.style.position = "absolute";
+      label.style.top = `${r * ROW_H}px`;
+      return label;
+    };
+    const outside = (r: number): boolean => r < first || r >= end;
+    const focused = focusIndex !== null && focusIndex < rows.length ? focusIndex : null;
+    // The first and last hosts are always built, first and last in the
+    // column, so Tab into the column lands on them and Tab past them leaves
+    // it, as when every row was built.
+    const hosts = hostBounds(rows);
+    const firstApart = hosts && outside(hosts[0]) ? hosts[0] : null;
+    const lastApart = hosts && hosts[1] !== hosts[0] && outside(hosts[1]) ? hosts[1] : null;
+    let focusLabel: HTMLElement | undefined;
+    if (firstApart !== null) {
+      const label = buildApart(firstApart);
+      if (firstApart === focused) focusLabel = label;
+    }
+    for (let r = first; r < end; r++) {
+      const label = build(r);
+      if (r === focused) focusLabel = label;
+    }
+    // The clear above detached the Show all hosts button. While a host is
+    // focused, put it back right below the last host's row.
+    if (store.getState().browse.unfocusedRows && end === rows.length) {
+      els.heatmapLabels.appendChild(els.heatmapShowAllHosts);
+    }
+    // A focused row outside the window stays built too, so scrolling it away
+    // keeps keyboard focus on it. It is out of the Tab order, which would
+    // reach it out of row order; Tab from it is handled below.
+    if (focused !== null && !focusLabel && focused !== lastApart) {
+      focusLabel = buildApart(focused);
+      focusLabel.setAttribute("tabindex", "-1");
+    }
+    if (lastApart !== null) {
+      const label = buildApart(lastApart);
+      if (lastApart === focused) focusLabel = label;
+    }
+    labelRows = rows;
+    labelFirst = first;
+    labelEnd = end;
+    focusLabel?.focus({ preventScroll: true });
+  }
+
+  /** Show row `index`, rebuild the window around it and focus it. */
+  function focusRowInWindow(rows: readonly HeatmapRow[], index: number): void {
+    scrollRowIntoView(index);
+    const [first, end] = labelWindow(rows.length);
+    renderLabelWindow(rows, first, end, index);
+  }
+
+  // The browser's Tab order holds only the built labels, so Tab and
+  // Shift+Tab from a label move to the next host along here, building it if
+  // need be, as when every row was built. Unknown-layout rows are skipped, as
+  // the browser skips them. From the first or last host, Tab leaves the
+  // column as usual: they are first and last in it.
+  els.heatmapLabels.addEventListener("keydown", (event) => {
+    const { key, shiftKey } = event as KeyboardEvent;
+    const rows = labelRows;
+    const index = focusedLabelIndex();
+    if (key !== "Tab" || !rows || index === null) return;
+    const step = shiftKey ? -1 : 1;
+    let next = index + step;
+    while (next >= 0 && next < rows.length && !isHost(rows[next]!)) next += step;
+    if (next < 0 || next >= rows.length) return;
+    event.preventDefault();
+    focusRowInWindow(rows, next);
+  });
+
+  /** A new row set: build the labels around the top and fit the column to
+   *  the widest label of every row, built or not. */
   function rebuildLabels(rows: readonly HeatmapRow[]): void {
     // A rebuild must not strand keyboard focus on a removed label or the
     // disappearing Show all hosts button.
-    const activeIndex = Array.from(els.heatmapLabels.children).findIndex(
-      (label) => label === document.activeElement,
-    );
+    const focusedIndex = focusedLabelIndex();
     const focusRow = document.activeElement === els.heatmapShowAllHosts
-      ? lastRows?.[0]
-      : lastRows?.[activeIndex];
-    els.heatmapLabels.textContent = "";
-    const labels: string[] = [];
-    for (const row of rows) {
-      const boots = bootTransitions(row.segments);
-      const unknown = row.segments[0]?.layout === "unknown";
-      const label = unknown ? document.createElement("div") : hostButton(row);
-      label.className = "row";
-      if (unknown) {
-        // Raw display: `host` carries the group's raw directory path
-        // (segments.ts unknownGroupPath); no service/host split exists.
-        label.append(document.createTextNode(row.host));
-        labels.push(row.host);
-      } else {
-        const svc = document.createElement("span");
-        svc.className = "svc";
-        svc.textContent = row.service;
-        label.append(svc, document.createTextNode(` / ${row.host}`));
-        labels.push(row.label);
-      }
-      if (boots.length) {
-        label.append(document.createTextNode(" "));
-        const boot = document.createElement("span");
-        boot.className = "boot";
-        boot.title = `boot id changes ${boots.length} time(s) in this window`;
-        boot.textContent = `▏${boots.length + 1} boots`;
-        label.append(boot);
-      }
-      // Unknown-layout rows: the groupByHost label is " / <path>"; the raw
-      // path alone is the honest tooltip.
-      label.title = unknown ? row.host : row.label;
-      els.heatmapLabels.appendChild(label);
-      if (row === focusRow) label.focus();
-    }
-    // The clear above detached the Show all hosts button. While a host is
-    // focused, put it back right below that host's row.
-    if (store.getState().browse.unfocusedRows) els.heatmapLabels.appendChild(els.heatmapShowAllHosts);
-    const firstRow = els.heatmapLabels.querySelector<HTMLElement>(".row");
+      ? labelRows?.[0]
+      : focusedIndex === null ? undefined : labelRows?.[focusedIndex];
+    // Bring a focused row that is still listed into view, as focusing it did
+    // when every row was built.
+    const focusIndex = focusRow ? rows.indexOf(focusRow) : -1;
+    // The body cannot scroll past its content, so the column takes the new
+    // rows' height first (Show all hosts grows it from one row).
+    els.heatmapLabels.style.minHeight = `${rows.length * ROW_H}px`;
+    if (focusIndex >= 0) scrollRowIntoView(focusIndex);
+    const [first, end] = labelWindow(rows.length);
+    renderLabelWindow(rows, first, end, focusIndex >= 0 ? focusIndex : null);
+
+    const firstLabel = els.heatmapLabels.querySelector<HTMLElement>(".row");
     const context = document.createElement("canvas").getContext("2d");
-    if (!firstRow || !context) return;
-    context.font = getComputedStyle(firstRow).font;
-    if (store.getState().browse.unfocusedRows) labels.push(els.heatmapShowAllHosts.textContent ?? "");
-    const width = contentFitLabelWidth(
-      labels.map((label) => context.measureText(label).width),
-      els.heatmapBody.clientWidth,
-    );
+    if (!firstLabel || !context) return;
+    context.font = getComputedStyle(firstLabel).font;
+    const widths: number[] = [];
+    for (const row of rows) {
+      const unknown = row.segments[0]?.layout === "unknown";
+      widths.push(context.measureText(unknown ? row.host : row.label).width);
+    }
+    if (store.getState().browse.unfocusedRows) {
+      widths.push(context.measureText(els.heatmapShowAllHosts.textContent ?? "").width);
+    }
+    const width = contentFitLabelWidth(widths, els.heatmapBody.clientWidth);
     document.documentElement.style.setProperty("--heatmap-label-w", `${width}px`);
+  }
+
+  /** After a scroll or resize: rebuild the label window once the viewport
+   *  leaves it, keeping focus on the focused row. */
+  function followLabelWindow(rows: readonly HeatmapRow[]): void {
+    const viewport = els.heatmapBody.clientHeight || 40 * ROW_H;
+    const top = Math.floor(els.heatmapBody.scrollTop / ROW_H);
+    const bottom = Math.min(rows.length, Math.ceil((els.heatmapBody.scrollTop + viewport) / ROW_H));
+    if (rows === labelRows && top >= labelFirst && bottom <= labelEnd) return;
+    const focusedIndex = focusedLabelIndex();
+    const focusRow = focusedIndex === null ? undefined : labelRows?.[focusedIndex];
+    const focusIndex = rows === labelRows ? focusedIndex : focusRow ? rows.indexOf(focusRow) : -1;
+    const [first, end] = labelWindow(rows.length);
+    renderLabelWindow(rows, first, end, focusIndex === null || focusIndex < 0 ? null : focusIndex);
   }
 
   function drawCanvas(rows: readonly HeatmapRow[], domain: TimeDomain, tz: boolean): void {
@@ -367,6 +533,8 @@ export function mountBrowseView({ store, els, actions }: PageCtx): void {
     if (b.heatmapVisible && b.rows !== lastRows) {
       els.heatmapBody.scrollTop = 0;
       rebuildLabels(b.rows);
+    } else if (b.heatmapVisible) {
+      followLabelWindow(b.rows);
     }
     els.heatmapShowAllHosts.style.display = b.unfocusedRows ? "" : "none";
 

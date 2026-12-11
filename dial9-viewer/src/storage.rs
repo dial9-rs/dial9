@@ -100,16 +100,78 @@ pub trait StorageBackend: Send + Sync {
 
     /// List objects under `prefix`, paginating up to `cap` results.
     ///
-    /// Returns the objects plus whether the listing was truncated at `cap` —
-    /// the signal a caller needs so a partial result is never mistaken for a
-    /// complete one. `/api/browse` fans many prefixes out at a high cap and
-    /// surfaces the flag as a UI warning.
+    /// Returns up to `cap` objects in key order, plus whether the listing was
+    /// truncated at `cap` — the signal a caller needs so a partial result is
+    /// never mistaken for a complete one. `/api/browse` fans many prefixes out
+    /// at a high cap and surfaces the flag as a UI warning.
+    ///
+    /// S3 returns the prefix's first `cap` keys; see [`lists_first_keys`] for
+    /// how `/api/browse` relies on that.
+    ///
+    /// [`lists_first_keys`]: StorageBackend::lists_first_keys
     fn list_objects(
         &self,
         bucket: &str,
         prefix: &str,
         cap: usize,
     ) -> Pin<Box<dyn Future<Output = Result<ListPage, StorageError>> + Send + '_>>;
+
+    /// Whether a listing of exactly `cap` objects in key order always holds
+    /// the prefix's first `cap` keys, as S3 lists them. `/api/browse` resumes
+    /// an overflowed listing after its last key when this is true, and lists
+    /// the prefix again in smaller pieces otherwise. The default is false: a
+    /// backend that samples (the local backend keeps the first 50 files its
+    /// walk finds) or lists in another order must keep it.
+    fn lists_first_keys(&self) -> bool {
+        false
+    }
+
+    /// [`list_objects`] restricted to keys that sort strictly after
+    /// `start_after`, with the same cap and truncation contract. `/api/browse`
+    /// uses it to carry an overflowed hour listing on into its 10-minute
+    /// refinement instead of listing the keys it already holds a second time.
+    ///
+    /// The default lists the prefix through [`list_objects`] and drops the keys
+    /// up to `start_after`, so it reads the skipped keys; backends with a
+    /// native start-after (S3) override it. It asks for twice the cap first and
+    /// doubles until the listing reaches past `start_after` by `cap` keys, so
+    /// it holds at most about twice what it needs.
+    ///
+    /// [`list_objects`]: StorageBackend::list_objects
+    fn list_objects_after(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        start_after: &str,
+        cap: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<ListPage, StorageError>> + Send + '_>> {
+        let bucket = bucket.to_string();
+        let prefix = prefix.to_string();
+        let start_after = start_after.to_string();
+        Box::pin(async move {
+            let mut limit = cap.saturating_mul(2).saturating_add(1);
+            loop {
+                let page = self.list_objects(&bucket, &prefix, limit).await?;
+                let mut objects: Vec<ObjectInfo> = page
+                    .objects
+                    .into_iter()
+                    .filter(|object| object.key.as_str() > start_after.as_str())
+                    .collect();
+                // A listing in key order that holds a key past `start_after`
+                // leaves only later keys unlisted; with `cap.max(1)` of them it
+                // settles the result and its truncation. A listing truncated
+                // at `usize::MAX` is a backend's own bound: keys may be
+                // missing, so the result cannot claim to be complete.
+                if !page.truncated || objects.len() >= cap.max(1) || limit == usize::MAX {
+                    objects.sort_by(|a, b| a.key.cmp(&b.key));
+                    let truncated = objects.len() > cap || page.truncated;
+                    objects.truncate(cap);
+                    return Ok(ListPage { objects, truncated });
+                }
+                limit = limit.saturating_mul(2);
+            }
+        })
+    }
 
     /// List ALL objects under `prefix`, following pagination to exhaustion and
     /// without the cap that [`list_objects`] applies. Used by the ingest

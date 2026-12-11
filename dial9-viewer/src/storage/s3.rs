@@ -109,6 +109,9 @@ const OPERATION_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from
 /// handler.
 const OPERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Most keys one `ListObjectsV2` response returns.
+const S3_MAX_KEYS: usize = 1000;
+
 /// S3-backed storage using the AWS SDK.
 pub struct S3Backend {
     client: aws_sdk_s3::Client,
@@ -190,31 +193,60 @@ impl S3Backend {
         Self::from_client(build_credentialed_client(credentials, region, ephemeral))
     }
 
-    /// Paginate `ListObjectsV2` under `prefix`, accumulating up to `cap` objects
-    /// and reporting whether more existed beyond the cap. The cap is a backstop
-    /// against a prefix with unbounded fan-out producing an enormous response.
+    /// Paginate `ListObjectsV2` under `prefix` (after `start_after`, when set),
+    /// accumulating up to `cap` objects and reporting whether more existed
+    /// beyond the cap. The cap is a backstop against a prefix with unbounded
+    /// fan-out producing an enormous response.
+    ///
+    /// Each request asks for one key more than the cap still needs, so the
+    /// page that reaches the cap also shows whether a key lies past it, instead
+    /// of a further full page. The listing is truncated only when such a key
+    /// is seen, as when it read whole pages through the SDK paginator. (When
+    /// the cap is a multiple of the 1000-key page, that key takes a one-key
+    /// request.) Pages follow the token with the paginator's stop rules: an
+    /// absent, empty or repeated token ends the listing.
     async fn list_objects_paginated(
         &self,
         bucket: &str,
         prefix: &str,
+        start_after: Option<&str>,
         cap: usize,
     ) -> Result<ListPage, StorageError> {
-        let mut pages = self
-            .client
-            .list_objects_v2()
-            .bucket(bucket)
-            .prefix(prefix)
-            .into_paginator()
-            .send();
-
         let mut objects = Vec::new();
         let mut truncated = false;
-        'pages: while let Some(page) = pages.next().await {
-            let page = page.map_err(|e| classify_s3_error(&e))?;
+        let mut continuation: Option<String> = None;
+        loop {
+            let max_keys = cap
+                .saturating_sub(objects.len())
+                .saturating_add(1)
+                .min(S3_MAX_KEYS);
+            let mut req = self
+                .client
+                .list_objects_v2()
+                .bucket(bucket)
+                .prefix(prefix)
+                .max_keys(max_keys as i32);
+            // Every page carries the input's StartAfter, as the SDK paginator
+            // does; S3 resumes from the continuation token.
+            if let Some(start_after) = start_after {
+                req = req.start_after(start_after);
+            }
+            if let Some(token) = &continuation {
+                req = req.continuation_token(token);
+            }
+            let page = req.send().await.map_err(|e| classify_s3_error(&e))?;
+            objects.reserve(page.contents().len().min(cap.saturating_sub(objects.len())));
             for obj in page.contents() {
+                // A store that ignores StartAfter (S3 honours it) would
+                // otherwise return the skipped keys again.
+                if let (Some(after), Some(key)) = (start_after, obj.key())
+                    && key <= after
+                {
+                    continue;
+                }
                 if objects.len() >= cap {
                     truncated = true;
-                    break 'pages;
+                    break;
                 }
                 if let Some(key) = obj.key() {
                     objects.push(ObjectInfo {
@@ -224,6 +256,16 @@ impl S3Backend {
                     });
                 }
             }
+            if truncated {
+                break;
+            }
+            let Some(next) = page
+                .next_continuation_token()
+                .filter(|token| !token.is_empty() && continuation.as_deref() != Some(*token))
+            else {
+                break;
+            };
+            continuation = Some(next.to_string());
         }
         if truncated {
             tracing::warn!(
@@ -283,7 +325,31 @@ impl StorageBackend for S3Backend {
     ) -> Pin<Box<dyn Future<Output = Result<ListPage, StorageError>> + Send + '_>> {
         let bucket = bucket.to_string();
         let prefix = prefix.to_string();
-        Box::pin(async move { self.list_objects_paginated(&bucket, &prefix, cap).await })
+        Box::pin(async move {
+            self.list_objects_paginated(&bucket, &prefix, None, cap)
+                .await
+        })
+    }
+
+    /// S3 lists a prefix from its first key, in key order.
+    fn lists_first_keys(&self) -> bool {
+        true
+    }
+
+    fn list_objects_after(
+        &self,
+        bucket: &str,
+        prefix: &str,
+        start_after: &str,
+        cap: usize,
+    ) -> Pin<Box<dyn Future<Output = Result<ListPage, StorageError>> + Send + '_>> {
+        let bucket = bucket.to_string();
+        let prefix = prefix.to_string();
+        let start_after = start_after.to_string();
+        Box::pin(async move {
+            self.list_objects_paginated(&bucket, &prefix, Some(&start_after), cap)
+                .await
+        })
     }
 
     fn list_objects_all(
@@ -842,5 +908,193 @@ mod tests {
             matches!(err, StorageError::Unauthorized),
             "expected Unauthorized, got {err:?}"
         );
+    }
+
+    /// A `ListObjectsV2` page holding `keys`, truncated with `next_token` when
+    /// one is given.
+    fn objects_page(keys: &[&str], next_token: Option<&str>) -> String {
+        let tail = match next_token {
+            Some(token) => {
+                format!(
+                    "<IsTruncated>true</IsTruncated><NextContinuationToken>{token}</NextContinuationToken>"
+                )
+            }
+            None => "<IsTruncated>false</IsTruncated>".to_string(),
+        };
+        page_with_tail(keys, &tail)
+    }
+
+    /// A `ListObjectsV2` page holding `keys`, with `tail` as its truncation
+    /// elements.
+    fn page_with_tail(keys: &[&str], tail: &str) -> String {
+        let contents: String = keys
+            .iter()
+            .map(|key| {
+                format!(
+                    "<Contents><Key>{key}</Key><LastModified>2026-04-09T19:00:00.000Z</LastModified>\
+                     <Size>7</Size><StorageClass>STANDARD</StorageClass></Contents>"
+                )
+            })
+            .collect();
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>bucket</Name><Prefix>p</Prefix>{tail}{contents}</ListBucketResult>"#
+        )
+    }
+
+    fn query_param<'a>(uri: &'a str, name: &str) -> Option<&'a str> {
+        let query = uri.split_once('?')?.1;
+        query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+    }
+
+    /// Each request asks for one key more than the cap still needs, and the
+    /// listing is truncated only when a key past the cap comes back, as when
+    /// it read whole pages through the paginator.
+    #[rstest::rstest]
+    #[case::goes_past_cap(5, vec![(3, true), (3, true)], vec!["6", "3"], 5, true)]
+    #[case::fills_cap_exactly(5, vec![(3, true), (2, false)], vec!["6", "3"], 5, false)]
+    #[case::token_at_cap_then_empty_page(5, vec![(3, true), (2, true), (0, false)], vec!["6", "3", "1"], 5, false)]
+    #[case::token_at_cap_then_a_key(5, vec![(3, true), (2, true), (1, false)], vec!["6", "3", "1"], 5, true)]
+    #[case::under_cap(5, vec![(3, true), (1, false)], vec!["6", "3"], 4, false)]
+    #[case::zero_cap_nonempty(0, vec![(1, true)], vec!["1"], 0, true)]
+    #[case::zero_cap_empty(0, vec![(0, false)], vec!["1"], 0, false)]
+    #[case::zero_cap_single_key(0, vec![(1, false)], vec!["1"], 0, true)]
+    #[case::cap_above_page_size(2500, vec![(1000, true), (1000, true), (501, true)], vec!["1000", "1000", "501"], 2500, true)]
+    #[case::cap_a_multiple_of_the_page_size(2000, vec![(1000, true), (1000, true), (1, true)], vec!["1000", "1000", "1"], 2000, true)]
+    #[tokio::test]
+    async fn list_objects_requests_one_key_past_the_cap(
+        #[case] cap: usize,
+        #[case] pages: Vec<(usize, bool)>,
+        #[case] expected_max_keys: Vec<&str>,
+        #[case] expected_objects: usize,
+        #[case] expected_truncated: bool,
+    ) {
+        let mut next = 0;
+        let bodies: Vec<String> = pages
+            .iter()
+            .enumerate()
+            .map(|(index, &(count, more))| {
+                let keys: Vec<String> = (next..next + count).map(|n| format!("p{n:05}")).collect();
+                next += count;
+                let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+                let token = format!("TOKEN_{index}");
+                objects_page(&keys, more.then_some(token.as_str()))
+            })
+            .collect();
+        let (backend, http_client) = replay_backend(bodies.iter().map(String::as_str).collect());
+
+        let page = backend.list_objects("bucket", "p", cap).await.unwrap();
+
+        assert_eq!(page.objects.len(), expected_objects);
+        assert_eq!(page.truncated, expected_truncated);
+        let requests: Vec<String> = http_client
+            .actual_requests()
+            .map(|request| request.uri().to_string())
+            .collect();
+        let max_keys: Vec<&str> = requests
+            .iter()
+            .map(|uri| query_param(uri, "max-keys").expect("max-keys on every request"))
+            .collect();
+        assert_eq!(max_keys, expected_max_keys);
+        for (index, uri) in requests.iter().enumerate().skip(1) {
+            let expected_token = format!("TOKEN_{}", index - 1);
+            assert_eq!(
+                query_param(uri, "continuation-token"),
+                Some(expected_token.as_str())
+            );
+        }
+    }
+
+    /// Pages follow the next-page token as the SDK paginator did before the
+    /// listing paged by hand: a token without `IsTruncated` is followed, and an
+    /// empty or repeated one ends the listing.
+    #[rstest::rstest]
+    #[case::token_without_is_truncated(
+        vec!["<NextContinuationToken>A</NextContinuationToken>", "<IsTruncated>false</IsTruncated>"],
+        2
+    )]
+    #[case::empty_token(
+        vec!["<IsTruncated>true</IsTruncated><NextContinuationToken></NextContinuationToken>"],
+        1
+    )]
+    #[case::repeated_token(
+        vec![
+            "<IsTruncated>true</IsTruncated><NextContinuationToken>A</NextContinuationToken>",
+            "<IsTruncated>true</IsTruncated><NextContinuationToken>A</NextContinuationToken>",
+        ],
+        2
+    )]
+    #[tokio::test]
+    async fn list_objects_follows_the_paginators_stop_rules(
+        #[case] tails: Vec<&str>,
+        #[case] expected_requests: usize,
+    ) {
+        let bodies: Vec<String> = tails
+            .iter()
+            .enumerate()
+            .map(|(n, tail)| page_with_tail(&[&format!("p{n:05}")], tail))
+            .collect();
+        let (backend, http_client) = replay_backend(bodies.iter().map(String::as_str).collect());
+
+        let page = backend.list_objects("bucket", "p", 10).await.unwrap();
+
+        assert_eq!(page.objects.len(), tails.len());
+        assert!(!page.truncated);
+        assert_eq!(http_client.actual_requests().count(), expected_requests);
+    }
+
+    /// Keys at or before `start_after` that a store returns anyway (one that
+    /// ignores StartAfter) are dropped, and S3 lists from the first key.
+    #[tokio::test]
+    async fn list_objects_after_drops_keys_up_to_start_after() {
+        let page = objects_page(&["p00001", "p00002", "p00003"], None);
+        let (backend, _) = replay_backend(vec![page.as_str()]);
+
+        let listed = backend
+            .list_objects_after("bucket", "p", "p00002", 10)
+            .await
+            .unwrap();
+
+        let keys: Vec<&str> = listed.objects.iter().map(|o| o.key.as_str()).collect();
+        assert_eq!(keys, ["p00003"]);
+        assert!(!listed.truncated);
+        assert!(backend.lists_first_keys());
+    }
+
+    /// `list_objects_after` sends `StartAfter` on every page, as the SDK
+    /// paginator does, and keeps the cap and truncation contract.
+    #[tokio::test]
+    async fn list_objects_after_sends_start_after_on_every_page() {
+        let page1 = objects_page(&["p00002", "p00003"], Some("TOKEN_A"));
+        let page2 = objects_page(&["p00004"], None);
+        let (backend, http_client) = replay_backend(vec![page1.as_str(), page2.as_str()]);
+
+        let page = backend
+            .list_objects_after("bucket", "p", "p00001", 10)
+            .await
+            .unwrap();
+
+        let keys: Vec<&str> = page.objects.iter().map(|o| o.key.as_str()).collect();
+        assert_eq!(keys, ["p00002", "p00003", "p00004"]);
+        assert!(!page.truncated);
+        assert!(
+            page.objects
+                .iter()
+                .all(|o| o.size == 7 && o.last_modified.is_some())
+        );
+        let requests: Vec<String> = http_client
+            .actual_requests()
+            .map(|request| request.uri().to_string())
+            .collect();
+        assert_eq!(requests.len(), 2);
+        for uri in &requests {
+            assert_eq!(query_param(uri, "start-after"), Some("p00001"), "{uri}");
+        }
+        assert_eq!(
+            query_param(&requests[1], "continuation-token"),
+            Some("TOKEN_A")
+        );
+        assert_eq!(query_param(&requests[1], "max-keys"), Some("9"));
     }
 }
