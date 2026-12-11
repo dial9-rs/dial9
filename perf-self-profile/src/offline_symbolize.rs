@@ -122,6 +122,13 @@ fn collect_stack_frame_addresses(
 /// - It pins the symbolizer to a dedicated `std::thread` and exchanges
 ///   work via a channel, so callers from any thread can submit work.
 ///
+/// Symbolizing a segment is one long CPU-bound burst. The thread therefore
+/// runs 10 nice levels below the thread that first calls
+/// [`symbolize`](Self::symbolize), like dial9's flush thread, so the
+/// application's threads run first on a busy core. The cost is latency: when
+/// other threads keep the core busy, a call can take several times longer
+/// (up to about 9x on a saturated core).
+///
 /// [`symbolize`](Self::symbolize) is blocking: it sends a request and
 /// waits for the response. The thread is kept alive even when an
 /// individual symbolize request panics, so transient blazesym errors do
@@ -437,6 +444,7 @@ mod imp {
         // Register with ctimer so this thread is profiled even without perf's
         // inherit mode.
         let _ = crate::register_current_thread();
+        lower_current_thread_priority();
 
         // Lazy: only construct the Symbolizer when we receive the first
         // request, so the cost is paid on first segment, not on creation.
@@ -471,6 +479,34 @@ mod imp {
             let _ = req.respond_to.send(result);
         }
         crate::unregister_current_thread();
+    }
+
+    /// Nice levels the symbolizer thread runs below the thread that spawned it,
+    /// matching the `dial9-flush` thread.
+    pub(super) const SYMBOLIZER_NICE_INCREMENT: libc::c_int = 10;
+
+    /// Lower the calling thread's scheduling priority by
+    /// [`SYMBOLIZER_NICE_INCREMENT`] (the kernel caps the result at 19).
+    /// Symbolizing a segment is a CPU-bound burst that can wait, so it should
+    /// yield to the application on a busy core.
+    fn lower_current_thread_priority() {
+        // On Linux, PRIO_PROCESS with who = 0 names the calling thread, not the
+        // whole process. A return of -1 from getpriority is a valid niceness
+        // here: the call cannot fail for the calling thread.
+        // SAFETY: getpriority/setpriority are plain syscalls that touch no
+        // memory; lowering priority is always permitted unprivileged.
+        let rc = unsafe {
+            let current = libc::getpriority(libc::PRIO_PROCESS, 0);
+            libc::setpriority(libc::PRIO_PROCESS, 0, current + SYMBOLIZER_NICE_INCREMENT)
+        };
+        if rc != 0 {
+            // Once per thread, so not rate-limited.
+            tracing::warn!(
+                target: "dial9_offline_symbolizer",
+                error = %io::Error::last_os_error(),
+                "could not lower the symbolizer thread's priority; it competes with the application at normal priority"
+            );
+        }
     }
 
     fn run_symbolize(
@@ -775,6 +811,51 @@ mod tests {
             .unwrap();
         assert_eq!(out_slice, out_bytes);
         assert!(!out_slice.is_empty());
+    }
+
+    /// The worker thread, and only the worker thread, runs below the priority
+    /// of the thread that spawned it, so a segment's symbolize burst yields to
+    /// the application on a busy core.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn symbolizer_thread_runs_at_lower_priority() {
+        // SAFETY: getpriority is a plain syscall; who = 0 is the calling
+        // thread and who = pid the main thread.
+        let nice_of = |who: libc::id_t| unsafe { libc::getpriority(libc::PRIO_PROCESS, who) };
+        let main_tid = std::process::id();
+        let (caller, main) = (nice_of(0), nice_of(main_tid));
+        let expected = (caller + imp::SYMBOLIZER_NICE_INCREMENT).min(19);
+        if expected == caller {
+            eprintln!("skipped: the test thread already runs at nice 19");
+            return;
+        }
+
+        let symbolizer = OfflineSymbolizer::new();
+        // The first call spawns the worker, which lowers its priority before it
+        // takes a request, so the reply means the change has been applied.
+        symbolizer.symbolize(&Encoder::new().finish(), &[]).unwrap();
+        assert_eq!(nice_of(0), caller, "the calling thread's priority changed");
+        assert_eq!(
+            nice_of(main_tid),
+            main,
+            "the main thread's priority changed"
+        );
+
+        // `comm` holds 15 bytes, so "dial9-symbolizer" reads back truncated.
+        let nices: Vec<i32> = std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(|task| {
+                let task = task.unwrap();
+                let comm = std::fs::read_to_string(task.path().join("comm")).ok()?;
+                (comm.trim_end() == "dial9-symbolize")
+                    .then(|| nice_of(task.file_name().to_str().unwrap().parse().unwrap()))
+            })
+            .collect();
+        // Other tests in this process may run symbolizer threads of their own.
+        assert!(
+            nices.contains(&expected),
+            "expected a symbolizer thread at nice {expected}, found {nices:?}"
+        );
     }
 
     /// Symbol names in the string pool after symbolizing a single kernel frame.
