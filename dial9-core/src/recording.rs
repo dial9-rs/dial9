@@ -248,7 +248,12 @@ impl Recorder {
     }
 
     /// Flush remaining events, seal the final segment, and (with `pipeline`)
-    /// wait for the background worker to drain within `timeout`.
+    /// wait for the background worker to drain within `timeout`, including
+    /// blocking work its processors started. Work still running when `timeout`
+    /// runs out, such as a symbolize or gzip call, is not waited for: the rest
+    /// of that segment's pipeline does not run, the abandoned work runs on only
+    /// while the process does, and a disk segment stays in its directory for
+    /// the next recorder there.
     ///
     /// Call this after any runtime that owns worker threads has been dropped, so
     /// their thread-local buffers have already been flushed. Consumes the
