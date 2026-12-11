@@ -434,7 +434,8 @@ DIAL9_TOKIO_INSTRUMENTATION_ENABLED=false
 
 In this mode, dial9 does not install its own Tokio runtime hooks. APIs that
 depend on those hooks will not observe runtime context. Hooks you pass via
-`TokioHooks` are still installed.
+`TokioHooks` are still installed. The CPU profiler still samples every thread
+of the runtime, on either backend.
 
 #### Frame pointers on 64-bit Arm
 
@@ -486,6 +487,8 @@ it cannot recover are in
     cat /proc/sys/kernel/perf_event_mlock_kb
     ulimit -l
     ```
+
+- ctimer signals: the ctimer backend sends `SIGPROF` to every thread of the process as it uses CPU, threads that dial9 did not start included. The handler is installed with `SA_RESTART`, but calls that are never restarted after a signal handler (`epoll_wait`, `poll`, `select`, `nanosleep`, `sigtimedwait` and others, see `signal(7)`) can fail with `EINTR`, and a thread that waits for signals with `sigwait` can receive `SIGPROF`. Each sampled thread holds a POSIX timer, which counts against `RLIMIT_SIGPENDING` (`ulimit -i`); threads past that limit are not sampled, and dial9 logs a warning.
 
 - Kernel stack traces: To enable dial9 to symbolize traces that go into kernel functions `kernel.kptr_restrict` must be 0 for non-root, or else they will show up like: `[kernel] 0xffffffff81336901`:
   ```bash
@@ -738,7 +741,7 @@ handle.record_event(RequestCompleted {
 
 `Dial9Handle::current()` resolves on threads dial9 installed a handle on, which the Tokio integration does for its workers. On your own threads it resolves nothing until you call `Recorder::install_global_handle()` once at startup. After that `current()` works everywhere, and `dial9::record_event` records without naming a handle.
 
-The CPU and sched sources only sample threads that opt in. Tokio workers do it on their own. Call `Dial9Handle::track_current_thread()` from each of your own threads you want sampled, and hold the guard.
+The sched source only samples threads that opt in. Tokio workers do it on their own. Call `Dial9Handle::track_current_thread()` from each of your own threads you want it to sample, and hold the guard. The CPU profiler needs no opt-in: perf samples every thread started after the profiler, through `inherit`, and ctimer every thread of the process, which it looks for every 100 ms (less often in a process with more than about 150 threads, to keep that scan to about 0.1% of a core, but at least once a second). A tracked thread is sampled by ctimer from the start, without waiting for that scan.
 
 ### Custom event callbacks
 

@@ -13,8 +13,8 @@ use crate::handle::Dial9Handle;
 #[must_use = "dropping the guard stops tracking this thread"]
 pub struct ThreadTrackingGuard {
     handle: Dial9Handle,
-    // Perf events are keyed by `gettid()` and the ctimer timer lives in a
-    // thread-local, so the guard has to drop on the thread that created it.
+    // Perf events and ctimer timers are keyed by `gettid()`, so the guard has
+    // to drop on the thread that created it.
     _not_send: PhantomData<*const ()>,
 }
 

@@ -83,3 +83,8 @@ tempfile = { workspace = true }
 name = "unwind"
 harness = false
 required-features = ["__internal-bench"]
+
+[[bench]]
+name = "ctimer_scan"
+harness = false
+required-features = ["__internal-bench"]

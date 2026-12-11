@@ -593,8 +593,9 @@ impl Source for CpuProfiler {
         }
     }
 
-    /// Perf samples the whole process, so this only matters for the ctimer
-    /// fallback, which arms a timer per thread.
+    /// Perf samples the whole process, and on Linux so does ctimer, which
+    /// scans for new threads every 100 ms; registering here starts ctimer
+    /// sampling the thread at once.
     fn on_thread_start(&mut self) -> io::Result<()> {
         crate::register_current_thread()
     }
@@ -809,6 +810,23 @@ impl Source for SchedProfiler {
     }
 }
 
+/// Held by tests that start a profiler that runs, or may fall back to,
+/// ctimer. See `ctimer::test_lock`.
+#[cfg(test)]
+fn ctimer_test_lock() -> impl Sized {
+    #[cfg(any(
+        target_os = "linux",
+        all(target_os = "android", target_arch = "aarch64")
+    ))]
+    let guard = crate::sys::fp_profiler::ctimer::test_lock();
+    #[cfg(not(any(
+        target_os = "linux",
+        all(target_os = "android", target_arch = "aarch64")
+    )))]
+    let guard = ();
+    guard
+}
+
 #[cfg(test)]
 mod lost_samples_tests {
     use super::{CpuSampleSource, LostSamples};
@@ -949,6 +967,7 @@ mod thread_name_tests {
     /// API in `tests/thread_name_eviction.rs`.
     #[test]
     fn named_thread_stopping_twice_is_pending_once() {
+        let _ctimer = super::ctimer_test_lock();
         let Ok(mut profiler) = CpuProfiler::start(CpuProfilingConfig::default()) else {
             eprintln!("skipping: CpuProfiler::start failed (likely no perf access)");
             return;
@@ -962,6 +981,7 @@ mod thread_name_tests {
     /// paused.
     #[test]
     fn unnamed_thread_stop_records_nothing() {
+        let _ctimer = super::ctimer_test_lock();
         let Ok(mut profiler) = CpuProfiler::start(CpuProfilingConfig::default()) else {
             eprintln!("skipping: CpuProfiler::start failed (likely no perf access)");
             return;
@@ -1076,6 +1096,7 @@ mod metadata_tests {
     /// configured. This test runs on Linux where `start` resolves Auto.
     #[test]
     fn cpu_profiler_metadata_reports_active_backend_not_auto() {
+        let _ctimer = super::ctimer_test_lock();
         // CpuProfiler::start may fail in CI without perf access and without
         // ctimer (rare). If it succeeds, the metadata must not say "auto".
         let config = CpuProfilingConfig::default(); // backend = Auto
@@ -1140,6 +1161,7 @@ mod metadata_tests {
     ))]
     #[test]
     fn cpu_profiler_metadata_reports_effective_kallsyms_snapshot() {
+        let _ctimer = super::ctimer_test_lock();
         let Ok(mut requested) =
             CpuProfiler::start(CpuProfilingConfig::default().snapshot_kallsyms(true))
         else {
@@ -1222,6 +1244,7 @@ mod metadata_tests {
         // verify the override works.
         let config =
             CpuProfilingConfig::with_ctimer_backend().event_source(EventSource::HwCpuCycles); // would be "hw_cpu_cycles" if not overridden
+        let _ctimer = super::ctimer_test_lock();
         let Ok(mut profiler) = CpuProfiler::start(config) else {
             eprintln!("skipping: CpuProfiler::start(Ctimer) failed");
             return;

@@ -334,9 +334,8 @@ fn thread_name_attribution_for_external_and_blocking_threads() {
     let ext_def = thread_defs
         .iter()
         .find(|(_, name)| *name == "my-ext-thread");
-    // The ctimer fallback only samples dial9-registered threads, so it can
-    // never name an external one: report the backend or the failure reads as a
-    // missing name rather than a missing profiler.
+    // Report the backend, so a failure on the ctimer fallback, which finds
+    // external threads by scanning, doesn't read as a missing name.
     let backend = if dial9_perf_self_profile::is_ctimer_active() {
         "ctimer"
     } else {
