@@ -115,6 +115,8 @@ urlencoding = "2"
 
 [dev-dependencies]
 assert2 = { workspace = true }
+# Paused time for tests that wait on timers.
+tokio = { version = "1", features = ["test-util"] }
 rstest = "0.26.1"
 metrique = { version = "0.1.28", features = ["emf", "local-format", "test-util"] }
 reqwest = { workspace = true, features = ["json"] }
@@ -132,6 +134,11 @@ criterion = { version = "0.5", features = ["html_reports"] }
 [[bench]]
 name = "decode_bench"
 harness = false
+
+[[bench]]
+name = "browse_bench"
+harness = false
+required-features = ["s3"]
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "=0.61.2", features = ["Win32_Storage_FileSystem"] }

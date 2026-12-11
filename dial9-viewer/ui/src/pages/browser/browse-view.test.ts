@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { densityColor } from "../../lib/canvas/heatmap.js";
 import { createActions, ROW_H } from "./actions.js";
 import { mountBrowseView } from "./browse-view.js";
+import { mountSelectionOverlay } from "./selection-overlay.js";
 import type { BrowserEls } from "./dom.js";
 import { axisTicks } from "./heatmap-axis.js";
 import { toRows, toSegments } from "./segments.js";
@@ -87,6 +88,7 @@ class FakeElement extends EventTarget {
   className = "";
   style: Record<string, string> = {};
   children: FakeElement[] = [];
+  parent: FakeElement | null = null;
   title = "";
   clientWidth = 0;
   clientHeight = 0;
@@ -102,17 +104,38 @@ class FakeElement extends EventTarget {
     this.children = [];
   }
   append(...children: FakeElement[]): void {
-    this.children.push(...children);
+    for (const child of children) this.appendChild(child);
   }
   appendChild(child: FakeElement): FakeElement {
     this.children.push(child);
+    child.parent = this;
     return child;
   }
   setAttribute(name: string, value: string): void {
     this.attributes.set(name, value);
   }
+  getAttribute(name: string): string | null {
+    return this.attributes.get(name) ?? null;
+  }
+  readonly classes = new Set<string>();
+  readonly classList = {
+    toggle: (name: string, on: boolean) => {
+      if (on) this.classes.add(name);
+      else this.classes.delete(name);
+    },
+    remove: (name: string) => {
+      this.classes.delete(name);
+    },
+  };
+  querySelectorAll(selector: string): FakeElement[] {
+    return this.children.filter((child) => `.${child.className}` === selector);
+  }
+  /** Focuses this element and, as a browser does, fires `focusin` up the tree. */
   focus(): void {
     Object.assign(document, { activeElement: this });
+    for (let el: FakeElement | null = this; el; el = el.parent) {
+      el.dispatchEvent(new Event("focusin"));
+    }
   }
   click(): void {
     this.dispatchEvent(new Event("click"));
@@ -204,11 +227,13 @@ function setup() {
     heatmapPlot: plot,
     heatmapCanvas: canvas,
     heatmapAxis: axis,
+    heatmapSel: new FakeElement(),
   } as unknown as BrowserEls;
 
   const store = createBrowserStore();
   const actions = createActions(store, els);
   mountBrowseView({ store, els, actions });
+  mountSelectionOverlay({ store, els, actions });
   return { store, ctx, axis, canvas, plot, labels, showAllHosts, body, hostFilter, clearFilter, hostCount };
 }
 
@@ -516,5 +541,337 @@ describe("browse timeline painter", () => {
     if (new Date().getTimezoneOffset() !== 0) {
       expect(axis.children.map((tick) => tick.textContent)).not.toStrictEqual(utcLabels);
     }
+  });
+});
+
+describe("host label rows", () => {
+  const manyRows = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({ ...row(), host: `h${i}`, label: `api / h${i}` }));
+  /** The window's rows, in the column's flow. */
+  const builtRows = (labels: FakeElement) =>
+    labels.children
+      .filter((label) => label.style["position"] !== "absolute")
+      .map((label) => Number(label.getAttribute("data-row")));
+  /** Rows built apart from the window, in DOM order. */
+  const apartRows = (labels: FakeElement) =>
+    labels.children
+      .filter((label) => label.style["position"] === "absolute")
+      .map((label) => Number(label.getAttribute("data-row")));
+  /** The built label of row `r`. */
+  const labelAt = (labels: FakeElement, r: number) =>
+    labels.children.find((label) => label.getAttribute("data-row") === String(r))!;
+  /** Rows in the browser's Tab order: host buttons not taken out of it. */
+  const tabOrder = (labels: FakeElement) =>
+    labels.children
+      .filter((label) => label.tagName === "button" && label.getAttribute("tabindex") !== "-1")
+      .map((label) => Number(label.getAttribute("data-row")));
+  const range = (first: number, end: number) =>
+    Array.from({ length: end - first }, (_, i) => first + i);
+
+  it("builds only the rows around the viewport and keeps the column full height", async () => {
+    const { store, labels, body } = setup();
+    const rows = manyRows(2000);
+    store.update("browse", { rows, domain: DOMAIN, heatmapVisible: true });
+    await flushStore();
+
+    // A 10-row viewport plus one viewport of overscan below.
+    expect(builtRows(labels)).toEqual(range(0, 20));
+    expect(labelAt(labels, 3).title).toBe("api / h3");
+    expect(labels.style["paddingTop"]).toBe("0px");
+    expect(labels.style["minHeight"]).toBe(`${2000 * ROW_H}px`);
+
+    body.scrollTop = 1500 * ROW_H + 7;
+    body.dispatchEvent(new Event("scroll"));
+    await flushStore();
+    // One viewport each side.
+    expect(builtRows(labels)).toEqual(range(1490, 1521));
+    expect(labels.style["paddingTop"]).toBe(`${1490 * ROW_H}px`);
+    expect(labelAt(labels, 1500).title).toBe("api / h1500");
+
+    const built = labelAt(labels, 1490);
+    body.scrollTop += 5 * ROW_H;
+    body.dispatchEvent(new Event("scroll"));
+    await flushStore();
+    expect(labelAt(labels, 1490)).toBe(built);
+  });
+
+  it("stripes rows by their index, wherever the window starts", async () => {
+    const { store, labels, body } = setup();
+    store.update("browse", { rows: manyRows(2000), domain: DOMAIN, heatmapVisible: true });
+    await flushStore();
+    body.scrollTop = 1501 * ROW_H;
+    body.dispatchEvent(new Event("scroll"));
+    await flushStore();
+
+    expect(builtRows(labels)[0]).toBe(1491);
+    for (const label of labels.children) {
+      expect(label.classes.has("odd")).toBe(Number(label.getAttribute("data-row")) % 2 === 1);
+    }
+  });
+
+  it("builds the first and last hosts apart, first and last in the column", async () => {
+    const { store, labels, body } = setup();
+    store.update("browse", { rows: manyRows(2000), domain: DOMAIN, heatmapVisible: true });
+    await flushStore();
+    expect(apartRows(labels)).toEqual([1999]);
+
+    body.scrollTop = 1500 * ROW_H;
+    body.dispatchEvent(new Event("scroll"));
+    await flushStore();
+    // Tab into the column lands on the first host and Shift+Tab on the last,
+    // as when every row was built.
+    expect(apartRows(labels)).toEqual([0, 1999]);
+    expect(tabOrder(labels)).toEqual([0, ...range(1490, 1520), 1999]);
+    expect(labelAt(labels, 1999).style["top"]).toBe(`${1999 * ROW_H}px`);
+
+    // From either end of the list, Tab leaves the column.
+    labelAt(labels, 0).focus();
+    expect(pressTab(labels, true)).toBe(false);
+    labelAt(labels, 1999).focus();
+    expect(pressTab(labels)).toBe(false);
+  });
+
+  it("builds the first host apart when the window holds only unknown-layout rows", async () => {
+    const { store, labels } = setup();
+    const unknown = { segments: [{ layout: "unknown", bootId: "" }] };
+    const rows = manyRows(2000).map((r, i) => (i < 400 ? { ...r, ...unknown } : r)) as HeatmapRow[];
+    store.update("browse", { rows, domain: DOMAIN, heatmapVisible: true });
+    await flushStore();
+
+    expect(builtRows(labels)).toEqual(range(0, 20));
+    expect(tabOrder(labels)).toEqual([400, 1999]);
+    labelAt(labels, 400).focus();
+    expect(pressTab(labels, true)).toBe(false);
+    expect(pressTab(labels)).toBe(true);
+    expect(activeRow()).toBe("401");
+  });
+
+  it("fits the column to the widest label of every row, built or not", async () => {
+    const { store } = setup();
+    const rows = manyRows(2000);
+    rows[1999] = { ...row(), host: "x".repeat(70), label: `api / ${"x".repeat(70)}` };
+    store.update("browse", { rows, domain: DOMAIN, heatmapVisible: true });
+    await flushStore();
+
+    // measureText is 8px per character; 16px of row padding.
+    expect(document.documentElement.style.setProperty).toHaveBeenLastCalledWith(
+      "--heatmap-label-w",
+      `${76 * 8 + 16}px`,
+    );
+  });
+
+  it("keeps keyboard focus on a row that stays built when the window moves", async () => {
+    const { store, labels, body } = setup();
+    store.update("browse", { rows: manyRows(2000), domain: DOMAIN, heatmapVisible: true });
+    await flushStore();
+    const focused = labels.children[5]!;
+    focused.focus();
+
+    // The viewport passes the built rows' end; the new window still holds row 5.
+    body.scrollTop = 380;
+    body.dispatchEvent(new Event("scroll"));
+    await flushStore();
+
+    expect(builtRows(labels)).toEqual(range(4, 35));
+    const active = document.activeElement as unknown as FakeElement;
+    expect(active).not.toBe(focused);
+    expect(active.getAttribute("data-row")).toBe("5");
+  });
+
+  const activeRow = () =>
+    (document.activeElement as unknown as FakeElement).getAttribute("data-row");
+  /** Presses Tab (or Shift+Tab) in the label column; true when handled there. */
+  const pressTab = (labels: FakeElement, shiftKey = false) => {
+    const event = Object.assign(new Event("keydown", { cancelable: true }), { key: "Tab", shiftKey });
+    labels.dispatchEvent(event);
+    return event.defaultPrevented;
+  };
+
+  it("Tab and Shift+Tab past the built rows build the next host and focus it", async () => {
+    const { store, labels, body } = setup();
+    store.update("browse", { rows: manyRows(2000), domain: DOMAIN, heatmapVisible: true });
+    await flushStore();
+
+    // Between built rows.
+    labelAt(labels, 5).focus();
+    expect(pressTab(labels)).toBe(true);
+    expect(activeRow()).toBe("6");
+    expect(body.scrollTop).toBe(0);
+
+    // From the last built row, row 20 is built and scrolled just into view.
+    labelAt(labels, 19).focus();
+    expect(pressTab(labels)).toBe(true);
+    expect(activeRow()).toBe("20");
+    expect(body.scrollTop).toBe(11 * ROW_H);
+    expect(builtRows(labels)).toEqual(range(1, 31));
+
+    // Shift+Tab from the first built row.
+    body.scrollTop = 1500 * ROW_H;
+    body.dispatchEvent(new Event("scroll"));
+    await flushStore();
+    labelAt(labels, 1490).focus();
+    expect(pressTab(labels, true)).toBe(true);
+    expect(activeRow()).toBe("1489");
+    expect(body.scrollTop).toBe(1489 * ROW_H);
+    expect(builtRows(labels)).toEqual(range(1479, 1509));
+
+    // Past either end of the list the browser moves on.
+    body.scrollTop = 0;
+    body.dispatchEvent(new Event("scroll"));
+    await flushStore();
+    labelAt(labels, 0).focus();
+    expect(pressTab(labels, true)).toBe(false);
+  });
+
+  it("Tab skips unknown-layout rows, which hold no control", async () => {
+    const { store, labels } = setup();
+    const unknown = { segments: [{ layout: "unknown", bootId: "" }] };
+    const rows = manyRows(2000).map((r, i) => (i >= 10 && i < 40 ? { ...r, ...unknown } : r)) as HeatmapRow[];
+    store.update("browse", { rows, domain: DOMAIN, heatmapVisible: true });
+    await flushStore();
+
+    labelAt(labels, 9).focus();
+    expect(pressTab(labels)).toBe(true);
+    expect(activeRow()).toBe("40");
+    expect(builtRows(labels)).not.toContain(9);
+    expect(pressTab(labels, true)).toBe(true);
+    expect(activeRow()).toBe("9");
+  });
+
+  it("keeps the selection highlight on rows built by Tab", async () => {
+    const { store, labels } = setup();
+    store.update("browse", {
+      rows: manyRows(2000), domain: DOMAIN, heatmapVisible: true,
+      selection: { keys: ["a.bin"], bytes: 1, t0: DOMAIN.tMin, t1: DOMAIN.tMax, rows: [18, 22] },
+    });
+    await flushStore();
+    labelAt(labels, 19).focus();
+    pressTab(labels);
+
+    const selected = labels.children
+      .filter((label) => label.classes.has("sel"))
+      .map((label) => label.getAttribute("data-row"));
+    expect(selected).toEqual(["18", "19", "20", "21", "22"]);
+  });
+
+  it("does not rebuild the labels when one is focused, so a click reaches it", async () => {
+    const { store, labels } = setup();
+    store.update("browse", { rows: manyRows(2000), domain: DOMAIN, heatmapVisible: true });
+    await flushStore();
+    const edge = labelAt(labels, 19);
+
+    edge.focus();
+    edge.click();
+    await flushStore();
+
+    expect(store.getState().browse.rows).toHaveLength(1);
+    expect(store.getState().browse.rows[0]!.host).toBe("h19");
+  });
+
+  it("scrolls a focused row into view when new rows still list it", async () => {
+    const { store, labels, body } = setup();
+    const rows = manyRows(2000);
+    store.update("browse", { rows, domain: DOMAIN, heatmapVisible: true });
+    await flushStore();
+    labelAt(labels, 15).focus();
+
+    // New rows reset the view to the top; row 15 is built but below it.
+    store.update("browse", { rows: [...rows] });
+    await flushStore();
+
+    expect(body.scrollTop).toBe(6 * ROW_H);
+    expect(activeRow()).toBe("15");
+  });
+
+  it("keeps keyboard focus on a row scrolled out of the built window", async () => {
+    const { store, labels, body } = setup();
+    store.update("browse", { rows: manyRows(2000), domain: DOMAIN, heatmapVisible: true });
+    await flushStore();
+    labelAt(labels, 5).focus();
+
+    body.scrollTop = 1500 * ROW_H;
+    body.dispatchEvent(new Event("scroll"));
+    await flushStore();
+
+    expect(builtRows(labels)).toEqual(range(1490, 1520));
+    expect(apartRows(labels)).toEqual([0, 5, 1999]);
+    const active = document.activeElement as unknown as FakeElement;
+    expect(active.getAttribute("data-row")).toBe("5");
+    expect(active.style["position"]).toBe("absolute");
+    expect(active.style["top"]).toBe(`${5 * ROW_H}px`);
+    // Out of the Tab order, which would reach it after the window's rows.
+    expect(active.getAttribute("tabindex")).toBe("-1");
+
+    // Tab from it moves to its own neighbour, not to the window's rows.
+    expect(pressTab(labels)).toBe(true);
+    expect(activeRow()).toBe("6");
+    expect(body.scrollTop).toBe(6 * ROW_H);
+    expect(builtRows(labels)).toEqual(range(0, 26));
+
+    expect(pressTab(labels, true)).toBe(true);
+    expect(activeRow()).toBe("5");
+
+    // Scrolling back builds it in place again.
+    body.scrollTop = 1500 * ROW_H;
+    body.dispatchEvent(new Event("scroll"));
+    await flushStore();
+    body.scrollTop = 0;
+    body.dispatchEvent(new Event("scroll"));
+    await flushStore();
+    expect(builtRows(labels)).toEqual(range(0, 20));
+    expect(activeRow()).toBe("5");
+    expect((document.activeElement as unknown as FakeElement).style["position"]).toBeUndefined();
+  });
+
+  it("keeps the first host in the Tab order when it is focused and scrolled away", async () => {
+    const { store, labels, body } = setup();
+    store.update("browse", { rows: manyRows(2000), domain: DOMAIN, heatmapVisible: true });
+    await flushStore();
+    labelAt(labels, 0).focus();
+    body.scrollTop = 1500 * ROW_H;
+    body.dispatchEvent(new Event("scroll"));
+    await flushStore();
+
+    // Still first in the column, so Shift+Tab leaves it rather than
+    // reaching the window's rows.
+    expect(activeRow()).toBe("0");
+    expect(labels.children[0]).toBe(document.activeElement);
+    expect(tabOrder(labels)[0]).toBe(0);
+    expect(pressTab(labels, true)).toBe(false);
+  });
+
+  it("does not pull the view back to a focused row while scrolling away from it", async () => {
+    const { store, labels, body } = setup();
+    store.update("browse", { rows: manyRows(2000), domain: DOMAIN, heatmapVisible: true });
+    await flushStore();
+    labelAt(labels, 10).focus();
+
+    // Scroll down a row at a time: the window passes the focused row, which
+    // sits at the built window's edge on the way.
+    for (let top = 0; top <= 60 * ROW_H; top += ROW_H) {
+      body.scrollTop = top;
+      body.dispatchEvent(new Event("scroll"));
+      await flushStore();
+      expect(body.scrollTop).toBe(top);
+    }
+    expect(activeRow()).toBe("10");
+  });
+
+  it("highlights selected rows by row index once they are built", async () => {
+    const { store, labels, body } = setup();
+    store.update("browse", {
+      rows: manyRows(2000), domain: DOMAIN, heatmapVisible: true,
+      selection: { keys: ["a.bin"], bytes: 1, t0: DOMAIN.tMin, t1: DOMAIN.tMax, rows: [1500, 1502] },
+    });
+    await flushStore();
+    expect(labels.children.filter((label) => label.classes.has("sel"))).toHaveLength(0);
+
+    body.scrollTop = 1495 * ROW_H;
+    body.dispatchEvent(new Event("scroll"));
+    await flushStore();
+    const selected = labels.children
+      .filter((label) => label.classes.has("sel"))
+      .map((label) => label.getAttribute("data-row"));
+    expect(selected).toEqual(["1500", "1501", "1502"]);
   });
 });

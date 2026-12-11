@@ -43,33 +43,64 @@ export function unknownGroupPath(key: string): string {
  * are dropped: they cannot be placed on the timeline.
  */
 export function toSegments(objects: readonly BrowseObject[]): HeatmapSegment[] {
-  return objects
-    .map((obj) => {
-      const p = parseKey(obj.key);
-      // Local traces carry no date/epoch in the key, so fall back to the
-      // upload mtime for time placement (#627); S3 traces keep p.epoch.
-      const mtime = epochSeconds(obj.last_modified);
-      const start = p.epoch || mtime;
-      const end = mtime || start;
-      const shared = { key: obj.key, size: obj.size, start, end };
-      if (p.layout === "known") {
-        return {
-          ...shared,
-          layout: "known" as const,
-          service: p.service,
-          host: p.host,
-          bootId: p.bootId,
-        };
-      }
-      return {
+  return windowSegments(objects, null).segments;
+}
+
+/** A browse window, inclusive unix seconds. */
+export interface SegmentWindow {
+  from: number;
+  to: number;
+}
+
+/**
+ * [`toSegments`] for the objects that overlap `window`, parsing each key once.
+ *
+ * The server lists whole time buckets, so the first/last bucket can include
+ * objects just outside the requested window. An object is kept when its
+ * segment overlaps the window (last_modified as the end proxy), or when its
+ * key carries no epoch to test. `kept` counts the objects the window keeps,
+ * before segments with no derivable start are dropped.
+ */
+export function windowSegments(
+  objects: readonly BrowseObject[],
+  window: SegmentWindow | null,
+): { segments: HeatmapSegment[]; kept: number } {
+  const segments: HeatmapSegment[] = [];
+  let kept = 0;
+  for (const obj of objects) {
+    const p = parseKey(obj.key);
+    // epochSeconds handles both numeric-epoch (local dir) and ISO-8601 (S3).
+    const mtime = epochSeconds(obj.last_modified);
+    if (window && p.epoch) {
+      const end = mtime || p.epoch;
+      if (!(p.epoch <= window.to && end >= window.from)) continue;
+    }
+    kept++;
+    // Local traces carry no date/epoch in the key, so fall back to the
+    // upload mtime for time placement (#627); S3 traces keep p.epoch.
+    const start = p.epoch || mtime;
+    if (!(start > 0)) continue;
+    const end = mtime || start;
+    const shared = { key: obj.key, size: obj.size, start, end };
+    if (p.layout === "known") {
+      segments.push({
+        ...shared,
+        layout: "known" as const,
+        service: p.service,
+        host: p.host,
+        bootId: p.bootId,
+      });
+    } else {
+      segments.push({
         ...shared,
         layout: "unknown" as const,
         service: "",
         host: unknownGroupPath(obj.key),
         bootId: "",
-      };
-    })
-    .filter((s) => s.start > 0);
+      });
+    }
+  }
+  return { segments, kept };
 }
 
 /**

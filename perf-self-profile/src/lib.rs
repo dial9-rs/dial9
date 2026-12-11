@@ -104,6 +104,16 @@ pub mod memory_profiling;
 #[cfg(feature = "symbolize-processor")]
 pub mod symbolize_processor;
 
+#[cfg(all(
+    test,
+    any(
+        feature = "cpu-profiling",
+        target_os = "linux",
+        all(target_os = "android", target_arch = "aarch64")
+    )
+))]
+mod test_support;
+
 pub use offline_symbolize::SymbolTableEntry;
 pub use sampler::{ActiveCpuBackend, EventSource, Sample, SamplerConfig, SamplingMode};
 pub use symbolize::{CodeInfo, MapsEntry, SymbolInfo};

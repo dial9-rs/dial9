@@ -171,3 +171,42 @@ describe("geometry helpers", () => {
     expect(t).toBeCloseTo(150, 9);
   });
 });
+
+/** `epochSeconds` as it was before its `YYYY-MM-DDTHH:MM:SSZ` fast path. */
+function epochSecondsBefore(lastModified: string | number | null | undefined): number {
+  if (!lastModified) return 0;
+  const n = Number(lastModified);
+  if (!isNaN(n) && n > 0) return n;
+  const ms = new Date(lastModified).getTime();
+  return isNaN(ms) ? 0 : ms / 1000;
+}
+
+describe("epochSeconds fast path", () => {
+  it("matches the general parse for every second-precision UTC timestamp shape", () => {
+    const pad = (n: number, width = 2) => String(n).padStart(width, "0");
+    const samples: string[] = [];
+    // Every month end, leap and common years, century rules, and the clock edges.
+    for (const year of [1970, 1999, 2000, 2024, 2026, 2100, 2400, 9999]) {
+      for (let month = 1; month <= 12; month++) {
+        for (const day of [1, 28, 29, 30, 31, 32]) {
+          for (const [h, m, s] of [[0, 0, 0], [23, 59, 59], [24, 0, 0], [12, 60, 0], [12, 0, 60]]) {
+            samples.push(`${pad(year, 4)}-${pad(month)}-${pad(day)}T${pad(h!)}:${pad(m!)}:${pad(s!)}Z`);
+          }
+        }
+      }
+    }
+    samples.push(
+      "2026-00-10T00:00:00Z", "2026-13-10T00:00:00Z", "1969-12-31T23:59:59Z", "0000-01-01T00:00:00Z",
+      "2026-01-15T10:00:00z", "2026-01-15 10:00:00Z", "2026-01-15T10:00:00+", "2026-1a-15T10:00:00Z",
+      "2026-01-15T10:00:00.000Z", "2026-01-15T10:00:00", "1768471200", "1768471200.5", "", "garbage",
+      // A non-digit in each time field.
+      "2026-04-09T-1:00:00Z", "2026-04-09T1x:00:00Z", "2026-04-09T10:-1:00Z", "2026-04-09T10:00:+5Z",
+    );
+    for (const value of samples) {
+      expect(epochSeconds(value), value).toBe(epochSecondsBefore(value));
+    }
+    for (const value of [0, 1768471200, null, undefined]) {
+      expect(epochSeconds(value)).toBe(epochSecondsBefore(value));
+    }
+  });
+});
