@@ -22,9 +22,60 @@ jobs:
         uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
           toolchain: stable
-      - name: Run release-plz
-        uses: release-plz/action@8b5bf233ecb5779f63508db7cd050e948ee77cc2 # v0.5.144
+      # The next four steps replace release-plz/action@8b5bf233 (v0.5.144),
+      # which installs the newest cargo-binstall and then release-plz, neither
+      # checked against a pinned checksum. Keep the install step identical to
+      # the one in release.yml.
+      - name: Install cargo-semver-checks
+        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
         with:
-          command: release-pr
+          tool: cargo-semver-checks@0.51
+      - name: Install release-plz
+        shell: bash
+        env:
+          RELEASE_PLZ_VERSION: "0.3.174"
+        run: |
+          # sha256 of release-plz-<target>.tar.gz from the GitHub release.
+          case "${RUNNER_OS}/${RUNNER_ARCH}" in
+            Linux/X64)
+              target=x86_64-unknown-linux-musl
+              sha256=8240e953608d40e709d042e9ac0e206d518825de3d88a3da9ebeaf2a3ff57ea9 ;;
+            Linux/ARM64)
+              target=aarch64-unknown-linux-musl
+              sha256=ab1a5a36d93cc4abedd9474381300a709ea06cd915c88c67c187118dbd9475d1 ;;
+            *)
+              echo "::error::no pinned release-plz build for ${RUNNER_OS}/${RUNNER_ARCH}"
+              exit 1 ;;
+          esac
+          archive="release-plz-${target}.tar.gz"
+          dir="${RUNNER_TEMP}/release-plz"
+          mkdir -p "${dir}"
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 3 --retry-all-errors \
+            --output "${dir}/${archive}" \
+            "https://github.com/release-plz/release-plz/releases/download/release-plz-v${RELEASE_PLZ_VERSION}/${archive}"
+          echo "${sha256}  ${dir}/${archive}" | sha256sum --check --strict
+          tar -xzf "${dir}/${archive}" -C "${dir}" release-plz
+          rm "${dir}/${archive}"
+          version=$("${dir}/release-plz" --version)
+          if [ "${version}" != "release-plz ${RELEASE_PLZ_VERSION}" ]; then
+            echo "::error::expected release-plz ${RELEASE_PLZ_VERSION}, got '${version}'"
+            exit 1
+          fi
+          echo "${dir}" >> "${GITHUB_PATH}"
+      - name: Configure git user from GitHub token
+        uses: release-plz/git-config@59144859caf016f8b817a2ac9b051578729173c4 # v0.1.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Run release-plz
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          release_pr_output=$(release-plz release-pr \
+            --git-token "${GITHUB_TOKEN}" \
+            --repo-url "${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}" \
+            --forge github \
+            -o json)
+          echo "release_pr_output: ${release_pr_output}"
+          # Fail on output that is not JSON, as release-plz/action does.
+          echo "${release_pr_output}" | jq -c .prs > /dev/null
