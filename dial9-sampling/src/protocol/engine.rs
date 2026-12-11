@@ -27,6 +27,12 @@ pub(crate) enum DecisionReason {
     IncompatiblePolicy,
     UnsettledRoster,
     Timeout,
+    /// A fixed startup probability of zero.
+    ProbabilityZero,
+    /// The random source's draw fell inside the fixed startup probability.
+    WithinProbability,
+    /// The random source's draw fell outside the fixed startup probability.
+    OutsideProbability,
     InvalidConfiguration {
         message: String,
     },

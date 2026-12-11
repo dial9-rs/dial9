@@ -8,6 +8,7 @@ mod storage_shuttle_tests;
 
 use crate::backend::SamplingStore;
 use crate::object_key::hive_escape;
+pub(crate) use census::Cutoff;
 #[cfg(all(test, not(shuttle)))]
 pub(crate) use engine::{Clock, prepare_using};
 pub(crate) use engine::{DecisionReason, PreparedSampling, SamplingSession};
@@ -98,12 +99,7 @@ impl Config {
         if self.invocation_id.parse::<ulid::Ulid>().is_err() {
             return Err("process run identity must be a valid ULID".into());
         }
-        let mut names = std::collections::HashSet::new();
-        for (name, value) in &self.dimensions {
-            if name.trim().is_empty() || value.trim().is_empty() || !names.insert(name) {
-                return Err("dimensions must have unique, nonblank names and values".into());
-            }
-        }
+        validate_dimensions(&self.dimensions)?;
         if let StartupFailure::AssumePopulation { population: 0 } = self.if_failed {
             return Err("assumed population must be positive".into());
         }
@@ -127,12 +123,7 @@ impl Config {
         Ok(())
     }
     pub(crate) fn pool_path(&self) -> String {
-        let mut dimensions = self.dimensions.clone();
-        dimensions.sort();
-        dimensions
-            .into_iter()
-            .map(|(name, value)| format!("{}={}/", hive_escape(&name), hive_escape(&value)))
-            .collect()
+        pool_path(&self.dimensions)
     }
     pub(crate) fn pool_prefix(&self) -> String {
         format!("v3/pools/{}", self.pool_path())
@@ -156,4 +147,25 @@ impl Config {
     ) -> PreparedSampling {
         engine::prepare_using(self.clone(), store, timeout, Arc::new(engine::WallClock)).await
     }
+}
+
+/// Rejects blank or repeated dimension names and blank values.
+pub(crate) fn validate_dimensions(dimensions: &[(String, String)]) -> Result<(), String> {
+    let mut names = std::collections::HashSet::new();
+    for (name, value) in dimensions {
+        if name.trim().is_empty() || value.trim().is_empty() || !names.insert(name) {
+            return Err("dimensions must have unique, nonblank names and values".into());
+        }
+    }
+    Ok(())
+}
+
+/// Order-independent pool identity carried in `dial9.sampling.pool`.
+pub(crate) fn pool_path(dimensions: &[(String, String)]) -> String {
+    let mut dimensions = dimensions.to_vec();
+    dimensions.sort();
+    dimensions
+        .into_iter()
+        .map(|(name, value)| format!("{}={}/", hive_escape(&name), hive_escape(&value)))
+        .collect()
 }

@@ -4,7 +4,8 @@
 a set of dimensions like regions, instance types, etc. and set a target number of profiled hosts per dimension.
 
 A storage backend (by default, the same S3 bucket used for trace data) coordinates startup and probabilistically
-controls the number of hosts enabled for profiling.
+controls the number of hosts enabled for profiling. To profile a fixed fraction of hosts without storage, see
+"Fixed-probability sampling" below.
 
 When enabled, the trace files will include metadata to help "unsample" the profiling information so that
 an accurate whole-fleet profile can be created.
@@ -93,6 +94,64 @@ Storage is configured with [`S3SamplingStore::builder`], which reuses the upload
 [`S3Config`]: https://docs.rs/dial9-destinations-s3/latest/dial9_destinations_s3/struct.S3Config.html
 
 
+## Fixed-probability sampling
+
+When a fixed fraction of the fleet is enough, end the same builder with [`startup_probability`] and key the decision on a
+random source you provide, such as the instance id. No storage is involved, so there is no `with_storage`, timeout, or
+`if_failed`; the application receives the same [`SamplingStatus`], and `register_recorder` records an expansion weight of
+`1 / probability` in segment metadata.
+
+This example needs neither storage nor the `s3` feature.
+
+```rust
+use dial9::MemoryBuffer;
+use dial9_sampling::{Sampling, SamplingStatus};
+use std::{io, time::Duration};
+
+fn main() -> io::Result<()> {
+    Sampling::builder()
+        .add_dimension("service", "checkout")
+        // profile about 5% of instances; each records a weight of 20
+        .startup_probability(0.05)
+        .with_random_source(instance_id())
+        .start_application(|sampler| {
+            let SamplingStatus { enabled, .. } = sampler;
+            let recorder = if enabled {
+                dial9::recorder(MemoryBuffer::new(16 * 1024 * 1024)?).build()
+            } else {
+                dial9::recorder_disabled()
+            };
+
+            sampler.register_recorder(&recorder);
+            // Run main here, then drain the recorder.
+            recorder.graceful_shutdown(Duration::from_secs(5));
+            Ok(())
+        })
+}
+
+/// A stable id for the sampled unit, such as the EC2 instance id read from
+/// instance metadata.
+fn instance_id() -> String {
+    "i-0123456789abcdef0".into()
+}
+```
+
+- The decision hashes the source together with the dimensions (SHA-256), so it is stable across restarts, processes,
+  platforms, and Rust versions. Processes sharing a source and dimensions are selected together: add a distinguishing
+  dimension such as the service name for several services on one instance, and use a per-process source such as the
+  container or task id for several replicas of one service on one instance.
+- The source is hashed as given, including surrounding whitespace, so read it the same way everywhere.
+- Raising the probability only adds instances: every instance selected at a lower probability stays selected.
+- Probabilities below `2^-12` are rounded down to a multiple of `2^-64`, and the weight is the inverse of the rounded
+  probability.
+- Neither `0` (off) nor `1` (everyone) needs a source; dimensions are still validated. A probability outside `0..=1`,
+  NaN, a nonzero probability below `2^-64`, a blank source (empty, or only whitespace, control or zero-width
+  characters), or a blank or repeated dimension is invalid configuration: profiling is disabled and a warning is logged.
+
+[`startup_probability`]: https://docs.rs/dial9-sampling/latest/dial9_sampling/struct.SamplingBuilder.html#method.startup_probability
+[`SamplingStatus`]: https://docs.rs/dial9-sampling/latest/dial9_sampling/struct.SamplingStatus.html
+
+
 ## Implementation details
 
 Processes read a shared roster at startup and on a fixed schedule: once a minute while profiling, and once every five minutes otherwise. Processes fall into two classes:
@@ -108,3 +167,5 @@ One leader updates the roster using a bounded sample of the lowest random hashes
 
 `sampler.register_recorder(...)` enables an internal `Source` that reports the current sampling expansion weight. This
 will be persisted into segment metadata so that during analysis, you can properly unsample a given trace to find its true impact.
+Both admission paths write the same `dial9.sampling.pool` and `dial9.sampling.weight` keys; with a fixed probability the
+weight is `1 / probability` and, as on the coordinated path, becomes `0` when the invocation ends.
