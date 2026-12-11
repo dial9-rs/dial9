@@ -397,9 +397,11 @@ mod tests {
         unsafe { start(1_000_000, counting_handler) }.expect("start");
         register_thread().expect("should register thread");
 
-        // 200ms of CPU => expect ~200 effective samples at 1kHz (after
-        // accounting for timer overruns). Threshold kept low for CI runners
-        // where CPU contention can drop the observed count significantly.
+        // 200ms of thread CPU at 1kHz => ~200 effective samples (after
+        // accounting for timer overruns). The timer and the burn both count
+        // this thread's CPU time, so CPU contention stretches the burn in
+        // wall time without lowering the count. A bar of 150 leaves margin
+        // below ~200 and fails if more than a quarter of the samples are lost.
         burn_cpu(200_000_000);
 
         let count = SAMPLE_COUNT.load(Ordering::Relaxed);
@@ -410,8 +412,8 @@ mod tests {
         DISARM_REQUESTED.store(false, Ordering::Release);
 
         assert!(
-            count >= 50,
-            "expected >=50 effective samples from 200ms of CPU at 1kHz, got {count}"
+            count >= 150,
+            "expected >=150 effective samples from 200ms of CPU at 1kHz, got {count}"
         );
     }
 }
