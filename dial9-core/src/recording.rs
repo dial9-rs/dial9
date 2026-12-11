@@ -199,7 +199,7 @@ impl Recorder {
         }
     }
 
-    /// Disable recording.
+    /// Disable recording and profilers' sampling.
     pub fn disable(&self) {
         self.handle.disable();
     }

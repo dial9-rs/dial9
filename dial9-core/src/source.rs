@@ -98,35 +98,29 @@ pub trait Source: Any + Send {
     /// tracking the current thread.
     fn on_thread_stop(&mut self) {}
 
-    /// Called when recording turns on, before the first [`flush`](Self::flush)
-    /// that follows.
+    /// Called when recording turns back on after
+    /// [`on_recording_disabled`](Self::on_recording_disabled), before the next
+    /// [`flush`](Self::flush). Resume what that call stopped.
     ///
-    /// Sources that generate data on their own — an OS sampler, a timer, a
-    /// kernel ring buffer — must **start** that machinery here rather than at
-    /// construction, and stop it in
-    /// [`on_recording_disabled`](Self::on_recording_disabled). The flush loop
-    /// stops draining a paused recorder on its own, but nothing else tells a
-    /// source to stop producing, so a source that ignores these hooks keeps
-    /// burning CPU while recording is off.
-    ///
-    /// Called from the flush thread on the state transition, so it may run up
-    /// to one flush cycle after [`Recorder::enable`]. A source registered while
-    /// the other sources are recording is not called: it is built in the
-    /// recording state. One registered while they are paused gets
-    /// [`on_recording_disabled`](Self::on_recording_disabled) at registration,
-    /// then the next transition along with them.
-    ///
-    /// [`Recorder::enable`]: crate::recording::Recorder::enable
+    /// A source is assumed to be producing from construction, so this is not
+    /// called when a recorder starts recording: only to resume a source that
+    /// was paused. See [`on_recording_disabled`](Self::on_recording_disabled)
+    /// for when that happens.
     fn on_recording_enabled(&mut self) {}
 
-    /// Called when recording turns off. Stop any self-driven data generation
-    /// started in [`on_recording_enabled`](Self::on_recording_enabled); see
-    /// there for the full contract.
+    /// Called when recording turns off. Sources that generate data on their
+    /// own (an OS sampler, a timer, a kernel ring buffer) should stop it here
+    /// and resume it in [`on_recording_enabled`](Self::on_recording_enabled).
+    /// The flush loop stops draining a paused recorder on its own, but nothing
+    /// else tells a source to stop producing, so a source that ignores these
+    /// hooks keeps using CPU while recording is off.
     ///
-    /// Pending data need not be discarded — the next
-    /// [`on_recording_enabled`](Self::on_recording_enabled) may resume the same
-    /// machinery, and a final flush can still drain whatever was already
-    /// collected.
+    /// Called from the flush thread on the state transition, so it may run up
+    /// to one flush cycle after [`Recorder::disable`]. Also called on the
+    /// first flush cycle of a recorder built
+    /// [`paused`](crate::recorder::RecorderBuilder::paused), and at
+    /// registration for a source added while the other sources are paused;
+    /// that source then gets the next transition along with them.
     fn on_recording_disabled(&mut self) {}
 
     /// Append this source's segment-metadata entries to `out` **iff** they have

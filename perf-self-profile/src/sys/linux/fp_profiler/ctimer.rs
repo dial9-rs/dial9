@@ -19,8 +19,9 @@
 //! 2. Each thread calls `register_thread` from its own context to arm a per-thread
 //!    timer, and `unregister_thread` (same thread) to tear it down.
 //! 3. `disable` disarms every registered timer, so a paused process takes no
-//!    SIGPROF at all; `enable` re-arms them. Threads may still register while
-//!    paused: their timer is created disarmed and armed on `enable`.
+//!    SIGPROF at all; `enable` re-arms the timers registered in this session.
+//!    Threads may still register while paused: their timer stays disarmed until
+//!    `enable`.
 //! 4. Teardown: `disarm_all_timers` disarms timers globally (called automatically on
 //!    `CtimerSampler` drop). A subsequent `start` is required to sample again, and
 //!    each thread must call `register_thread` again, which re-arms the timer it kept.
@@ -29,7 +30,7 @@ use std::cell::Cell;
 use std::io;
 use std::mem;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -55,15 +56,30 @@ struct TimerId(libc::timer_t);
 // process until `timer_delete`.
 unsafe impl Send for TimerId {}
 
-/// Every registered thread's timer, so `disable`/`enable` can disarm and re-arm
-/// them all. Also serializes arming against `timer_delete` in
-/// `unregister_thread`, so no timer is armed after it is deleted. Never
-/// touched from the signal handler.
-static TIMERS: Mutex<Vec<TimerId>> = Mutex::new(Vec::new());
+/// Every registered thread's timer and the session it last registered in, so
+/// `disable` can disarm them all and `enable` re-arms only this session's: a
+/// thread that registered only in an earlier session samples again once it
+/// calls `register_thread`. Entries leave on `unregister_thread`, or when a
+/// toggle finds their thread has exited; a session ending deletes nothing, as a
+/// live thread still holds its timer id. Also serializes arming against
+/// `timer_delete` in `unregister_thread`, so no timer is armed after it is
+/// deleted. Never touched from the signal handler.
+static TIMERS: Mutex<Vec<Registered>> = Mutex::new(Vec::new());
 
-/// The registry is a plain list of ids, still consistent after a panic
+/// The current session, bumped by `start` and `disarm_all_timers`. Read and
+/// written under the `TIMERS` lock.
+static SESSION: AtomicU64 = AtomicU64::new(0);
+
+/// A registry entry: see [`TIMERS`].
+#[derive(Clone, Copy)]
+struct Registered {
+    id: TimerId,
+    session: u64,
+}
+
+/// The registry is a plain list of entries, still consistent after a panic
 /// elsewhere, so a poisoned lock is safe to keep using.
-fn timers() -> MutexGuard<'static, Vec<TimerId>> {
+fn timers() -> MutexGuard<'static, Vec<Registered>> {
     TIMERS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -76,6 +92,43 @@ fn set_timer(t: TimerId, spec: &libc::itimerspec) -> io::Result<()> {
     }
     Ok(())
 }
+/// Set every timer in `timers` that `include` selects to `spec`. A timer whose
+/// thread exited without `unregister_thread` fails with `ESRCH` and can never
+/// fire again, so it is deleted and dropped from the registry instead of
+/// failing on every toggle.
+fn set_timers(
+    timers: &mut Vec<Registered>,
+    include: impl Fn(&Registered) -> bool,
+    spec: &libc::itimerspec,
+    action: &str,
+) {
+    timers.retain(|entry| {
+        if !include(entry) {
+            return true;
+        }
+        match set_timer(entry.id, spec) {
+            Ok(()) => true,
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => {
+                // SAFETY: `entry.id` is a live timer id from the registry, and
+                // its thread has exited, so nothing else uses it.
+                if unsafe { timer_delete(entry.id.0) } != 0 {
+                    let err = io::Error::last_os_error();
+                    rate_limited!(Duration::from_secs(60), {
+                        tracing::warn!("ctimer: deleting an exited thread's timer failed: {err}");
+                    });
+                }
+                false
+            }
+            Err(e) => {
+                rate_limited!(Duration::from_secs(60), {
+                    tracing::warn!("ctimer: {action} a timer failed: {e}");
+                });
+                true
+            }
+        }
+    });
+}
+
 /// One-way flag to tell the signal handler to self-disarm each thread's timer.
 static DISARM_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -118,6 +171,11 @@ pub unsafe fn start(
         return Err(io::Error::last_os_error());
     }
 
+    // A new session: threads from an earlier one must register again.
+    {
+        let _timers = timers();
+        SESSION.fetch_add(1, Ordering::Relaxed);
+    }
     INTERVAL_NS.store(interval_ns, Ordering::Release);
     DISARM_REQUESTED.store(false, Ordering::Release);
     PAUSED.store(false, Ordering::Release);
@@ -128,36 +186,34 @@ pub unsafe fn start(
 /// Pause sampling process-wide: disarm every registered timer, so no thread
 /// takes SIGPROF until `enable`. Idempotent.
 pub fn disable() {
-    let timers = timers();
+    let mut timers = timers();
     PAUSED.store(true, Ordering::Release);
     // SAFETY: a zero-filled `itimerspec` disarms (all-zero interval and value).
     let zero: libc::itimerspec = unsafe { mem::zeroed() };
-    for &t in timers.iter() {
-        if let Err(e) = set_timer(t, &zero) {
-            rate_limited!(Duration::from_secs(60), {
-                tracing::warn!("ctimer: disarming a timer on pause failed: {e}");
-            });
-        }
-    }
+    set_timers(&mut timers, |_| true, &zero, "disarming on pause");
 }
 
-/// Resume sampling after `disable`: re-arm every registered timer. Idempotent.
+/// Resume sampling after `disable`: re-arm every timer registered in this
+/// session. Idempotent.
 pub fn enable() {
-    let timers = timers();
+    let mut timers = timers();
     PAUSED.store(false, Ordering::Release);
     let spec = interval_spec(INTERVAL_NS.load(Ordering::Acquire));
-    for &t in timers.iter() {
-        if let Err(e) = set_timer(t, &spec) {
-            rate_limited!(Duration::from_secs(60), {
-                tracing::warn!("ctimer: re-arming a timer on resume failed: {e}");
-            });
-        }
-    }
+    let session = SESSION.load(Ordering::Relaxed);
+    set_timers(
+        &mut timers,
+        |entry| entry.session == session,
+        &spec,
+        "re-arming on resume",
+    );
 }
 
-/// Requests that all timers are disarmed.
-/// A subsequent `start` is required to sample again.
+/// Requests that all timers are disarmed, and ends the session, so `enable`
+/// re-arms only threads that register in a later one. A subsequent `start` is
+/// required to sample again.
 pub fn disarm_all_timers() {
+    let _timers = timers();
+    SESSION.fetch_add(1, Ordering::Relaxed);
     DISARM_REQUESTED.store(true, Ordering::Release);
     RUNNING.store(false, Ordering::Release);
 }
@@ -236,7 +292,8 @@ unsafe fn ensure_armed(timerid: libc::timer_t, interval_ns: i64) -> io::Result<(
 ///
 /// A thread that kept its timer from an earlier session gets it re-armed: that
 /// session's teardown lets the SIGPROF handler disarm it, and the session may
-/// have used another interval.
+/// have used another interval. While paused, the timer is left disarmed for
+/// `enable` to arm.
 pub fn register_thread() -> Result<(), io::Error> {
     if !RUNNING.load(Ordering::Acquire) {
         return Err(io::Error::other("ctimer is not running (call start first)"));
@@ -244,12 +301,22 @@ pub fn register_thread() -> Result<(), io::Error> {
     let interval = INTERVAL_NS.load(Ordering::Acquire);
 
     if let Some(timerid) = THREAD_TIMER.with(|c| c.get()) {
-        // Under the registry lock, like a new timer below. While paused,
-        // `disable` has disarmed this timer (it stays registered until
-        // `unregister_thread`) and `enable` re-arms it, so leave it alone.
-        let _timers = timers();
+        // Under the registry lock, like a new timer below. A timer kept from
+        // an earlier session joins this one. While paused it stays disarmed,
+        // even if the earlier session left it armed, and `enable` arms it.
+        let mut timers = timers();
+        let session = SESSION.load(Ordering::Relaxed);
+        match timers.iter_mut().find(|entry| entry.id == TimerId(timerid)) {
+            Some(entry) => entry.session = session,
+            None => timers.push(Registered {
+                id: TimerId(timerid),
+                session,
+            }),
+        }
         if PAUSED.load(Ordering::Acquire) {
-            return Ok(());
+            // SAFETY: a zero-filled `itimerspec` disarms (all-zero interval and value).
+            let zero: libc::itimerspec = unsafe { mem::zeroed() };
+            return set_timer(TimerId(timerid), &zero);
         }
         // SAFETY: `THREAD_TIMER` holds the timer this thread created; only
         // `unregister_thread` deletes it, and it clears the slot first.
@@ -296,7 +363,10 @@ pub fn register_thread() -> Result<(), io::Error> {
         }
         return Err(err);
     }
-    timers.push(TimerId(timerid));
+    timers.push(Registered {
+        id: TimerId(timerid),
+        session: SESSION.load(Ordering::Relaxed),
+    });
     drop(timers);
 
     THREAD_TIMER.with(|c| c.set(Some(timerid)));
@@ -311,7 +381,7 @@ pub fn unregister_thread() {
             // Leave the registry before `timer_delete`, under its lock, so
             // `enable` can never arm a deleted id.
             let mut timers = timers();
-            timers.retain(|&id| id != TimerId(t));
+            timers.retain(|entry| entry.id != TimerId(t));
             // SAFETY: zero-filled `libc::itimerspec` disarms the timer (all-zero interval and value).
             let zero: libc::itimerspec = unsafe { mem::zeroed() };
             // Best-effort disarm before delete.
@@ -497,7 +567,7 @@ mod tests {
     /// samples for good) and stay disarmed until `enable`.
     #[test]
     fn pause_disarms_timers_and_still_lets_threads_register() {
-        let _g = TEST_LOCK.lock().unwrap();
+        let _g = ctimer_state_lock();
         unsafe { start(1_000_000, counting_handler) }.expect("start");
         register_thread().expect("register main test thread");
 
@@ -529,5 +599,145 @@ mod tests {
         registered_while_paused.expect("registering while paused must succeed");
         assert_eq!(while_paused, 0, "no SIGPROF may be delivered while paused");
         assert!(after_resume > 0, "enable must re-arm the timers");
+    }
+
+    /// SIGPROF deliveries to the thread whose tid is `WATCHED_TID`, so a test
+    /// can count one thread's samples.
+    static WATCHED_TID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    static WATCHED_HITS: AtomicU64 = AtomicU64::new(0);
+
+    /// Counts deliveries to the watched thread, then does what
+    /// `sigprof_handler` does on teardown: once `disarm_all_timers` has run,
+    /// the next SIGPROF on a thread disarms that thread's timer.
+    extern "C" fn watching_self_disarming_handler(
+        _: libc::c_int,
+        _: *mut libc::siginfo_t,
+        _: *mut libc::c_void,
+    ) {
+        if gettid() == WATCHED_TID.load(Ordering::Relaxed) {
+            WATCHED_HITS.fetch_add(1, Ordering::Relaxed);
+        }
+        if !is_running()
+            && is_disarm_requested()
+            && let Some(t) = current_thread_timer_id()
+        {
+            // SAFETY: this thread's own live timer; a zero spec disarms it.
+            unsafe {
+                let zero: libc::itimerspec = mem::zeroed();
+                timer_settime(t, 0, &zero, ptr::null_mut());
+            }
+        }
+    }
+
+    /// A session ends with `disarm_all_timers`, and per the module docs
+    /// (Lifecycle, step 4) a thread samples in a later session only once it
+    /// calls `register_thread` again. A thread that registered in session A
+    /// and never in session B must stay silent through a pause and resume in
+    /// session B: `enable` must not re-arm a timer that only an earlier
+    /// session registered.
+    #[test]
+    fn enable_does_not_rearm_a_thread_registered_only_in_an_earlier_session() {
+        use std::sync::mpsc;
+        let guard = ctimer_state_lock();
+        let (go, wait_go) = mpsc::channel::<()>();
+        let (report, reports) = mpsc::channel::<(Option<i64>, u64)>();
+
+        // Session A: thread T registers, as a worker of A's runtime would.
+        unsafe { start(1_000_000, watching_self_disarming_handler) }.expect("start session A");
+        let t = std::thread::spawn(move || {
+            WATCHED_TID.store(gettid(), Ordering::Relaxed);
+            register_thread().expect("register in session A");
+            let timer = current_thread_timer_id().expect("registered");
+            report.send((armed_interval_ns(timer), 0)).unwrap();
+
+            // After session A's teardown, run until the handler disarms T.
+            wait_go.recv().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while armed_interval_ns(timer).is_some() && std::time::Instant::now() < deadline {
+                burn_cpu(2_000_000);
+            }
+            report.send((armed_interval_ns(timer), 0)).unwrap();
+
+            // Session B has started, paused and resumed; T never registered in it.
+            wait_go.recv().unwrap();
+            burn_cpu(100_000_000);
+            let hits = WATCHED_HITS.load(Ordering::Relaxed);
+            report.send((armed_interval_ns(timer), hits)).unwrap();
+
+            wait_go.recv().unwrap();
+            unregister_thread();
+        });
+
+        let (in_session_a, _) = reports.recv().expect("session A report");
+
+        // Session A teardown, as `CtimerSampler::drop` does.
+        disarm_all_timers();
+        go.send(()).unwrap();
+        let (after_teardown, _) = reports.recv().expect("teardown report");
+
+        // Session B: a new sampler starts; a recording pause and resume
+        // reach ctimer as `disable` then `enable`.
+        unsafe { start(1_000_000, watching_self_disarming_handler) }.expect("start session B");
+        disable();
+        enable();
+        WATCHED_HITS.store(0, Ordering::Relaxed);
+        go.send(()).unwrap();
+        let (in_session_b, hits_in_session_b) = reports.recv().expect("session B report");
+
+        go.send(()).unwrap();
+        t.join().expect("thread T");
+        RUNNING.store(false, Ordering::Release);
+        DISARM_REQUESTED.store(false, Ordering::Release);
+        // Release before asserting, so a failure here does not poison the lock
+        // for the other tests.
+        drop(guard);
+
+        assert_eq!(
+            in_session_a,
+            Some(1_000_000),
+            "precondition: T armed in session A"
+        );
+        assert_eq!(
+            after_teardown, None,
+            "precondition: teardown disarmed T's timer"
+        );
+        assert_eq!(
+            (in_session_b, hits_in_session_b),
+            (None, 0),
+            "session B's enable re-armed a thread that registered only in session A \
+             (timer interval ns, SIGPROFs delivered to it over 100ms of its CPU)"
+        );
+    }
+
+    /// A thread that exits without `unregister_thread` must not stay in the
+    /// registry: each later `disable`/`enable` would fail on its timer
+    /// (ESRCH, logged as a warning) and the registry would only grow.
+    #[test]
+    fn toggling_forgets_a_thread_that_exited_without_unregistering() {
+        let guard = ctimer_state_lock();
+        unsafe { start(1_000_000, counting_handler) }.expect("start");
+        let dead = std::thread::spawn(|| {
+            register_thread().expect("register");
+            current_thread_timer_id().expect("registered") as usize
+        })
+        .join()
+        .expect("short-lived thread");
+
+        disable();
+        enable();
+        let still_registered = timers()
+            .iter()
+            .any(|entry| entry.id == TimerId(dead as libc::timer_t));
+
+        RUNNING.store(false, Ordering::Release);
+        DISARM_REQUESTED.store(false, Ordering::Release);
+        // Release before asserting, so a failure here does not poison the lock
+        // for the other tests.
+        drop(guard);
+
+        assert!(
+            !still_registered,
+            "a thread that exited without unregistering is still in TIMERS after disable/enable"
+        );
     }
 }

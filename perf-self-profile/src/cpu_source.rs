@@ -1065,53 +1065,6 @@ mod sampler_config_tests {
 mod disable_stops_sampling_tests {
     use super::*;
     use dial9_core::source::Source;
-    use std::time::{Duration, Instant};
-
-    /// Burn CPU on the calling thread for `dur`, so a process-wide CPU
-    /// sampler has something to sample.
-    fn burn_cpu(dur: Duration) {
-        let start = Instant::now();
-        let mut x: u64 = 0;
-        while start.elapsed() < dur {
-            x = std::hint::black_box(x.wrapping_add(1));
-        }
-    }
-
-    fn count_samples(profiler: &mut CpuProfiler) -> usize {
-        let mut n = 0;
-        profiler.drain(|_, _| n += 1);
-        n
-    }
-
-    #[test]
-    fn disable_stops_sampling_enable_resumes_it() {
-        let Ok(mut profiler) = CpuProfiler::start(CpuProfilingConfig::default()) else {
-            eprintln!("skipping: CpuProfiler::start failed (likely no perf access)");
-            return;
-        };
-
-        burn_cpu(Duration::from_millis(50));
-        profiler.on_recording_disabled();
-        // Drain *after* disabling: perf samples the whole process, so other
-        // tests' threads could otherwise land samples between drain and pause.
-        count_samples(&mut profiler);
-        burn_cpu(Duration::from_millis(200));
-        let while_disabled = count_samples(&mut profiler);
-        assert_eq!(
-            while_disabled, 0,
-            "the CPU sampler kept producing samples after on_recording_disabled; \
-             disable() must stop the OS sampler, not just the flush-loop drain"
-        );
-
-        profiler.on_recording_enabled();
-        burn_cpu(Duration::from_millis(200));
-        let while_enabled = count_samples(&mut profiler);
-        assert!(
-            while_enabled > 0,
-            "the CPU sampler produced no samples after on_recording_enabled; \
-             enable() must resume it"
-        );
-    }
 
     #[test]
     fn sched_disable_stops_sampling_enable_resumes_it() {

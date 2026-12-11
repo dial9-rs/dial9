@@ -207,14 +207,14 @@ impl Dial9Handle {
             .flatten()
     }
 
-    /// Enable telemetry recording. No-op on a disabled handle.
+    /// Enable telemetry recording and profiler sampling. No-op on a disabled handle.
     pub fn enable(&self) {
         if let Some(inner) = &self.inner {
             inner.shared.enable();
         }
     }
 
-    /// Disable telemetry recording. No-op on a disabled handle.
+    /// Disable telemetry recording and profiler sampling. No-op on a disabled handle.
     pub fn disable(&self) {
         if let Some(inner) = &self.inner {
             inner.shared.disable();

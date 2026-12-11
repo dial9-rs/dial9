@@ -397,8 +397,8 @@ impl<M: BufferMode> RecorderBuilder<M> {
     /// `SharedState::flush_sources` and drains the collector itself.
     ///
     /// Use this instead of [`paused`](Self::paused) for that: a paused
-    /// recorder now stops its sources' sampling (CPU sampler, memory
-    /// profiler), so a hand-driven drain of one would find nothing.
+    /// recorder stops its sources' sampling (CPU and scheduler samplers,
+    /// memory profiler), so a hand-driven drain of one would find nothing.
     #[cfg(feature = "test-util")]
     pub fn manual_flush(mut self) -> Self {
         self.manual_flush = true;
