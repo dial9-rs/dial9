@@ -1,6 +1,6 @@
 [package]
 name = "dial9-sampling"
-version = "0.5.8"
+version = "0.5.9"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -31,7 +31,10 @@ aws-sdk-s3 = { workspace = true, optional = true, features = ["behavior-version-
 aws-config = { version = "1", optional = true, features = ["behavior-version-latest"] }
 
 [dev-dependencies]
-dial9 = { path = "../dial9", default-features = false, features = ["tokio"] }
+# Enables `s3` for tests, so the README example compiles as a doctest with no
+# hidden lines. Path-only, so Cargo omits it from the published manifest.
+dial9-sampling = { path = ".", features = ["s3"] }
+dial9 = { path = "../dial9", default-features = false, features = ["tokio", "worker-s3"] }
 dial9-tokio-telemetry = { workspace = true, features = ["_shuttle"] }
 aws-config = { version = "1", features = ["behavior-version-latest"] }
 aws-smithy-runtime-api = { version = "1", features = ["client"] }
