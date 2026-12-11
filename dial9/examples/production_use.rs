@@ -15,10 +15,26 @@
 //!   [`Dial9TokioHandle::current()`](dial9::Dial9TokioHandle::current) returns an inert
 //!   handle, and `handle.spawn` falls through to `tokio::spawn`, so application code does not need branches.
 //! - Alternatively, you can install dial9 but leave recording disabled at runtime via the handle's
-//!   [`disable()`](dial9::Dial9Handle::disable). The runtime hooks are installed
-//!   but all event writes are no-ops behind a relaxed atomic read. This has slightly more overhead than
-//!   a disabled recorder but lets a background task flip
-//!   recording on from dynamic configuration later. It is a larger surface area of code, so it is higher risk.
+//!   [`disable()`](dial9::Dial9Handle::disable). This lets a background task flip
+//!   recording on and off from dynamic configuration later. It is a larger surface area of code, so it is higher risk.
+//!   While disabled:
+//!   - Tokio event writes are no-ops behind a relaxed atomic read; the runtime hooks stay installed.
+//!   - CPU and scheduler profiling stop sampling: perf events are disabled and ctimer timers are
+//!     disarmed, so the kernel takes no samples. This is applied by the flush thread within one
+//!     flush cycle (a few milliseconds) of `disable()`, and resumed the same way on `enable()`.
+//!   - Memory profiling stops sampling: allocations check one atomic and go straight to the inner
+//!     allocator. Frees and reallocs of allocations sampled before the pause are still tracked when
+//!     liveset tracking is on.
+//!   - Nothing is written to the trace while disabled. Data already buffered when recording paused
+//!     is kept and written after `enable()`, with its original timestamps: CPU and scheduler
+//!     samples taken in the flush cycle before the pause took effect, and the frees tracked above.
+//!
+//!   What remains is a small fixed cost: the per-poll hook dispatch, one atomic check per
+//!   allocation, the perf ring buffers staying mapped (512 KB each by default: one per CPU for
+//!   CPU profiling, one per tracked thread for scheduler events; see `ring_buffer_size`), and
+//!   the flush thread waking every 5 ms. Building with
+//!   [`recorder_disabled`](dial9::recorder_disabled) avoids all of it, but recording can then
+//!   only be turned on by restarting the process.
 //!
 //! > Note! dial9 must be created _before_ your async runtime. dial9 relies on installing itself into the runtime
 //! > telemetry hooks to produce Tokio events.

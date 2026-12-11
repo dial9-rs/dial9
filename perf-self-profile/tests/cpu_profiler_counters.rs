@@ -56,11 +56,11 @@ fn count_samples(batches: &[Vec<u8>], source: u8) -> u64 {
 /// so this runs where perf is blocked.
 #[test]
 fn ctimer_reports_its_backend_and_counts_drained_samples() {
-    // Paused so the flush thread doesn't drain: the test drains, so it sees
+    // Manual flush so the flush thread doesn't drain: the test drains, so it sees
     // every sample it counts.
     let rec = recorder(MemoryBuffer::new(16 << 20).expect("writer"))
         .with_cpu_profiling(CpuProfilingConfig::with_ctimer_backend())
-        .paused()
+        .manual_flush()
         .build();
     let handle = rec.handle().clone();
     let shared = rec.shared().expect("live recorder").clone();
@@ -103,11 +103,11 @@ fn ctimer_reports_its_backend_and_counts_drained_samples() {
 /// perf tests.
 #[test]
 fn sched_profiler_counts_drained_samples() {
-    // Paused so the flush thread doesn't drain: the test drains, so it sees
+    // Manual flush so the flush thread doesn't drain: the test drains, so it sees
     // every sample it counts.
     let rec = recorder(MemoryBuffer::new(16 << 20).expect("writer"))
         .with_sched_events(SchedEventConfig::default())
-        .paused()
+        .manual_flush()
         .build();
     let handle = rec.handle().clone();
     let shared = rec.shared().expect("live recorder").clone();

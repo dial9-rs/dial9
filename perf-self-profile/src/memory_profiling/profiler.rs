@@ -23,13 +23,8 @@ pub(crate) type Liveset =
 /// because any thread's allocator hook may be reading this.
 pub(crate) struct MemoryProfilerInner {
     pub(crate) unwinder: Unwinder,
-    /// Held to prevent `SharedState` from being dropped while the
-    /// profiler is active. Never read after construction; the value
-    /// matters, not its accesses.
-    #[expect(
-        dead_code,
-        reason = "lifetime hold for SharedState; the field's existence is the contract"
-    )]
+    /// Keeps `SharedState` alive while the profiler is active, and gates
+    /// sampling: see [`is_sampling`](Self::is_sampling).
     pub(crate) handle: Dial9Handle,
     pub(crate) rings: Arc<RingBuffers>,
     pub(crate) sample_rate_bytes: u64,
@@ -62,6 +57,16 @@ pub(crate) struct MemoryProfilerInner {
     /// `docs/design/memory-profiling.md` §7.
     pub(crate) liveset: Option<Arc<Liveset>>,
     pub(crate) rng_seed: Option<u64>,
+}
+
+impl MemoryProfilerInner {
+    /// Whether new allocations should be sampled: recording is on. False
+    /// while paused, after a permanent failure, and after shutdown, so none of
+    /// those pay for the sampling countdown or stack walks.
+    #[inline]
+    pub(crate) fn is_sampling(&self) -> bool {
+        self.handle.is_enabled()
+    }
 }
 
 /// Process-global handle to the installed memory profiler.

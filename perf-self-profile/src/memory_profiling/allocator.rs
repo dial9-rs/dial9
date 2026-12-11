@@ -42,12 +42,15 @@ use std::alloc::{GlobalAlloc, Layout};
 /// # Cost
 ///
 /// Until [`MemoryProfiler::install()`](super::MemoryProfiler::install) has
-/// been called, this checks the profiler state and forwards directly to the
-/// inner allocator. The profiling path's stack frame stays in a separate
-/// function. After install, allocations check a per-thread sampling counter;
+/// been called, and whenever recording is off (paused, failed or shut down),
+/// `alloc` and `alloc_zeroed` check the profiler state and forward directly to
+/// the inner allocator. The profiling path's stack frame stays in a separate
+/// function. While recording, allocations check a per-thread sampling counter;
 /// stack capture and event emission run separately only when a sample fires.
-/// Liveset tracking adds a lookup on each free. Costs depend on the allocator,
-/// allocation sizes, and configured sampling interval.
+/// Liveset tracking adds a lookup on each free and realloc, recording or not,
+/// so an allocation sampled before a pause is still accounted when freed.
+/// Costs depend on the allocator, allocation sizes, and configured sampling
+/// interval.
 #[derive(Debug)]
 pub struct Dial9Allocator<A = std::alloc::System>(A);
 
@@ -193,10 +196,10 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Dial9Allocator<A> {
         match ACTIVE.get() {
             // SAFETY: GlobalAlloc::alloc's caller supplies a nonzero-sized
             // layout, which is passed unchanged to the helper.
-            Some(inner) => unsafe { self.alloc_profiled(inner, layout) },
+            Some(inner) if inner.is_sampling() => unsafe { self.alloc_profiled(inner, layout) },
             // SAFETY: the caller supplies a nonzero-sized layout, which is
             // passed unchanged to the inner GlobalAlloc::alloc.
-            None => unsafe { self.0.alloc(layout) },
+            None | Some(_) => unsafe { self.0.alloc(layout) },
         }
     }
 
@@ -233,10 +236,12 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Dial9Allocator<A> {
         match ACTIVE.get() {
             // SAFETY: GlobalAlloc::alloc_zeroed's caller supplies a nonzero-sized
             // layout, which is passed unchanged to the helper.
-            Some(inner) => unsafe { self.alloc_zeroed_profiled(inner, layout) },
+            Some(inner) if inner.is_sampling() => unsafe {
+                self.alloc_zeroed_profiled(inner, layout)
+            },
             // SAFETY: the caller supplies a nonzero-sized layout, which is
             // passed unchanged to the inner GlobalAlloc::alloc_zeroed.
-            None => unsafe { self.0.alloc_zeroed(layout) },
+            None | Some(_) => unsafe { self.0.alloc_zeroed(layout) },
         }
     }
 }

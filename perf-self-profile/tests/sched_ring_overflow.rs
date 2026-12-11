@@ -80,11 +80,11 @@ fn overflowing_ring_reports_lost_samples() {
             Err(e) => panic!("failed to create sched profiler: {e}"),
         };
 
-    // Paused so the flush thread does not drain the ring; this test drives
-    // `flush_sources` by hand.
+    // Manual flush so the flush thread does not drain the ring; this test
+    // drives `flush_sources` by hand.
     let rec = recorder(MemoryBuffer::new(1 << 20).expect("writer"))
         .source(sched)
-        .paused()
+        .manual_flush()
         .build();
     let handle = rec.handle().clone();
     let shared = rec.shared().expect("enabled recorder").clone();

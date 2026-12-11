@@ -133,10 +133,20 @@ pub(crate) fn run_flush_loop<M: BufferMode>(
             Err(crate::primitives::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
 
+        // Test-only (`test-util`): a recorder built with
+        // `RecorderBuilder::manual_flush` has its flush cycle driven by hand.
+        // Always false in production builds.
+        if !exit && shared.is_manual_flush() {
+            continue;
+        }
+
+        // Start or stop the sources' own data generation on each transition.
+        let recording = shared.sync_sources_recording();
+
         // When disabled, skip all recording work (queue sampling, metadata
         // merging, drain coordination, flush). The loop still wakes every
         // 5ms to check for control commands and the exit signal.
-        if !exit && !shared.is_enabled() {
+        if !exit && !recording {
             continue;
         }
 

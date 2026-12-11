@@ -2,7 +2,7 @@ use crate::collector::CentralCollector;
 use crate::encoder;
 use crate::encoder::TlBufferHandle;
 use crate::metrics::TlDrainStats;
-use crate::primitives::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use crate::primitives::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use crate::primitives::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -35,9 +35,18 @@ struct SharedState {
     tl_buffers: Mutex<Vec<TlBufferHandle>>,
     /// Data sources (CPU profiler, sched profiler, etc.) that the flush thread drains.
     pub(crate) sources: Mutex<Vec<Box<dyn crate::source::Source>>>,
+    /// Whether the registered sources were last told recording is on. Written
+    /// only by [`sync_sources_recording`](Self::sync_sources_recording), under
+    /// the `sources` lock and after the hooks ran; a source registered later
+    /// starts in this state, so the next transition reaches it too.
+    sources_recording: AtomicBool,
     /// What the handle reads about the pipeline, fixed at build.
     #[cfg(feature = "pipeline")]
     pipeline: crate::worker::state::PipelineShared,
+    /// Test-only: the test drives the flush cycle itself. See
+    /// [`RecorderBuilder::manual_flush`](crate::recorder::RecorderBuilder::manual_flush).
+    #[cfg(feature = "test-util")]
+    pub(crate) manual_flush: bool,
 }
 }
 
@@ -60,17 +69,58 @@ impl SharedState {
                 drain_epoch: AtomicU64::new(0),
                 tl_buffers: Mutex::new(Vec::new()),
                 sources: Mutex::new(Vec::new()),
+                sources_recording: AtomicBool::new(true),
                 #[cfg(feature = "pipeline")]
                 pipeline: crate::worker::state::PipelineShared::default(),
+                #[cfg(feature = "test-util")]
+                manual_flush: false,
             }
+        }
+    }
+
+    /// Whether a test owns the flush cycle, so the flush thread must leave the
+    /// sources and the collector alone until shutdown. Always `false` outside
+    /// the `test-util` feature.
+    #[inline]
+    pub(crate) fn is_manual_flush(&self) -> bool {
+        #[cfg(feature = "test-util")]
+        {
+            self.manual_flush
+        }
+        #[cfg(not(feature = "test-util"))]
+        {
+            false
         }
     }
 
     crate::test_util_pub! {
         /// Register a data source to be drained by the flush thread each cycle.
         fn push_source(&self, source: Box<dyn crate::source::Source>) {
-            self.sources.lock().unwrap().push(source);
+            let mut sources = self.sources.lock().unwrap();
+            self.register_source(&mut sources, source);
         }
+    }
+
+    /// Add `source` to `sources`, which must be the locked `self.sources`.
+    ///
+    /// Sources are built live, so one registered while the others are paused
+    /// is paused too. It must match what the others were last *told*, not
+    /// [`is_enabled`](Self::is_enabled): the flush thread only notifies on a
+    /// change of that, so pausing on `is_enabled` alone would strand a source
+    /// paused when `disable` then `enable` both land within one flush cycle.
+    pub(crate) fn register_source(
+        &self,
+        sources: &mut Vec<Box<dyn crate::source::Source>>,
+        mut source: Box<dyn crate::source::Source>,
+    ) {
+        if !self.sources_recording.load(Ordering::Relaxed) {
+            crate::source::catch_source_panic(
+                source.as_mut(),
+                crate::source::SourceCall::RecordingToggle(false),
+                |source| source.on_recording_disabled(),
+            );
+        }
+        sources.push(source);
     }
 
     crate::test_util_pub! {
@@ -169,6 +219,7 @@ impl SharedState {
     /// which builds the event inside the check. Use `is_enabled()` for
     /// control-flow decisions that don't record, such as whether to wrap a
     /// waker in wake-tracking polls.
+    #[inline]
     pub(crate) fn is_enabled(&self) -> bool {
         self.state.load(Ordering::Relaxed) == State::Enabled as u8
     }
@@ -295,6 +346,64 @@ impl SharedState {
     }
 
     crate::test_util_pub! {
+        /// Bring the sources in line with [`is_enabled`](Self::is_enabled):
+        /// when it differs from what they were last told, tell every source
+        /// that recording turned on or off, so self-driven sources (OS
+        /// samplers, timers) start or stop producing rather than only stop
+        /// being drained. Returns the recording state it synced to.
+        ///
+        /// Called from the flush thread every cycle; a no-op without taking
+        /// the lock unless the state changed. Panics are caught per source so
+        /// one broken source can't skip its siblings' turn or poison the flush
+        /// thread.
+        fn sync_sources_recording(&self) -> bool {
+            let recording = self.is_enabled();
+            // Unlocked fast path; rechecked under the lock below.
+            if recording == self.sources_recording.load(Ordering::Relaxed) {
+                return recording;
+            }
+            let Ok(mut sources) = self.sources.lock() else {
+                crate::rate_limit::rate_limited!(Duration::from_secs(60), {
+                    tracing::warn!(
+                        recording_enabled = recording,
+                        "sources lock poisoned, sources not told about the recording transition"
+                    );
+                });
+                return recording;
+            };
+            if recording == self.sources_recording.load(Ordering::Relaxed) {
+                return recording;
+            }
+            for source in sources.iter_mut() {
+                crate::source::catch_source_panic(
+                    source.as_mut(),
+                    crate::source::SourceCall::RecordingToggle(recording),
+                    |source| {
+                        if recording {
+                            source.on_recording_enabled();
+                        } else {
+                            source.on_recording_disabled();
+                        }
+                    },
+                );
+            }
+            // Release after the hooks ran: a reader that sees the new value
+            // knows every source has been told.
+            self.sources_recording.store(recording, Ordering::Release);
+            recording
+        }
+    }
+
+    crate::test_util_pub! {
+        /// Whether the registered sources were last told recording is on.
+        /// Lags [`is_enabled`](Self::is_enabled) by up to one flush cycle; once
+        /// it matches, every source has run its transition hook.
+        fn sources_recording(&self) -> bool {
+            self.sources_recording.load(Ordering::Acquire)
+        }
+    }
+
+    crate::test_util_pub! {
         /// Build a [`FlushContext`] for this state.
         ///
         /// Used by `flush_sources` and by tests that construct a ctx directly.
@@ -332,6 +441,9 @@ impl EventBuffer<'_> {
 mod tests {
     use super::*;
     use crate::primitives::sync::atomic::AtomicBool;
+    use crate::handle::Dial9Handle;
+    use crate::primitives::sync::mpsc::sync_channel;
+    use crate::source::{FlushContext, Source};
 
     fn sample_event() -> crate::format::ClockSyncEvent {
         crate::format::ClockSyncEvent {
@@ -550,6 +662,78 @@ mod tests {
         }
     }
 
+    /// Tracks whether its self-driven sampling would be running: on at
+    /// construction, like a real OS sampler, then flipped by the hooks.
+    struct LiveFlagSource {
+        live: Arc<AtomicBool>,
+    }
+    impl LiveFlagSource {
+        fn new() -> (Self, Arc<AtomicBool>) {
+            let live = Arc::new(AtomicBool::new(true));
+            (Self { live: live.clone() }, live)
+        }
+    }
+    impl Source for LiveFlagSource {
+        fn flush(&mut self, _ctx: &FlushContext<'_>) {}
+        fn on_recording_enabled(&mut self) {
+            self.live.store(true, Ordering::SeqCst);
+        }
+        fn on_recording_disabled(&mut self) {
+            self.live.store(false, Ordering::SeqCst);
+        }
+        fn name(&self) -> &'static str {
+            "live_flag"
+        }
+    }
+
+    /// A handle on `shared` with no flush thread behind it; the test drives
+    /// [`SharedState::sync_sources_recording`] in its place.
+    fn handle_on(shared: &Arc<SharedState>) -> Dial9Handle {
+        let (control_tx, _control_rx) = sync_channel(1);
+        Dial9Handle::enabled(shared.clone(), control_tx)
+    }
+
+    #[test]
+    fn source_registered_between_unsynced_disable_and_enable_keeps_sampling() {
+        let shared = Arc::new(enabled_shared_state());
+        assert!(shared.sync_sources_recording());
+        let handle = handle_on(&shared);
+
+        handle.disable();
+        let (source, live) = LiveFlagSource::new();
+        handle.with_source_or_insert(|| source, |_| ());
+        handle.enable();
+        assert!(shared.sync_sources_recording());
+
+        assert!(
+            live.load(Ordering::SeqCst),
+            "a source registered across an unsynced pause must not stay paused"
+        );
+    }
+
+    /// A source registered after the flush thread synced a pause starts
+    /// paused, and resumes with the others on the next enable.
+    #[test]
+    fn source_registered_during_synced_pause_starts_paused_then_resumes() {
+        let shared = Arc::new(enabled_shared_state());
+        let handle = handle_on(&shared);
+
+        handle.disable();
+        assert!(!shared.sync_sources_recording());
+        assert!(!shared.sources_recording());
+        let (source, live) = LiveFlagSource::new();
+        handle.with_source_or_insert(|| source, |_| ());
+        assert!(
+            !live.load(Ordering::SeqCst),
+            "registered during a pause, nothing drains it, so it must not sample"
+        );
+
+        handle.enable();
+        assert!(shared.sync_sources_recording());
+        assert!(shared.sources_recording());
+        assert!(live.load(Ordering::SeqCst), "must resume with the others");
+    }
+
     // Every scenario below shares a caveat: `drain_epoch`/`flush_epoch`/`state`
     // are `Ordering::Relaxed`, but shuttle 0.9.1 treats every ordering as
     // `SeqCst`. A `Relaxed`-specific bug is invisible here no matter how
@@ -566,6 +750,51 @@ mod tests {
         const EVENTS_PER_WRITER: u64 = 3;
 
         const LIFECYCLE_WRITERS: usize = 2;
+
+        crate::shuttle_test! {
+            default;
+            // Source registration raced against `disable`/`enable` and the
+            // flush thread's sync. Once the flush thread has synced the final
+            // state, every source's sampling must match it.
+            fn shuttle_register_source_races_recording_toggle() {
+                let shared = Arc::new(enabled_shared_state());
+                let handle = handle_on(&shared);
+                let (source, live) = LiveFlagSource::new();
+
+                let toggler = {
+                    let handle = handle.clone();
+                    crate::primitives::thread::spawn(move || {
+                        handle.disable();
+                        handle.enable();
+                    })
+                };
+                let registrar = {
+                    let handle = handle.clone();
+                    crate::primitives::thread::spawn(move || {
+                        handle.with_source_or_insert(|| source, |_| ());
+                    })
+                };
+                let flusher = {
+                    let shared = shared.clone();
+                    crate::primitives::thread::spawn(move || {
+                        for _ in 0..2 {
+                            shared.sync_sources_recording();
+                        }
+                    })
+                };
+                toggler.join().unwrap();
+                registrar.join().unwrap();
+                flusher.join().unwrap();
+
+                // The flush thread's next cycle.
+                let recording = shared.sync_sources_recording();
+                assert_eq!(
+                    live.load(Ordering::SeqCst),
+                    recording,
+                    "a source's sampling must follow recording once synced"
+                );
+            }
+        }
 
         // Shared with `shuttle_writer_exit_races_drain`: both drive a
         // `Recorder`/flush thread and assert only on decoded, sealed output.

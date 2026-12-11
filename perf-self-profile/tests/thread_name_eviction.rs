@@ -67,10 +67,10 @@ fn rename_current_thread(name: &std::ffi::CStr) {
 
 #[test]
 fn stopped_thread_name_is_not_reused() {
-    // Paused so the flush thread doesn't drain: the test drives every drain.
+    // Manual flush so the flush thread doesn't drain: the test drives every drain.
     let rec = recorder(MemoryBuffer::new(16 << 20).expect("writer"))
         .with_cpu_profiling(CpuProfilingConfig::default())
-        .paused()
+        .manual_flush()
         .build();
     let handle = rec.handle().clone();
     let shared = rec.shared().expect("live recorder").clone();
