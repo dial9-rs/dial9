@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.11](https://github.com/dial9-rs/dial9/compare/dial9-v0.5.10...dial9-v0.5.11) - 2026-12-11
+
+### Other
+
+- fix dial9-sampling README links and hidden doctest lines ([#1189](https://github.com/dial9-rs/dial9/pull/1189))
+- *(perf-self-profile)* serialize unit tests sharing the ctimer engine ([#1191](https://github.com/dial9-rs/dial9/pull/1191))
+- *(viewer)* list /api/browse prefixes in parallel and build only on-screen host labels ([#1200](https://github.com/dial9-rs/dial9/pull/1200))
+- *(tokio-telemetry)* count only the burning thread's samples in clock alignment ([#1187](https://github.com/dial9-rs/dial9/pull/1187))
+
 ## [0.5.10](https://github.com/dial9-rs/dial9/compare/dial9-v0.5.9...dial9-v0.5.10) - 2026-12-08
 
 ### Added
