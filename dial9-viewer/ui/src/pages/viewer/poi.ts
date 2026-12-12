@@ -30,6 +30,7 @@ import { sharedDetectorInputs } from "../../lib/trace/derived.js";
 import type { LaneSource } from "../../lib/trace/columnar-worker-spans.js";
 import type { SchedDelayList } from "../../lib/trace/sched-delays.js";
 import type {
+  CompleteWindow,
   ParsedTrace,
   ParkSpan,
   PointOfInterest,
@@ -140,6 +141,8 @@ export interface PoiSource {
   hasSchedWait: boolean;
   taskInstrumented: Map<number, boolean>;
   taskSpawnTimes: Map<number, number>;
+  /** ParsedTrace.completeWindow; the spawn-delay detector reads it. */
+  completeWindow: CompleteWindow | null;
   /** Gates "off-cpu-active"; see DetectorInputs.hasWorkerCpuTime. */
   hasWorkerCpuTime: boolean;
   /** Lazy detector output cache, keyed by `detectorCacheKey`: the filter, the
@@ -221,6 +224,7 @@ export function poiSourceFor(trace: ParsedTrace): PoiSource {
     hasSchedWait: trace.hasSchedWait,
     taskInstrumented: trace.taskInstrumented,
     taskSpawnTimes: trace.taskSpawnTimes,
+    completeWindow: trace.completeWindow ?? null,
     hasWorkerCpuTime,
     _byFilter: new Map(),
   };
@@ -256,6 +260,7 @@ function detectorResult(
     sortByWorst: true,
     taskInstrumented: source.taskInstrumented,
     taskSpawnTimes: source.taskSpawnTimes,
+    completeWindow: source.completeWindow,
     spawnDelayThresholdUs: spawnThresholdUs,
     hasWorkerCpuTime: source.hasWorkerCpuTime,
     limit: worstN,
@@ -792,6 +797,40 @@ export interface PoiViewModel {
   /** Whether the trace carries spawn timestamps at all, so the rail can say why
    *  the list is empty instead of showing a dead control. */
   hasSpawnTimes: boolean;
+  /**
+   * For the inferred-readiness detectors (wake-delay, spawn-delay) on a trace
+   * whose edges are missing some workers' events: where the list stops being
+   * inferred, and why. null otherwise.
+   */
+  incompleteNote: string | null;
+}
+
+/**
+ * Explain the complete window for the detectors that respect it, so a short or
+ * empty list reads as "not inferred here" rather than "none happened".
+ */
+export function incompleteNoteFor(
+  filter: PointOfInterestType,
+  completeWindow: CompleteWindow | null,
+  minTs: number,
+): string | null {
+  if (completeWindow === null) return null;
+  if (filter !== "wake-delay" && filter !== "spawn-delay") return null;
+  const what = filter === "wake-delay" ? "Wake delays" : "Spawn delays";
+  const { start, end } = completeWindow;
+  if (start >= end) {
+    return `${what} are not inferred: the trace is incomplete, and no span has every worker's events.`;
+  }
+  // A bound at or before the first event clips nothing in view.
+  const headOpen = start <= minTs;
+  const tailOpen = end === Number.MAX_VALUE;
+  if (headOpen && tailOpen) return null;
+  const span = headOpen
+    ? `before ${relTimeLabel(end, minTs)}`
+    : tailOpen
+      ? `after ${relTimeLabel(start, minTs)}`
+      : `within ${relTimeLabel(start, minTs)} to ${relTimeLabel(end, minTs)}`;
+  return `${what} are inferred only ${span}, where every worker's events are present. Outside it the trace is incomplete, so a wake or poll may be missing.`;
 }
 
 /**
@@ -839,6 +878,7 @@ export function derivePoiViewModel(
       redFlags: [],
       spawnThresholdUs: poi.spawnThresholdUs,
       hasSpawnTimes: false,
+      incompleteNote: null,
     };
   }
   const source = poiSourceFor(trace);
@@ -878,5 +918,6 @@ export function derivePoiViewModel(
     redFlags: redFlagCounts(source, poi.spawnThresholdUs).filter((r) => r.count > 0),
     spawnThresholdUs: poi.spawnThresholdUs,
     hasSpawnTimes: source.taskSpawnTimes.size > 0,
+    incompleteNote: incompleteNoteFor(poi.filter, source.completeWindow, minTs),
   };
 }

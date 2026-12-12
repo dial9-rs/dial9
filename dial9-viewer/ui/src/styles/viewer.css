@@ -322,6 +322,14 @@ body {
     color: var(--d9-fg-muted);
     font-variant-numeric: tabular-nums;
 }
+/* The inferred-readiness detectors skip the trace edges where some workers'
+   events are missing; say so, so a short list is not read as "none". */
+.d9-rail-incomplete {
+    margin: 0;
+    font-size: 0.68em;
+    line-height: 1.35;
+    color: #e0b0a0;
+}
 .d9-rail-controls { display: flex; align-items: center; gap: 8px; }
 .d9-rail-filter {
     flex: 1;

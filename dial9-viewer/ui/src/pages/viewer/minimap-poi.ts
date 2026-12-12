@@ -98,6 +98,7 @@ export function deriveMinimapPois(trace: ParsedTrace): MinimapPoi[] {
       sortByWorst: true,
       taskInstrumented: trace.taskInstrumented,
       taskSpawnTimes: trace.taskSpawnTimes,
+      completeWindow: trace.completeWindow ?? null,
       spawnDelayThresholdUs: DEFAULT_SPAWN_DELAY_THRESHOLD_US,
       hasWorkerCpuTime,
       limit: MINIMAP_POI_LIMIT,

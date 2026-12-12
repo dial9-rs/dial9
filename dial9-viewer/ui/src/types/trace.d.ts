@@ -37,6 +37,7 @@ export type {
   ClockSyncAnchor,
   RuntimeMetricsSample,
   BlockInPlaceGap,
+  CompleteWindow,
   SymbolFrame,
   CallframeSymbols,
   ParseProgress,

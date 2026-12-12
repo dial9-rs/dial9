@@ -45,7 +45,9 @@ pub(crate) const ORDER_VERSION: u32 = 1;
 /// GC'd out-of-band.
 // v11 persists span attribute units. Reusing v10 parts can mix absent and
 // present units, causing tail comparisons to discard otherwise valid fields.
-pub const SAMPLES_FORMAT_VERSION: u32 = 11;
+// v12 drops inferred scheduling delays outside an incomplete file's complete
+// window; v11 parts keep delays paired with another poll's wake.
+pub const SAMPLES_FORMAT_VERSION: u32 = 12;
 
 /// Default raw-trace segment duration, in seconds. A source file covers
 /// `[epoch, epoch + segment_duration)`; the [`Scope`] time filter pads by this

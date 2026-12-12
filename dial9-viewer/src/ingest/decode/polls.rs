@@ -40,6 +40,138 @@ pub(crate) struct PollRecord {
     pub(crate) task_instrumented: Option<bool>,
 }
 
+/// The span of a file in which every worker's event stream is present.
+///
+/// A file sealed incomplete (`segment.complete=false`) leaves each thread's
+/// still-buffered events to the next file, and holds events the previous file
+/// left behind, so near its edges some workers' streams have stopped (or not
+/// yet started) while others run on. Outside this span a wake, a spawn or a
+/// poll can be missing, so pairing a poll with the readiness that precedes it
+/// can pick up evidence that belongs to a poll in another file. The viewer UI
+/// derives the same span (`deriveCompleteWindow` in `ui/trace_parser.js`).
+///
+/// The end is the earliest last event of any worker: an idle worker cannot be
+/// told from one whose events went to the next file, so it can be tighter than
+/// needed, never looser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompleteWindow {
+    /// The latest first event of any worker, or the file's open when earlier.
+    pub(crate) start: MonoNs,
+    /// The earliest last event of any worker. Before `start` when no instant
+    /// has every worker in view.
+    pub(crate) end: MonoNs,
+    /// Sorted ends of polls that started in an earlier file (a worker's
+    /// leading PollEnd). Readiness at or before one may have landed inside
+    /// that poll, so it cannot explain a poll after it.
+    pub(crate) cut_poll_ends: Vec<MonoNs>,
+}
+
+impl CompleteWindow {
+    /// Derive the window from the per-worker events (poll start/end, park,
+    /// unpark). `None` when nothing bounds it.
+    ///
+    /// `ragged` is whether the file was sealed incomplete; then both edges are
+    /// bounded. `opened` is the file's first clock sync, written as the segment
+    /// opens. Every event after it is in this file or a later one, so it
+    /// bounds the start even when a worker parked across the open has no
+    /// early events.
+    ///
+    /// On any file, a worker whose first event is a PollEnd was mid-poll as
+    /// the file starts, and that poll's start is in an earlier file. A wake
+    /// before that PollEnd may have landed inside it, so pairings across it
+    /// are dropped (`cut_poll_ends`); a complete file gets unbounded edges.
+    ///
+    /// `runtimes` holds the worker lists the writer named for its runtimes. A
+    /// task is polled only by its runtime's workers, so a listed worker with no
+    /// events here matters when another worker of its runtime is here: it may
+    /// be a lightly loaded worker whose whole buffer went to the next file, so
+    /// the window is empty. A runtime with no worker here is ignored, since the
+    /// writer keeps a dropped runtime's entry.
+    pub(crate) fn of(
+        events: &[TraceEvent],
+        opened: Option<MonoNs>,
+        runtimes: &FxHashMap<String, Vec<u64>>,
+        ragged: bool,
+    ) -> Option<Self> {
+        // worker -> (first, last, whether the first event is a PollEnd)
+        let mut bounds: FxHashMap<u64, (MonoNs, MonoNs, bool)> = FxHashMap::default();
+        for event in events {
+            let (worker_id, timestamp, is_poll_end) = match event {
+                TraceEvent::PollStart(e) => (e.worker_id, e.timestamp_ns, false),
+                TraceEvent::PollEnd(e) => (e.worker_id, e.timestamp_ns, true),
+                TraceEvent::WorkerPark(e) => (e.worker_id, e.timestamp_ns, false),
+                TraceEvent::WorkerUnpark(e) => (e.worker_id, e.timestamp_ns, false),
+                TraceEvent::TaskSpawn(_)
+                | TraceEvent::TaskTerminate(_)
+                | TraceEvent::Wake(_)
+                | TraceEvent::CpuSample(_) => continue,
+            };
+            // BLOCKING=254 and UNKNOWN=255 are sentinels (e.g. a PollEnd on a
+            // thread that gave its worker away), not a worker's stream.
+            if worker_id >= 254 {
+                continue;
+            }
+            let timestamp = MonoNs(timestamp);
+            bounds
+                .entry(worker_id)
+                .and_modify(|(first, last, mid_poll)| {
+                    if timestamp < *first {
+                        *first = timestamp;
+                        *mid_poll = is_poll_end;
+                    } else if timestamp == *first {
+                        *mid_poll |= is_poll_end;
+                    }
+                    *last = (*last).max(timestamp);
+                })
+                .or_insert((timestamp, timestamp, is_poll_end));
+        }
+        let mut cut_poll_ends: Vec<MonoNs> = bounds
+            .values()
+            .filter(|(_, _, mid_poll)| *mid_poll)
+            .map(|(first, _, _)| *first)
+            .collect();
+        cut_poll_ends.sort_unstable();
+        cut_poll_ends.dedup();
+        if !ragged {
+            return (!cut_poll_ends.is_empty()).then_some(Self {
+                start: MonoNs(0),
+                end: MonoNs(u64::MAX),
+                cut_poll_ends,
+            });
+        }
+        let latest_first = bounds.values().map(|(first, _, _)| *first).max()?;
+        let unseen = runtimes.values().any(|ids| {
+            let mut ids = ids.iter().filter(|worker| **worker < 254);
+            ids.clone().any(|worker| bounds.contains_key(worker))
+                && ids.any(|worker| !bounds.contains_key(worker))
+        });
+        let (start, end) = if unseen {
+            (opened.unwrap_or(MonoNs(u64::MAX)), MonoNs(0))
+        } else {
+            let start = opened.map_or(latest_first, |opened| opened.min(latest_first));
+            let end = bounds.values().map(|(_, last, _)| *last).min()?;
+            (start, end)
+        };
+        Some(Self {
+            start,
+            end,
+            cut_poll_ends,
+        })
+    }
+
+    /// Whether readiness at `ready` explaining a poll starting at `poll_start`
+    /// lies inside the window.
+    fn contains(&self, ready: MonoNs, poll_start: MonoNs) -> bool {
+        let cut = self.cut_poll_ends.partition_point(|end| *end < ready);
+        ready >= self.start
+            && poll_start <= self.end
+            && self
+                .cut_poll_ends
+                .get(cut)
+                .is_none_or(|end| *end >= poll_start)
+    }
+}
+
 pub(crate) struct PollTimeline {
     tid_bindings: FxHashMap<u32, Vec<(MonoNs, u64)>>,
     tid_handoff_gaps: FxHashMap<u32, Vec<(MonoNs, MonoNs)>>,
@@ -145,6 +277,10 @@ struct TaskState {
     instrumented: Option<bool>,
     polling: bool,
     terminated: bool,
+    /// The last poll closed without its own PollEnd (a `block_in_place`
+    /// handoff or a lost PollEnd), so it may still have been running: a wake
+    /// before the next poll may have landed inside it.
+    end_unknown: bool,
 }
 
 /// Why a poll span is being closed, which decides whether its `end` is
@@ -206,6 +342,7 @@ impl Reconstructor {
                 instrumented: event.instrumented,
                 polling: false,
                 terminated: false,
+                end_unknown: false,
             },
         );
     }
@@ -235,7 +372,7 @@ impl Reconstructor {
                 // first one until the readiness transition is consumed.
                 open.wake_during_poll.get_or_insert(evidence);
             }
-        } else {
+        } else if !state.end_unknown {
             state.ready.get_or_insert(evidence);
         }
     }
@@ -267,6 +404,7 @@ impl Reconstructor {
 
         let state = self.tasks.entry(event.task_id).or_default();
         state.terminated = false;
+        state.end_unknown = false;
         let readiness = state.ready.take();
         let task_instrumented = state.instrumented;
         state.polling = true;
@@ -323,6 +461,7 @@ impl Reconstructor {
 
         let state = self.tasks.entry(open.task_id).or_default();
         state.polling = false;
+        state.end_unknown = reason != CloseReason::Explicit;
         // Only an explicit PollEnd proves when the task stopped running, so only
         // it can turn a wake seen mid-poll into readiness for the next poll.
         if reason == CloseReason::Explicit
@@ -447,6 +586,26 @@ impl PollTimeline {
             sample_counts,
             end_unproven,
         }
+    }
+
+    /// Drop inferred readiness (spawn or wake evidence) whose pairing with its
+    /// poll is not inside `window`, and return how many polls lost it. Direct
+    /// `TaskMeta` measurements are kept: they do not depend on other events.
+    pub(crate) fn drop_readiness_outside(&mut self, window: &CompleteWindow) -> u64 {
+        let mut dropped = 0;
+        for poll in &mut self.records {
+            if poll
+                .readiness
+                .is_some_and(|ready| !window.contains(ready.timestamp, poll.start))
+            {
+                poll.readiness = None;
+                // A measured delay wins over readiness, so nothing was lost.
+                if poll.scheduling_delay_ns.is_none() {
+                    dropped += 1;
+                }
+            }
+        }
+        dropped
     }
 
     /// Polls dropped because no event proved their end. A nonzero count means
@@ -738,6 +897,195 @@ mod tests {
             timestamp_ns,
             worker_id,
         }
+    }
+
+    #[test]
+    fn complete_window_drops_head_readiness_before_every_worker_is_observed() {
+        // Worker 1's events before 300 were left in the previous file, so the
+        // spawn at 200 may not be followed by this task's first poll.
+        let events = [
+            TraceEvent::PollStart(start_on(0, 100, 1)),
+            TraceEvent::PollEnd(end_on(0, 110)),
+            TraceEvent::TaskSpawn(TaskSpawn {
+                timestamp_ns: 200,
+                task_id: 7,
+                instrumented: None,
+            }),
+            TraceEvent::PollStart(start_on(1, 300, 7)),
+            TraceEvent::PollEnd(end_on(1, 310)),
+            TraceEvent::Wake(WakeEvent {
+                timestamp_ns: 400,
+                waker_task_id: 1,
+                woken_task_id: 7,
+            }),
+            TraceEvent::PollStart(start_on(1, 420, 7)),
+            TraceEvent::PollEnd(end_on(1, 430)),
+            TraceEvent::PollStart(start_on(0, 900, 1)),
+            TraceEvent::PollEnd(end_on(0, 910)),
+        ];
+        let window = CompleteWindow::of(&events, None, &FxHashMap::default(), true).unwrap();
+        assert_eq!(
+            window,
+            CompleteWindow {
+                start: MonoNs(300),
+                end: MonoNs(430),
+                cut_poll_ends: vec![],
+            }
+        );
+
+        let mut timeline = PollTimeline::reconstruct(&events);
+        assert_eq!(timeline.drop_readiness_outside(&window), 1);
+        let delays: Vec<_> = timeline
+            .resolved(None, "host", "service", "date")
+            .into_iter()
+            .filter(|poll| poll.task_id == 7)
+            .map(|poll| poll.scheduling_delay_ns)
+            .collect();
+        assert_eq!(delays, [None, Some(20)]);
+    }
+
+    #[test]
+    fn a_measured_delay_outside_the_window_is_kept_and_not_counted_as_dropped() {
+        // The spawn at 200 is before worker 1's first event, but Tokio measured
+        // the first poll's delay directly, so nothing depends on missing events.
+        let events = [
+            TraceEvent::PollStart(start_on(0, 100, 1)),
+            TraceEvent::PollEnd(end_on(0, 110)),
+            TraceEvent::TaskSpawn(TaskSpawn {
+                timestamp_ns: 200,
+                task_id: 7,
+                instrumented: None,
+            }),
+            TraceEvent::PollStart(PollStart {
+                scheduling_delay_ns: Some(15),
+                ..start_on(1, 300, 7)
+            }),
+            TraceEvent::PollEnd(end_on(1, 310)),
+            TraceEvent::PollStart(start_on(0, 900, 1)),
+            TraceEvent::PollEnd(end_on(0, 910)),
+        ];
+        let window = CompleteWindow::of(&events, None, &FxHashMap::default(), true).unwrap();
+        let mut timeline = PollTimeline::reconstruct(&events);
+        assert_eq!(timeline.drop_readiness_outside(&window), 0);
+        let delays: Vec<_> = timeline
+            .resolved(None, "host", "service", "date")
+            .into_iter()
+            .filter(|poll| poll.task_id == 7)
+            .map(|poll| poll.scheduling_delay_ns)
+            .collect();
+        assert_eq!(delays, [Some(15)]);
+    }
+
+    /// Worker 1's first event is at 300. `opened_before`: the file opened at
+    /// 150, so every event after that is in this file, worker 1 was parked,
+    /// not cut, and the spawn at 200 still explains task 7's first poll.
+    /// `opened_after`: an open after the latest first event cannot narrow it.
+    #[rstest::rstest]
+    #[case::opened_before(Some(150), 150, Some(100))]
+    #[case::opened_after(Some(350), 300, None)]
+    #[case::open_unknown(None, 300, None)]
+    fn a_worker_parked_across_the_file_open_does_not_narrow_the_window(
+        #[case] opened: Option<u64>,
+        #[case] expected_start: u64,
+        #[case] expected_delay: Option<u64>,
+    ) {
+        let events = [
+            TraceEvent::PollStart(start_on(0, 100, 1)),
+            TraceEvent::PollEnd(end_on(0, 110)),
+            TraceEvent::TaskSpawn(TaskSpawn {
+                timestamp_ns: 200,
+                task_id: 7,
+                instrumented: None,
+            }),
+            TraceEvent::PollStart(start_on(1, 300, 7)),
+            TraceEvent::PollEnd(end_on(1, 310)),
+            TraceEvent::PollStart(start_on(0, 900, 1)),
+            TraceEvent::PollEnd(end_on(0, 910)),
+        ];
+        let window =
+            CompleteWindow::of(&events, opened.map(MonoNs), &FxHashMap::default(), true).unwrap();
+        assert_eq!(window.start, MonoNs(expected_start));
+        let mut timeline = PollTimeline::reconstruct(&events);
+        timeline.drop_readiness_outside(&window);
+        let delay = timeline
+            .resolved(None, "host", "service", "date")
+            .into_iter()
+            .find(|poll| poll.task_id == 7)
+            .unwrap()
+            .scheduling_delay_ns;
+        assert_eq!(delay, expected_delay);
+    }
+
+    /// Only a runtime with a worker here can hide polls of a task that is
+    /// here; the writer keeps a dropped runtime's entry.
+    #[rstest::rstest]
+    #[case::runtime_partly_here(&[("main", &[0, 1][..])], None)]
+    #[case::dropped_runtime_ignored(&[("main", &[0][..]), ("init", &[5, 6][..])], Some(910))]
+    fn a_listed_runtime_bounds_the_window_only_when_partly_here(
+        #[case] runtimes: &[(&str, &[u64])],
+        #[case] end: Option<u64>,
+    ) {
+        let events = [
+            TraceEvent::PollStart(start_on(0, 100, 1)),
+            TraceEvent::PollEnd(end_on(0, 110)),
+            TraceEvent::PollStart(start_on(0, 900, 1)),
+            TraceEvent::PollEnd(end_on(0, 910)),
+        ];
+        let runtimes = runtimes
+            .iter()
+            .map(|(name, ids)| (name.to_string(), ids.to_vec()))
+            .collect();
+        let window = CompleteWindow::of(&events, None, &runtimes, true).unwrap();
+        match end {
+            Some(end) => assert_eq!(window.end, MonoNs(end)),
+            None => assert!(window.start > window.end),
+        }
+    }
+
+    #[test]
+    fn sentinel_worker_ids_do_not_bound_the_window() {
+        // A PollEnd on the UNKNOWN (255) or BLOCKING (254) sentinel is not a
+        // worker's stream; counted as one, it would collapse the window to 500.
+        let events = [
+            TraceEvent::PollStart(start_on(0, 100, 1)),
+            TraceEvent::PollEnd(end_on(255, 500)),
+            TraceEvent::PollEnd(end_on(254, 500)),
+            TraceEvent::PollStart(start_on(0, 900, 1)),
+            TraceEvent::PollEnd(end_on(0, 910)),
+        ];
+        assert_eq!(
+            CompleteWindow::of(&events, None, &FxHashMap::default(), true),
+            Some(CompleteWindow {
+                start: MonoNs(100),
+                end: MonoNs(910),
+                cut_poll_ends: vec![],
+            })
+        );
+    }
+
+    #[test]
+    fn complete_window_without_an_instant_covering_every_worker_drops_all_inference() {
+        let events = [
+            TraceEvent::Wake(WakeEvent {
+                timestamp_ns: 90,
+                waker_task_id: 1,
+                woken_task_id: 7,
+            }),
+            TraceEvent::PollStart(start_on(0, 100, 7)),
+            TraceEvent::PollEnd(end_on(0, 110)),
+            TraceEvent::PollStart(start_on(1, 300, 2)),
+            TraceEvent::PollEnd(end_on(1, 310)),
+        ];
+        let window = CompleteWindow::of(&events, None, &FxHashMap::default(), true).unwrap();
+        assert!(window.start > window.end);
+        let mut timeline = PollTimeline::reconstruct(&events);
+        assert_eq!(timeline.drop_readiness_outside(&window), 1);
+        assert!(
+            timeline
+                .resolved(None, "host", "service", "date")
+                .iter()
+                .all(|poll| poll.scheduling_delay_ns.is_none())
+        );
     }
 
     #[test]

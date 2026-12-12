@@ -60,6 +60,9 @@ const LIFESPAN_BORDER = "rgba(129,199,132,0.3)";
 const LIFESPAN_EDGE = "#81c784";
 const LEGEND_LABEL = "#aaa";
 const CROSSHATCH = "rgba(140,120,255,0.35)";
+/** A gap reaching where some workers' events are missing (IdleBand.incomplete). */
+const INCOMPLETE_FILL = "rgba(255,120,120,0.10)";
+const INCOMPLETE_STROKE = "#b07a7a";
 const LIFESPAN_LABEL_Y = BAND_TOP - 18;
 
 /**
@@ -593,18 +596,24 @@ export function drawTaskDetailCanvas(
   // ── Idle gaps ────────────────────────────────────────────────────────
   for (const idle of model.idleBands) {
     const w = idle.x2 - idle.x1;
-    ctx.fillStyle = idle.hasDump ? "#2a2a5a" : "#2a2a4a";
+    ctx.fillStyle = idle.incomplete ? INCOMPLETE_FILL : idle.hasDump ? "#2a2a5a" : "#2a2a4a";
     ctx.fillRect(idle.x1, BAND_TOP, w, BAND_H);
-    if (idle.hasDump) drawCrossHatch(ctx, idle.x1, BAND_TOP, w, BAND_H);
-    ctx.strokeStyle = idle.hasDump ? "#7c6cff" : "#444";
+    if (idle.hasDump || idle.incomplete) drawCrossHatch(ctx, idle.x1, BAND_TOP, w, BAND_H);
+    ctx.strokeStyle = idle.incomplete ? INCOMPLETE_STROKE : idle.hasDump ? "#7c6cff" : "#444";
     ctx.lineWidth = 1;
     ctx.setLineDash([3, 3]);
     ctx.strokeRect(idle.x1, BAND_TOP, w, BAND_H);
     ctx.setLineDash([]);
     if (idle.showLabel) {
-      ctx.fillStyle = idle.durationNs > 1e6 ? "#ff8a65" : "#888";
       ctx.textAlign = "center";
-      ctx.fillText(formatHumanDuration(idle.durationNs), idle.x1 + w / 2, BAND_TOP - 6);
+      if (idle.incomplete) {
+        // Not a measured wait: the gap may hide wakes and polls.
+        ctx.fillStyle = INCOMPLETE_STROKE;
+        ctx.fillText("incomplete", idle.x1 + w / 2, BAND_TOP - 6);
+      } else {
+        ctx.fillStyle = idle.durationNs > 1e6 ? "#ff8a65" : "#888";
+        ctx.fillText(formatHumanDuration(idle.durationNs), idle.x1 + w / 2, BAND_TOP - 6);
+      }
     }
   }
 

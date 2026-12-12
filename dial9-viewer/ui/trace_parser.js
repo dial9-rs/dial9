@@ -765,11 +765,24 @@
             stableTidToWorker: new Map(),
             ambiguousTids: new Set(),
             runtimeWorkers: new Map(), // runtime name → [workerId, ...]
+            // Under a time filter: each worker's first and last per-worker
+            // event before the filter, so the complete window describes the
+            // load's edges rather than the range's.
+            workerStreams: new Map(), // workerId → [first ts, last ts]
             segmentMetadata: new Map(), // latest segment metadata key → value
             // Sealed files seen, and how many reported losing or inheriting
             // events.
             sealedFiles: 0,
             incompleteFiles: 0,
+            // `segment.complete` of the first and last seal records, which
+            // decide whether the head and the tail of the load are ragged.
+            firstSealComplete: null,
+            lastSealComplete: null,
+            // The first file's open time: its first ClockSync, written as the
+            // segment opens. Every event after it is in that file or a later one.
+            firstClockSyncTs: null,
+            // The bytes ended mid-frame (see TraceDecoder.truncatedTail).
+            truncatedTail: false,
             // Per-runtime scheduler-metrics samples (one per runtime per flush
             // cycle): { t, runtimeName, globalQueue, aliveTasks }. Low-volume
             // (a handful per 10ms), so kept as a plain side-channel array rather
@@ -1188,6 +1201,25 @@
         const capped = state.events.length >= state.maxEvents;
         if (capped && !UNCAPPED_FRAMES.has(frame.name)) return;
 
+        if (
+            state.hasTimeFilter &&
+            ts != null &&
+            (frame.name === "PollStartEvent" ||
+                frame.name === "PollEndEvent" ||
+                frame.name === "WorkerParkEvent" ||
+                frame.name === "WorkerUnparkEvent")
+        ) {
+            const worker = num(v.worker_id);
+            if (worker < 254) {
+                const bounds = state.workerStreams.get(worker);
+                if (bounds === undefined) state.workerStreams.set(worker, [ts, ts]);
+                else {
+                    if (ts < bounds[0]) bounds[0] = ts;
+                    if (ts > bounds[1]) bounds[1] = ts;
+                }
+            }
+        }
+
         const schema = dec.schemas.get(frame.typeId);
         const singleEventLayout =
             schema && schema.annotations && schema.annotations.length > 0
@@ -1565,6 +1597,9 @@
             }
             case "ClockSyncEvent": {
                 const real = num(v.realtime_ns);
+                if (state.firstClockSyncTs == null && ts > 0 && real > 0) {
+                    state.firstClockSyncTs = ts;
+                }
                 if (real > 0) {
                     clockSyncAnchors.push({
                         monotonicNs: ts,
@@ -1587,9 +1622,10 @@
                 // key carry no seal record, so they go uncounted.
                 if ("segment.complete" in entries) {
                     state.sealedFiles++;
-                    if (String(entries["segment.complete"]) === "false") {
-                        state.incompleteFiles++;
-                    }
+                    const complete = String(entries["segment.complete"]) !== "false";
+                    if (!complete) state.incompleteFiles++;
+                    if (state.firstSealComplete === null) state.firstSealComplete = complete;
+                    state.lastSealComplete = complete;
                 }
                 for (const [key, val] of Object.entries(entries)) {
                     const value = String(val);
@@ -1598,8 +1634,9 @@
                         const name = key.slice("runtime.".length);
                         const ids = value
                             .split(",")
-                            .map(Number)
-                            .filter((n) => !isNaN(n));
+                            .map((id) => id.trim())
+                            .filter((id) => /^\d+$/.test(id))
+                            .map(Number);
                         if (ids.length > 0) runtimeWorkers.set(name, ids);
                     }
                 }
@@ -1684,6 +1721,132 @@
             // false means the lifetime column is "not captured", not "instant tasks".
             hasTaskLifetimes: taskSpawnTimes.size > 0,
         };
+    }
+
+    /** Bound of a window edge that the load gives no reason to doubt. */
+    const UNBOUNDED = Number.MAX_VALUE;
+
+    /**
+     * The span in which every worker's event stream is present, or null when
+     * the load gives no reason to doubt that it is.
+     *
+     * Each thread flushes its buffer on its own, so near a ragged edge of a
+     * load some workers' streams have stopped (or not yet started) while
+     * others run on. Outside the returned span a wake, a spawn or a poll can
+     * be missing, so pairing a poll with the readiness that precedes it there
+     * can pick up evidence that belongs to another poll.
+     *
+     * - The head is ragged when the first file was sealed incomplete
+     *   (`segment.complete=false`: it may hold events its predecessor left
+     *   behind). It is bounded by the latest first event of any worker, or by
+     *   `openTs` (the file's open, its first ClockSync) when earlier: every
+     *   event after the open is in that file or a later one.
+     * - The tail is ragged when the last file was sealed incomplete (its
+     *   still-buffered events went to the next file), the parse was capped, or
+     *   the bytes were cut mid-frame. It is bounded by the earliest last event
+     *   of any worker. An idle worker cannot be told from one whose events
+     *   went elsewhere, so this can be tighter than needed, never looser.
+     * - On any load, a worker whose first event is a PollEnd was mid-poll
+     *   when the load starts, and that poll's start (and task) is not here. A
+     *   wake before that PollEnd may have landed inside it, where it would be
+     *   measured from the poll's end. Those PollEnds are `cutPollEnds`
+     *   (sorted): a pairing whose readiness and poll lie on either side of one
+     *   is not inferred. Only such pairings are affected, so a complete load
+     *   with cut polls has unbounded edges.
+     * - `runtimeWorkers` holds the worker lists the writer named in its
+     *   `runtime.<name>` metadata. A task is polled only by its runtime's
+     *   workers, so a listed worker with no events here matters only when
+     *   another worker of the same runtime is here: it may be a lightly loaded
+     *   worker whose whole buffer went to the next file. Then the head falls
+     *   back to `openTs` (empty when unknown) and a ragged tail leaves no
+     *   window. A runtime with no worker here is ignored: the writer keeps a
+     *   dropped runtime's entry.
+     *
+     * An edge that is not bounded is `-Number.MAX_VALUE` / `Number.MAX_VALUE`
+     * (finite, so it survives JSON). `start >= end` when no instant has every
+     * worker in view. Exported for tests.
+     *
+     * @returns {{start: number, end: number, cutPollEnds?: number[]}|null}
+     *
+     * @param {{eventType: ArrayLike<number>, ts: ArrayLike<number>, workerId: ArrayLike<number>, length: number}|Array<{eventType:number,timestamp:number,workerId:number}>} events
+     * @param {boolean|{head: boolean, tail: boolean}} ragged  `true` for both edges
+     * @param {number|null} [openTs]
+     * @param {Iterable<ArrayLike<number>>|null} [runtimeWorkers]  e.g. `ParsedTrace.runtimeWorkers.values()`
+     * @param {Map<number, [number, number]>|null} [workerStreams]  each
+     *   worker's first and last event before a time filter; when given, the
+     *   edges and the runtime check use it, and only the cut polls come from
+     *   `events`.
+     */
+    function deriveCompleteWindow(events, ragged, openTs, runtimeWorkers, workerStreams) {
+        const head = typeof ragged === "object" ? !!ragged.head : !!ragged;
+        const tail = typeof ragged === "object" ? !!ragged.tail : !!ragged;
+        const first = new Map();
+        const last = new Map();
+        // Workers whose first event is a PollEnd: mid-poll as the load starts.
+        const midPoll = new Set();
+        const note = (type, ts, worker) => {
+            // PollStart, PollEnd, WorkerPark, WorkerUnpark: the per-worker stream.
+            if (type > EVENT_TYPES.WorkerUnpark) return;
+            // 254/255 are dial9's BLOCKING/UNKNOWN sentinels (e.g. a PollEnd
+            // on a thread that gave its worker away), not a worker's stream.
+            if (worker == null || worker >= 254) return;
+            const f = first.get(worker);
+            if (f === undefined || ts < f) {
+                first.set(worker, ts);
+                if (type === EVENT_TYPES.PollEnd) midPoll.add(worker);
+                else midPoll.delete(worker);
+            } else if (ts === f && type === EVENT_TYPES.PollEnd) {
+                midPoll.add(worker);
+            }
+            const l = last.get(worker);
+            if (l === undefined || ts > l) last.set(worker, ts);
+        };
+        if (events.eventType !== undefined && events.ts !== undefined) {
+            for (let i = 0; i < events.length; i++) {
+                note(events.eventType[i], events.ts[i], events.workerId[i]);
+            }
+        } else {
+            for (let i = 0; i < events.length; i++) {
+                const e = events[i];
+                note(e.eventType, e.timestamp, e.workerId);
+            }
+        }
+        if (first.size === 0) return null;
+        const cutPollEnds = [...new Set([...midPoll].map((worker) => first.get(worker)))].sort(
+            (a, b) => a - b,
+        );
+        if (workerStreams != null && workerStreams.size > 0) {
+            first.clear();
+            last.clear();
+            for (const [worker, [f, l]] of workerStreams) {
+                first.set(worker, f);
+                last.set(worker, l);
+            }
+        }
+        if (!head && !tail && cutPollEnds.length === 0) return null;
+        let unseen = false;
+        for (const ids of runtimeWorkers ?? []) {
+            let seen = false;
+            let missing = false;
+            for (const worker of Array.from(ids)) {
+                if (worker >= 254) continue;
+                if (first.has(worker)) seen = true;
+                else missing = true;
+            }
+            if (seen && missing) unseen = true;
+        }
+        let start = -UNBOUNDED;
+        if (head) {
+            if (unseen) start = UNBOUNDED;
+            else for (const ts of first.values()) if (ts > start) start = ts;
+            if (openTs != null && openTs > 0 && openTs < start) start = openTs;
+        }
+        let end = UNBOUNDED;
+        if (tail) {
+            if (unseen) end = -UNBOUNDED;
+            else for (const ts of last.values()) if (ts < end) end = ts;
+        }
+        return cutPollEnds.length > 0 ? { start, end, cutPollEnds } : { start, end };
     }
 
     /**
@@ -1837,6 +2000,35 @@
             cpuSamples,
         );
 
+        let completeWindow = deriveCompleteWindow(
+            events,
+            {
+                // A cut load with no seal record at all lost its verdict
+                // with the cut, so its head is as unknown as its tail.
+                head:
+                    state.firstSealComplete === false ||
+                    (state.firstSealComplete === null &&
+                        state.truncatedTail),
+                tail:
+                    state.lastSealComplete === false ||
+                    events.length >= maxEvents ||
+                    state.truncatedTail,
+            },
+            state.firstClockSyncTs,
+            runtimeWorkers.values(),
+            hasTimeFilter ? state.workerStreams : null,
+        );
+        // Set Range drops runtime events before `startTime` but keeps spawns
+        // (an uncapped frame), so a spawn before the range lost its first
+        // poll: infer readiness only from the range start on.
+        if (hasTimeFilter && startTime > 0) {
+            completeWindow = {
+                ...completeWindow,
+                start: Math.max(completeWindow?.start ?? -UNBOUNDED, startTime),
+                end: completeWindow?.end ?? UNBOUNDED,
+            };
+        }
+
         return {
             magic: "D9TF",
             version,
@@ -1861,6 +2053,7 @@
             ...deriveCapabilities(segmentMetadata, taskSpawnTimes),
             sealedFiles: state.sealedFiles,
             incompleteFiles: state.incompleteFiles,
+            completeWindow,
             spawnLocations,
             taskSpawnLocs,
             taskSpawnTimes,
@@ -1958,6 +2151,7 @@
             }
             processFrame(frame, state, dec);
         }
+        state.truncatedTail = dec.truncatedTail;
 
         return finalizeParse(state, dec.version);
     }
@@ -2146,6 +2340,7 @@
         // Stream ended. Any bytes still pending are a genuinely truncated tail
         // (the file ended mid-frame) — finalize with whatever we decoded, matching
         // the whole-buffer decoder's graceful EOF behavior.
+        state.truncatedTail = acc.length > 0;
         return finalizeParse(state, dec.version);
     }
 
@@ -2154,6 +2349,36 @@
     /** Reconstruct Maps from [key, value] arrays produced by parse_worker.js. */
     function entriesToMap(arr) {
         return new Map(arr);
+    }
+
+    /**
+     * Version of the `.d9-cache` NDJSON that analyze.js's parse worker writes.
+     * Bump it when a cached field changes meaning, or when a new field cannot
+     * be re-derived from an older cache: older files are then re-parsed. The
+     * meta record must start with {@link traceCacheMetaPrefix}, so a cache is
+     * checked without reading it whole.
+     *
+     * v2: `completeWindow`. An older cache cannot tell that its file was cut
+     * mid-frame, so it cannot re-derive one.
+     */
+    const TRACE_CACHE_VERSION = 2;
+
+    /** The first bytes of a current cache file's meta record. */
+    function traceCacheMetaPrefix() {
+        return `{"t":"m","v":${TRACE_CACHE_VERSION},`;
+    }
+
+    /** Whether the cache file at `cachePath` was written in the current format. */
+    function hasCurrentCacheFormat(fs, cachePath) {
+        const want = Buffer.from(traceCacheMetaPrefix());
+        const got = Buffer.alloc(want.length);
+        const fd = fs.openSync(cachePath, "r");
+        try {
+            const n = fs.readSync(fd, got, 0, want.length, 0);
+            return n === want.length && got.equals(want);
+        } finally {
+            fs.closeSync(fd);
+        }
     }
 
     /** Load a cached ParsedTrace from NDJSON, reconstructing Maps. */
@@ -2347,7 +2572,10 @@
             try {
                 const cacheStat = fs.statSync(cp);
                 const srcStat = fs.statSync(path.join(dirPath, file));
-                return cacheStat.mtimeMs > srcStat.mtimeMs;
+                return (
+                    cacheStat.mtimeMs > srcStat.mtimeMs &&
+                    hasCurrentCacheFormat(fs, cp)
+                );
             } catch {
                 return false;
             }
@@ -2997,6 +3225,8 @@
             deduplicateSamples,
             deriveBlockInPlaceGaps,
             deriveCapabilities,
+            deriveCompleteWindow,
+            TRACE_CACHE_VERSION,
             // Exported for focused backwards-compatibility tests. Not part of
             // the browser API.
             decodeLegacyActiveTaskSample,

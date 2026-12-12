@@ -35,7 +35,7 @@ describe("analysis.ts wiring", () => {
     });
   });
 
-  it("buildWorkerSpans drops a poll left open across an unpark", () => {
+  it("buildWorkerSpans keeps a poll left open across an unpark as zero-length", () => {
     const base = {
       workerId: 0,
       localQueue: 0,
@@ -47,7 +47,8 @@ describe("analysis.ts wiring", () => {
     };
     // Task 7's PollEnd and the park that would have bounded it were both lost.
     // The unpark proves the worker sat parked, so the 30ms up to it is not a
-    // poll of task 7 - only task 8's explicitly ended poll survives.
+    // poll of task 7. The poll is kept at zero length and openEnded: it still
+    // consumed task 7's wake, and its real end is unknown.
     const events = [
       { ...base, taskId: 7, eventType: EVENT_TYPES.PollStart, timestamp: 1_000 },
       { ...base, taskId: 0, eventType: EVENT_TYPES.WorkerUnpark, timestamp: 31_000 },
@@ -55,8 +56,14 @@ describe("analysis.ts wiring", () => {
       { ...base, taskId: 8, eventType: EVENT_TYPES.PollEnd, timestamp: 31_100 },
     ];
     const { workerSpans } = buildWorkerSpans(events, [0], 32_000);
-    expect(workerSpans[0]?.polls).toHaveLength(1);
+    expect(workerSpans[0]?.polls).toHaveLength(2);
     expect(workerSpans[0]?.polls[0]).toMatchObject({
+      start: 1_000,
+      end: 1_000,
+      taskId: 7,
+      openEnded: true,
+    });
+    expect(workerSpans[0]?.polls[1]).toMatchObject({
       start: 31_000,
       end: 31_100,
       taskId: 8,

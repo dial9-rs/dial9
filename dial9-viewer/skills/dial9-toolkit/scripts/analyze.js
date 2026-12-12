@@ -62,7 +62,7 @@ function findToolkitDir() {
 const TOOLKIT_DIR = findToolkitDir();
 function resolve(name) { return path.join(TOOLKIT_DIR, name); }
 
-const { parseTrace, EVENT_TYPES, formatFrame, symbolizeChain, deduplicateSamples, deriveCapabilities } = require(resolve('trace_parser.js'));
+const { parseTrace, EVENT_TYPES, formatFrame, symbolizeChain, deduplicateSamples, deriveCapabilities, TRACE_CACHE_VERSION } = require(resolve('trace_parser.js'));
 const { activeTaskSeries, buildWorkerSpans, attachCpuSamples, buildActiveTaskTimeline,
         computeSchedulingDelays, buildSpanData, analyzeAllocations,
         globalQueueSeries } = require(resolve('trace_analysis.js'));
@@ -225,7 +225,7 @@ function accumulateTrace(acc, trace, sourceFile) {
   attachCpuSamples(trace.cpuSamples, spans.workerSpans);
   const taskTimeline = buildActiveTaskTimeline(trace.taskSpawnTimes, trace.taskTerminateTimes);
   const activeTaskSamples = activeTaskSeries(trace, taskTimeline);
-  const schedDelays = computeSchedulingDelays(spans.workerSpans, workerIds, spans.wakesByTask);
+  const schedDelays = computeSchedulingDelays(spans.workerSpans, workerIds, spans.wakesByTask, { completeWindow: trace.completeWindow ?? null });
 
   // Scalars
   for (const w of workerIds) acc.workerIds.add(w);
@@ -993,7 +993,8 @@ async function parseWorkerMain(traceFile, cachePath) {
   const stream = fs.createWriteStream(tmpPath);
   function writeLine(obj) { stream.write(JSON.stringify(obj) + '\n'); }
 
-  writeLine({ t: 'm', d: {
+  // `t` then `v` first: parseTrace checks this prefix to validate the cache.
+  writeLine({ t: 'm', v: TRACE_CACHE_VERSION, d: {
     magic: trace.magic, version: trace.version,
     minTs: trace.minTs, maxTs: trace.maxTs,
     recordMinTs: trace.recordMinTs, recordMaxTs: trace.recordMaxTs,
@@ -1002,6 +1003,7 @@ async function parseWorkerMain(traceFile, cachePath) {
     hasCpuTime: trace.hasCpuTime, hasSchedWait: trace.hasSchedWait, hasTaskTracking: trace.hasTaskTracking,
     hasFullTaskCoverage: trace.hasFullTaskCoverage, hasLocalQueueDepth: trace.hasLocalQueueDepth, hasTaskLifetimes: trace.hasTaskLifetimes,
     sealedFiles: trace.sealedFiles, incompleteFiles: trace.incompleteFiles,
+    completeWindow: trace.completeWindow ?? null,
     spawnLocations: mapToEntries(trace.spawnLocations),
     taskSpawnLocs: mapToEntries(trace.taskSpawnLocs),
     taskSpawnTimes: mapToEntries(trace.taskSpawnTimes),
@@ -1080,7 +1082,7 @@ function analyzeWorkerMain(cachePath) {
   attachCpuSamples(trace.cpuSamples, spans.workerSpans);
   const taskTimeline = buildActiveTaskTimeline(trace.taskSpawnTimes, trace.taskTerminateTimes);
   const activeTaskSamples = activeTaskSeries(trace, taskTimeline);
-  const schedDelays = computeSchedulingDelays(spans.workerSpans, wids, spans.wakesByTask);
+  const schedDelays = computeSchedulingDelays(spans.workerSpans, wids, spans.wakesByTask, { completeWindow: trace.completeWindow ?? null });
   const onCpu = trace.cpuSamples.filter(s => s.source === 0);
   const offCpu = trace.cpuSamples.filter(s => s.source === 1);
   const offCpuSplit = groupOffCpuSamples(offCpu, trace.callframeSymbols);

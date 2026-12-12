@@ -2264,18 +2264,23 @@ function pollWakesBruteForce(
         bi = -1;
       while (lo <= hi) {
         const mid = (lo + hi) >> 1;
-        if (wakes[mid]!.timestamp <= s.start) {
+        if (wakes[mid]!.timestamp < s.start) {
           bi = mid;
           lo = mid + 1;
         } else hi = mid - 1;
       }
-      if (bi >= 0) {
+      // A wake explains only the first poll that starts after it; one at a
+      // poll's own start lands within that poll.
+      const consumed =
+        bi >= 0 && polls.slice(0, pi).some((p) => p.start > wakes[bi]!.timestamp && p.start < s.start);
+      if (bi >= 0 && !consumed) {
         const w = wakes[bi]!;
+        // At a shared boundary the wake lands within the later poll, the one
+        // starting at it: the last earlier poll containing it wins.
         let effectiveWake = w.timestamp;
         for (let j = 0; j < pi; j++) {
           if (w.timestamp >= polls[j]!.start && w.timestamp <= polls[j]!.end) {
             effectiveWake = polls[j]!.end;
-            break;
           }
         }
         const delay = s.start - effectiveWake;
@@ -2368,37 +2373,32 @@ describe("computePollWakes", () => {
     ).toBeTruthy();
   });
 
-  it("wake on a shared poll boundary matches first-match (lowest-index) semantics", () => {
-    // A wake landing on a shared poll boundary (poll0.end == poll1.start == t)
-    // is contained by BOTH adjacent polls. The original O(P^2) loop took the
-    // FIRST (lowest-index) match, so effectiveWake = poll0.end == t (no bump).
-    // The binary search finds the rightmost poll with start <= t (poll1), so it
-    // must walk left to poll0 to stay faithful. Without that walk it would
-    // wrongly report poll1.end.
+  it("wake on a shared poll boundary lands within the poll starting at it", () => {
+    // A wake on a shared poll boundary (poll0.end == poll1.start == t) lands
+    // within poll1, the during-poll convention computeSchedulingDelays and the
+    // columnar store use, so the next poll measures from poll1's end. poll1
+    // does not also take it as its own.
     const polls = [
       { start: 0, end: 10 },
       { start: 10, end: 20 },
       { start: 30, end: 40 },
     ];
     const wakes = [{ timestamp: 10, wakerTaskId: 7 }];
-    const out = computePollWakes(polls, wakes);
-    expect(
-      out[2] && out[2].effectiveWake === 10,
-      `pollWakes: shared-boundary effectiveWake should be 10 (first match), got ${out[2] && out[2].effectiveWake}`,
-    ).toBeTruthy();
+    const eff = (out: ReturnType<typeof computePollWakes>) => out.map((m) => (m ? m.effectiveWake : null));
+    expect(eff(computePollWakes(polls, wakes))).toEqual([null, null, 20]);
+    const ws = { 0: { polls: polls.map((p) => ({ taskId: 1, ...p })) } };
+    const sd = computeSchedulingDelays(ws, [0], { 1: wakes });
+    // Same answer as the list: 30 - 20.
+    expect(sd.map((d) => [d.pollTime, d.delay])).toEqual([[30, 10]]);
 
-    // Zero-width poll chain all touching t=10: lowest-index match is poll0.
+    // Zero-width poll chain all touching t=10: the last of them contains it.
     const chain = [
       { start: 0, end: 10 },
       { start: 10, end: 10 },
       { start: 10, end: 20 },
       { start: 30, end: 40 },
     ];
-    const cout = computePollWakes(chain, wakes);
-    expect(
-      cout[3] && cout[3].effectiveWake === 10,
-      `pollWakes: boundary-chain effectiveWake should be 10, got ${cout[3] && cout[3].effectiveWake}`,
-    ).toBeTruthy();
+    expect(eff(computePollWakes(chain, wakes))).toEqual([null, null, null, 20]);
   });
 });
 
