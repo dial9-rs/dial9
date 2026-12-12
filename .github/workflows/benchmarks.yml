@@ -94,7 +94,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      # No Rust cache: this tracking-only job runs on pushes to main, and the
+      # 10 GB repository cache is kept for the jobs that gate merges.
 
       - name: Allow perf_event_open
         run: sudo sysctl -w kernel.perf_event_paranoid=1
