@@ -210,6 +210,54 @@ function boot(): void {
   const toasts = createToasts(shell.toastRegion);
   toastsRef = toasts;
 
+  // The toolbar's dropdowns (red flags, info) float over the timeline, so
+  // Escape closes them before it clears the task selection, and so does a
+  // press anywhere outside them (another menu's button included) or focus
+  // moving elsewhere in the app. The press still reaches what is under it, as
+  // with any light-dismiss popup. Top-level menus only: the red-flags panel's
+  // detector groups are nested <details> that stay open while it is closed.
+  const openToolbarMenus = (): HTMLDetailsElement[] => [
+    ...root.querySelectorAll<HTMLDetailsElement>(
+      ".d9-toolbar details.d9-redflags-menu[open], .d9-toolbar details.d9-info-menu[open]",
+    ),
+  ];
+  const closeToolbarMenusOutside = (target: Node | null): void => {
+    for (const menu of openToolbarMenus()) {
+      if (target === null || !menu.contains(target)) menu.open = false;
+    }
+  };
+  // Capture, so a lane or rail handler that stops the event on its way up
+  // cannot keep a menu open over it.
+  document.addEventListener(
+    "pointerdown",
+    (event) => closeToolbarMenusOutside(event.target instanceof Node ? event.target : null),
+    true,
+  );
+  // Focus outside the app root is not a move away: the clipboard fallback in
+  // copyText focuses a textarea on <body> while the info menu's copy runs.
+  document.addEventListener(
+    "focusin",
+    (event) => {
+      if (event.target instanceof Node && root.contains(event.target)) {
+        closeToolbarMenusOutside(event.target);
+      }
+    },
+    true,
+  );
+  esc.register({
+    name: "toolbar-menus",
+    priority: ESC_PRIORITY.popup,
+    isOpen: () => openToolbarMenus().length > 0,
+    close: () => {
+      for (const menu of openToolbarMenus()) {
+        // Hand focus back to the menu's button rather than drop it on <body>.
+        const hadFocus = menu.contains(document.activeElement);
+        menu.open = false;
+        if (hadFocus) menu.querySelector<HTMLElement>(":scope > summary")?.focus();
+      }
+    },
+  });
+
   // Region-analysis panel: flamegraph / blocking-calls / heap for a Shift+drag
   // region or a whole-trace toolbar open. Renders into the inspector Stack tab
   // (passed as an inspector dep below). Created after the toast region so

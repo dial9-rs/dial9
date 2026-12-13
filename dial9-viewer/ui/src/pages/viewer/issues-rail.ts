@@ -11,10 +11,11 @@
 
 import { html, nothing, type TemplateResult } from "lit-html";
 import { classMap } from "lit-html/directives/class-map.js";
+import { ref } from "lit-html/directives/ref.js";
 import type { ViewerStore } from "../../store/store.js";
 import type { StoreState } from "../../types/state.js";
 import type { IssueColKey, PoiSortKey, RailTab, TaskSortKey } from "../../types/state.js";
-import type { PointOfInterestType } from "../../types/trace.js";
+import type { PointOfInterest, PointOfInterestType } from "../../types/trace.js";
 import type { KeyBinding } from "../../lib/interact/keyboard.js";
 import { deriveLaneData } from "../../components/canvas/lanes/index.js";
 import { spawnLocLabel } from "./task-detail-model.js";
@@ -28,6 +29,8 @@ import {
   parsePoiFilter,
   parsePoiWorstN,
   parseSpawnThresholdUs,
+  poiAnchor,
+  poiIndexForAnchor,
   poiJump,
   stepIndex,
   worstNLabel,
@@ -242,6 +245,41 @@ function fixedLayout(
   return { fixed, tableStyle, colgroup };
 }
 
+/** A lit `ref` callback. */
+type RefCallback = (el: Element | undefined) => void;
+
+/**
+ * A ref callback that runs `act` on the first element it is given. Each
+ * request installs a fresh one, which lit calls once that element renders and
+ * never again on later repaints, so a pan never fights the user's own rail
+ * scrolling. `act` runs after the render: lit calls a ref before a new
+ * template's fragment (e.g. the issues table after a tab switch) is attached.
+ */
+function once(act: (el: Element) => void): RefCallback {
+  let done = false;
+  return (el) => {
+    if (done || el === undefined) return;
+    done = true;
+    queueMicrotask(() => {
+      if (el.isConnected) act(el);
+    });
+  };
+}
+
+const NOOP_REF: RefCallback = () => {};
+
+/** Scroll a rail row into its list just far enough to clear the sticky header
+ *  and the bottom edge; a row already in full view does not move. */
+function revealRow(row: Element): void {
+  const list = row.closest(".d9-rail-list");
+  if (list === null) return;
+  const view = list.getBoundingClientRect();
+  const top = list.querySelector("thead th")?.getBoundingClientRect().bottom ?? view.top;
+  const r = row.getBoundingClientRect();
+  if (r.top < top) list.scrollTop -= top - r.top;
+  else if (r.bottom > view.bottom) list.scrollTop += r.bottom - view.bottom;
+}
+
 export interface IssuesRailController {
   /** The rail template for one render pass (reads live store state). */
   template(state: StoreState): TemplateResult;
@@ -254,6 +292,16 @@ export interface IssuesRailController {
    * visible, not merely time-aligned.
    */
   setRevealWorker(reveal: (workerId: number) => void): void;
+  /** List one detector on the Issues tab (in the rail's current sort),
+   *  scrolled to its top (the red-flags panel's "More in the issues rail").
+   *  Like the filter control it drops the current issue row and its
+   *  highlight; the view and the task/poll selection stay. */
+  showInRail(filter: PointOfInterestType): void;
+  /** List one detector and jump to one of its points (a toolbar red-flags
+   *  occurrence), exactly as clicking its row does. Matched by its stable
+   *  anchor, since the rail may hold a list of a different length; a point
+   *  the rail does not hold is handled as `showInRail`. */
+  jumpToOccurrence(filter: PointOfInterestType, poi: PointOfInterest): void;
   /** No live resources; present for symmetry with the track controllers. */
   dispose(): void;
 }
@@ -316,6 +364,26 @@ export function createIssuesRail(store: ViewerStore): IssuesRailController {
    */
   let revealWorker: (workerId: number) => void = () => {};
 
+  /** One-shot follow-ups for the next render: bring the selected row into
+   *  the rail's scroll box, and reset the issues list to its top. */
+  let onSelectedRowRender: RefCallback = NOOP_REF;
+  let onListRender: RefCallback = NOOP_REF;
+  const revealSelectedRow = (): void => {
+    onSelectedRowRender = once(revealRow);
+  };
+  const scrollListToTop = (): void => {
+    onListRender = once((list) => {
+      list.scrollTop = 0;
+    });
+  };
+
+  /** Switch the Issues tab to one detector. Like the filter control, this
+   *  keeps the user's sort and drops the current issue. */
+  function listDetector(filter: PointOfInterestType): void {
+    setTab("issues");
+    deselectIssue({ filter });
+  }
+
   /** Center + select on the POI at absolute `index` of the retained list.
    *  Indexes `sorted`, not `rows`: `n`/`p` step the whole list while only a
    *  window around the cursor is ever formatted. */
@@ -345,8 +413,10 @@ export function createIssuesRail(store: ViewerStore): IssuesRailController {
     store.update("poi", { index });
     // Moving the time window is not enough: the lanes box scrolls
     // independently, so a POI on a lane below the fold would leave the user
-    // looking at an unchanged screen.
+    // looking at an unchanged screen. Likewise the rail: a jump from `n`/`p`
+    // or the toolbar can land on a row scrolled out of the list.
     revealWorker(poi.worker);
+    revealSelectedRow();
   }
 
   /** Select a task and reveal it: frame its lifetime horizontally, scroll to
@@ -372,6 +442,7 @@ export function createIssuesRail(store: ViewerStore): IssuesRailController {
     });
     store.update("poi", { taskIndex: index });
     if (task.firstPollWorker >= 0) revealWorker(task.firstPollWorker);
+    revealSelectedRow();
   }
 
   /**
@@ -568,12 +639,24 @@ export function createIssuesRail(store: ViewerStore): IssuesRailController {
           onResizeDown,
           taskCols,
           issueCols,
+          selectedRowRef: onSelectedRowRender,
+          issueListRef: onListRender,
         },
       );
     },
     keyBindings,
     setRevealWorker(reveal: (workerId: number) => void): void {
       revealWorker = reveal;
+    },
+    showInRail(filter: PointOfInterestType): void {
+      listDetector(filter);
+      scrollListToTop();
+    },
+    jumpToOccurrence(filter: PointOfInterestType, target: PointOfInterest): void {
+      listDetector(filter);
+      const index = poiIndexForAnchor(viewModel(store.getState()).sorted, poiAnchor(target));
+      if (index >= 0) jumpTo(index);
+      else scrollListToTop();
     },
     dispose(): void {
       cacheVm = null;
@@ -629,6 +712,10 @@ interface RailHandlers {
   onResizeDown(e: MouseEvent): void;
   taskCols: ColResizeHandlers<TaskSortKey>;
   issueCols: ColResizeHandlers<IssueColKey>;
+  /** Ref for the selected row of either table (see `once`). */
+  selectedRowRef: RefCallback;
+  /** Ref for the issues list's scroll box (see `once`). */
+  issueListRef: RefCallback;
 }
 
 /** The tab strip switching Issues vs Tasks. */
@@ -860,7 +947,7 @@ function railTable(
 ): TemplateResult {
   const layout = fixedLayout(ISSUE_COL_KEYS, colWidths);
   return html`
-    <div class="d9-rail-list">
+    <div class="d9-rail-list" ${ref(h.issueListRef)}>
       <table
         class=${classMap({ "d9-rail-table": true, "d9-cols-fixed": layout.fixed })}
         style=${layout.tableStyle}
@@ -917,6 +1004,7 @@ function railTable(
                 aria-selected=${abs === vm.index ? "true" : "false"}
                 title=${`${row.worker} · ${row.kind} · ${row.time} · ${row.duration}`}
                 @click=${() => h.jumpTo(abs)}
+                ${abs === vm.index ? ref(h.selectedRowRef) : nothing}
               >
                 <td class="d9-rail-dot-cell">
                   <span
@@ -1028,6 +1116,7 @@ function taskTable(
                 role="option"
                 aria-selected=${abs === vm.index ? "true" : "false"}
                 @click=${() => h.jumpToTask(abs)}
+                ${abs === vm.index ? ref(h.selectedRowRef) : nothing}
               >
                 <td class="d9-task-id" title="" @pointerenter=${titleWhenClipped}>${row.id}</td>
                 <td class="d9-task-loc" title="" @pointerenter=${titleWhenClipped}>
