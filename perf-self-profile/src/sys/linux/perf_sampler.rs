@@ -380,7 +380,12 @@ impl PerfSamplerImpl {
                 // kernel context; kernel callchain frames are filtered at
                 // parse time via USER_ADDR_LIMIT.
                 attr.sample_period = period;
-                attr.wakeup_events = 1;
+                // Leave `wakeup_events` at 0: it only trades a poll/epoll
+                // wakeup for the reader, and nothing here polls the fd --
+                // samples are drained by checking the ring. Setting it to
+                // 1 queues a deferred wakeup in the kernel on every sample
+                // (every context switch, for the sched profiler) for no
+                // benefit.
                 attr.set_sample_id_all(1);
             }
             SamplingMode::FrequencyHz(hz) => {
@@ -895,6 +900,20 @@ mod tests {
             u64::MAX - 128,
         ];
         assert!(filter_callchain(&markers, true).0.is_empty());
+    }
+
+    /// Period mode must not ask the kernel to wake a poll reader per
+    /// sample: nothing polls these fds (draining checks the ring), so
+    /// `wakeup_events = 1` only queued a deferred wakeup on every sched
+    /// event. Regression test for dial9#1210.
+    #[test]
+    fn period_mode_does_not_request_a_wakeup_per_sample() {
+        let config = SamplerConfig::default()
+            .event_source(EventSource::SwContextSwitches)
+            .sampling(crate::SamplingMode::Period(1));
+        let attr = PerfSamplerImpl::build_attr(&config).expect("build attr");
+        assert_eq!(attr.sample_period, 1);
+        assert_eq!(attr.wakeup_events, 0);
     }
 
     #[test]
