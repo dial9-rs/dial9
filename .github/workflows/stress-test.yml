@@ -27,7 +27,15 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: dtolnay/rust-toolchain@1.94.1
+      # Read-only reuse of the cache CI's `build` job saves on main (same
+      # toolchain, env and paths, so the same key); this job compiles a subset
+      # of those targets. Saving its own copy cost ~1.2 GB of the 10 GB
+      # repository cache.
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          shared-key: build
+          cache-bin: "false"
+          save-if: "false"
       - name: Enable perf_event_open and kallsyms
         run: |
           sudo sysctl kernel.perf_event_paranoid=1
@@ -56,7 +64,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 75
     env:
-      RUST_BACKTRACE: 1
       AWS_ENDPOINT_URL: http://localhost:8000
       AWS_ACCESS_KEY_ID: local
       AWS_SECRET_ACCESS_KEY: local
@@ -70,10 +77,18 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: dtolnay/rust-toolchain@1.94.1
+      # Read-only reuse of CI's `trace-integrity` cache, which builds the same
+      # release metrics-service. RUST_BACKTRACE is set on the loop step rather
+      # than the job because RUST* variables are part of the cache key.
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          shared-key: trace-integrity
+          save-if: "false"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
+          cache: npm
+          cache-dependency-path: dial9-viewer/ui/package-lock.json
       - name: Enable perf_event_open and kallsyms
         run: |
           sudo sysctl kernel.perf_event_paranoid=1
@@ -87,6 +102,8 @@ jobs:
         run: npx vitest run tests/core/task_lifecycle.test.ts
         working-directory: dial9-viewer/ui
       - name: Loop demo regeneration + integrity checks
+        env:
+          RUST_BACKTRACE: 1
         run: |
           DURATION_MIN='${{ inputs.duration_minutes || '60' }}'
           # Leave a few minutes of headroom under timeout-minutes for the final

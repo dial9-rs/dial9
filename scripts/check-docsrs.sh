@@ -15,6 +15,10 @@ TARGET=$(rustup target list --installed --toolchain nightly | head -1)
 # feature resolution.
 WORKSPACE_METADATA=$(cargo metadata --no-deps --format-version 1)
 LOCAL_OVERRIDES="$(pwd)/target/docsrs-local-overrides.toml"
+# One target directory for every package's docs build. Each packaged crate
+# still resolves its own features; sharing only lets the dependencies those
+# builds have in common compile once instead of once per package.
+DOCSRS_TARGET_DIR="${DOCSRS_TARGET_DIR:-$(pwd)/target/docsrs}"
 mkdir -p "$(dirname "$LOCAL_OVERRIDES")"
 jq -r '
     ["[patch.crates-io]"] +
@@ -39,10 +43,10 @@ check_package() {
         # where that nested invocation discovers them.
         mkdir -p "$package_dir/.cargo"
         cp "$LOCAL_OVERRIDES" "$package_dir/.cargo/config.toml"
-        (cd "$package_dir" && cargo +nightly docs-rs --target "$TARGET")
+        (cd "$package_dir" && cargo +nightly docs-rs --target "$TARGET" --target-dir "$DOCSRS_TARGET_DIR")
     else
         echo "  ⚠ cargo package failed, falling back to workspace build"
-        cargo +nightly docs-rs -p "$pkg_name" --target "$TARGET"
+        cargo +nightly docs-rs -p "$pkg_name" --target "$TARGET" --target-dir "$DOCSRS_TARGET_DIR"
     fi
 }
 
