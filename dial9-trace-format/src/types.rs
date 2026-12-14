@@ -683,11 +683,18 @@ impl<'a> DynamicMapRef<'a> {
 impl<'a> FieldValueRef<'a> {
     /// Decode a value of the given type, borrowing from `data` at `offset`.
     /// Returns (value, bytes_consumed).
+    #[inline]
     pub fn decode(field_type: FieldType, data: &'a [u8], offset: usize) -> Option<(Self, usize)> {
         Self::decode_depth(field_type, data, offset, 0)
     }
 
     /// Depth-limited decode. Returns `None` when recursion exceeds budget.
+    ///
+    /// `#[inline]` so each calling crate gets its own copy, specialized for the
+    /// depth it is called with. Arms that need a call or a loop tail-call an
+    /// `#[inline(never)]` helper, so that copy decodes the fixed-width and
+    /// varint scalars, most event fields, without spilling registers.
+    #[inline]
     fn decode_depth(
         field_type: FieldType,
         data: &'a [u8],
@@ -708,12 +715,7 @@ impl<'a> FieldValueRef<'a> {
                 Some((FieldValueRef::F64(v), 8))
             }
             FieldType::Bool => Some((FieldValueRef::Bool(*d.first()? != 0), 1)),
-            FieldType::String => {
-                let len = u32::from_le_bytes(d.get(..4)?.try_into().ok()?) as usize;
-                let bytes = d.get(4..4 + len)?;
-                let s = std::str::from_utf8(bytes).ok()?;
-                Some((FieldValueRef::String(s), 4 + len))
-            }
+            FieldType::String => Self::decode_string(d),
             FieldType::Bytes => {
                 let len = u32::from_le_bytes(d.get(..4)?.try_into().ok()?) as usize;
                 let bytes = d.get(4..4 + len)?;
@@ -740,92 +742,129 @@ impl<'a> FieldValueRef<'a> {
                 let v = u32::from_le_bytes(d.get(..4)?.try_into().ok()?);
                 Some((FieldValueRef::Varint(v as u64), 4))
             }
-            // StackFrames: scan to find end position, then wrap as zero-copy ref.
-            FieldType::StackFrames => {
-                let count = u32::from_le_bytes(d.get(..4)?.try_into().ok()?) as usize;
-                let data_len = count * 8;
-                let pos = 4 + data_len;
-                d.get(4..pos)?; // bounds check
-                Some((
-                    FieldValueRef::StackFrames(StackFramesRef {
-                        data: &d[4..pos],
-                        count: count as u32,
-                    }),
-                    pos,
-                ))
-            }
-            FieldType::StringMap => {
-                let count = u32::from_le_bytes(d.get(..4)?.try_into().ok()?) as usize;
-                if count > MAX_DECODE_CONTAINER_ELEMENTS {
-                    return None;
-                }
-                let mut pos = 4usize;
-                for _ in 0..count {
-                    let klen = u32::from_le_bytes(d.get(pos..pos.checked_add(4)?)?.try_into().ok()?)
-                        as usize;
-                    pos = pos.checked_add(4)?.checked_add(klen)?;
-                    // Bounds-check that the key data is within `d`
-                    d.get(pos.checked_sub(klen)?..pos)?;
-                    let vlen = u32::from_le_bytes(d.get(pos..pos.checked_add(4)?)?.try_into().ok()?)
-                        as usize;
-                    pos = pos.checked_add(4)?.checked_add(vlen)?;
-                    // Bounds-check that the value data is within `d`
-                    d.get(pos.checked_sub(vlen)?..pos)?;
-                }
-                Some((
-                    FieldValueRef::StringMap(StringMapRef {
-                        data: &d[4..pos],
-                        count: count as u32,
-                    }),
-                    pos,
-                ))
-            }
+            FieldType::StackFrames => Self::decode_stack_frames(d),
+            FieldType::StringMap => Self::decode_string_map(d),
             FieldType::DynamicList | FieldType::OptionalDynamicList => {
-                let count = u32::from_le_bytes(d.get(..4)?.try_into().ok()?) as usize;
-                if count > MAX_DECODE_CONTAINER_ELEMENTS {
-                    return None;
-                }
-                let mut pos = 4;
-                let mut items = Vec::with_capacity(count.min(d.len() / 2));
-                for _ in 0..count {
-                    let tag = *d.get(pos)?;
-                    pos += 1;
-                    let ft = FieldType::from_tag(tag)?;
-                    let (val, consumed) = Self::decode_depth(ft, data, offset + pos, depth + 1)?;
-                    pos += consumed;
-                    items.push(val);
-                }
-                Some((FieldValueRef::List(DynamicListRef(items)), pos))
+                Self::decode_list(data, offset, depth)
             }
             FieldType::DynamicMap | FieldType::OptionalDynamicMap => {
-                let count = u32::from_le_bytes(d.get(..4)?.try_into().ok()?) as usize;
-                if count > MAX_DECODE_CONTAINER_ELEMENTS {
-                    return None;
-                }
-                let mut pos = 4;
-                let mut pairs = Vec::with_capacity(count.min(d.len() / 4));
-                for _ in 0..count {
-                    let key_tag = *d.get(pos)?;
-                    pos += 1;
-                    let key_ft = FieldType::from_tag(key_tag)?;
-                    let (key, key_consumed) =
-                        Self::decode_depth(key_ft, data, offset + pos, depth + 1)?;
-                    pos += key_consumed;
-
-                    let val_tag = *d.get(pos)?;
-                    pos += 1;
-                    let val_ft = FieldType::from_tag(val_tag)?;
-                    let (val, val_consumed) =
-                        Self::decode_depth(val_ft, data, offset + pos, depth + 1)?;
-                    pos += val_consumed;
-
-                    pairs.push((key, val));
-                }
-                Some((FieldValueRef::Map(DynamicMapRef(pairs)), pos))
+                Self::decode_map(data, offset, depth)
             }
             // Optional variants: decode using the inner type.
-            _ => Self::decode_depth(field_type.inner(), data, offset, depth),
+            _ => Self::decode_optional(field_type, data, offset, depth),
         }
+    }
+
+    #[inline(never)]
+    fn decode_string(d: &'a [u8]) -> Option<(Self, usize)> {
+        let len = u32::from_le_bytes(d.get(..4)?.try_into().ok()?) as usize;
+        let bytes = d.get(4..4 + len)?;
+        let s = std::str::from_utf8(bytes).ok()?;
+        Some((FieldValueRef::String(s), 4 + len))
+    }
+
+    /// StackFrames: scan to find end position, then wrap as zero-copy ref.
+    #[inline(never)]
+    fn decode_stack_frames(d: &'a [u8]) -> Option<(Self, usize)> {
+        let count = u32::from_le_bytes(d.get(..4)?.try_into().ok()?) as usize;
+        let data_len = count * 8;
+        let pos = 4 + data_len;
+        d.get(4..pos)?; // bounds check
+        Some((
+            FieldValueRef::StackFrames(StackFramesRef {
+                data: &d[4..pos],
+                count: count as u32,
+            }),
+            pos,
+        ))
+    }
+
+    #[inline(never)]
+    fn decode_string_map(d: &'a [u8]) -> Option<(Self, usize)> {
+        let count = u32::from_le_bytes(d.get(..4)?.try_into().ok()?) as usize;
+        if count > MAX_DECODE_CONTAINER_ELEMENTS {
+            return None;
+        }
+        let mut pos = 4usize;
+        for _ in 0..count {
+            let klen =
+                u32::from_le_bytes(d.get(pos..pos.checked_add(4)?)?.try_into().ok()?) as usize;
+            pos = pos.checked_add(4)?.checked_add(klen)?;
+            // Bounds-check that the key data is within `d`
+            d.get(pos.checked_sub(klen)?..pos)?;
+            let vlen =
+                u32::from_le_bytes(d.get(pos..pos.checked_add(4)?)?.try_into().ok()?) as usize;
+            pos = pos.checked_add(4)?.checked_add(vlen)?;
+            // Bounds-check that the value data is within `d`
+            d.get(pos.checked_sub(vlen)?..pos)?;
+        }
+        Some((
+            FieldValueRef::StringMap(StringMapRef {
+                data: &d[4..pos],
+                count: count as u32,
+            }),
+            pos,
+        ))
+    }
+
+    /// Called only from `decode_depth`, after its depth check.
+    #[inline(never)]
+    fn decode_list(data: &'a [u8], offset: usize, depth: usize) -> Option<(Self, usize)> {
+        let d = data.get(offset..)?;
+        let count = u32::from_le_bytes(d.get(..4)?.try_into().ok()?) as usize;
+        if count > MAX_DECODE_CONTAINER_ELEMENTS {
+            return None;
+        }
+        let mut pos = 4;
+        let mut items = Vec::with_capacity(count.min(d.len() / 2));
+        for _ in 0..count {
+            let tag = *d.get(pos)?;
+            pos += 1;
+            let ft = FieldType::from_tag(tag)?;
+            let (val, consumed) = Self::decode_depth(ft, data, offset + pos, depth + 1)?;
+            pos += consumed;
+            items.push(val);
+        }
+        Some((FieldValueRef::List(DynamicListRef(items)), pos))
+    }
+
+    /// Called only from `decode_depth`, after its depth check.
+    #[inline(never)]
+    fn decode_map(data: &'a [u8], offset: usize, depth: usize) -> Option<(Self, usize)> {
+        let d = data.get(offset..)?;
+        let count = u32::from_le_bytes(d.get(..4)?.try_into().ok()?) as usize;
+        if count > MAX_DECODE_CONTAINER_ELEMENTS {
+            return None;
+        }
+        let mut pos = 4;
+        let mut pairs = Vec::with_capacity(count.min(d.len() / 4));
+        for _ in 0..count {
+            let key_tag = *d.get(pos)?;
+            pos += 1;
+            let key_ft = FieldType::from_tag(key_tag)?;
+            let (key, key_consumed) = Self::decode_depth(key_ft, data, offset + pos, depth + 1)?;
+            pos += key_consumed;
+
+            let val_tag = *d.get(pos)?;
+            pos += 1;
+            let val_ft = FieldType::from_tag(val_tag)?;
+            let (val, val_consumed) = Self::decode_depth(val_ft, data, offset + pos, depth + 1)?;
+            pos += val_consumed;
+
+            pairs.push((key, val));
+        }
+        Some((FieldValueRef::Map(DynamicMapRef(pairs)), pos))
+    }
+
+    /// Optional variants: decode using the inner type.
+    #[inline(never)]
+    fn decode_optional(
+        field_type: FieldType,
+        data: &'a [u8],
+        offset: usize,
+        depth: usize,
+    ) -> Option<(Self, usize)> {
+        Self::decode_depth(field_type.inner(), data, offset, depth)
     }
 
     /// Convert this zero-copy field value into an owned [`FieldValue`].
@@ -1501,5 +1540,33 @@ mod tests {
             result.is_none(),
             "deeply nested DynamicList should hit depth limit and return None"
         );
+    }
+
+    /// The depth limit also applies to a scalar leaf, which `decode_depth`
+    /// decodes without calling a helper.
+    #[test]
+    fn field_value_ref_decode_depth_limit_scalar_leaf() {
+        // `lists` nested one-element DynamicLists around a Varint, which is
+        // decoded at depth `lists`.
+        fn varint_in_lists(lists: usize) -> Vec<u8> {
+            let mut out = vec![0x05];
+            for _ in 0..lists {
+                let mut outer = 1u32.to_le_bytes().to_vec();
+                outer.push(if out.len() == 1 {
+                    FieldType::Varint as u8
+                } else {
+                    FieldType::DynamicList as u8
+                });
+                outer.extend_from_slice(&out);
+                out = outer;
+            }
+            out
+        }
+        let ok = varint_in_lists(MAX_DECODE_RECURSION_DEPTH);
+        let (_, consumed) = FieldValueRef::decode(FieldType::DynamicList, &ok, 0)
+            .expect("a Varint at the depth limit decodes");
+        assert_eq!(consumed, ok.len());
+        let too_deep = varint_in_lists(MAX_DECODE_RECURSION_DEPTH + 1);
+        assert!(FieldValueRef::decode(FieldType::DynamicList, &too_deep, 0).is_none());
     }
 }
