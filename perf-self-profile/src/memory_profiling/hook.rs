@@ -108,6 +108,14 @@ fn initialize_sampling_state(state: &mut SamplingState, inner: &MemoryProfilerIn
     state.rng = SplitMix64::new(seed);
     state.next_sample_bytes = next_gap(&mut state.rng, inner.sample_rate_bytes);
     state.initialized = true;
+    // Register the teardown guard on the thread's first allocation, not only
+    // on its first free or sampled allocation. Otherwise a thread that made
+    // only unsampled allocations reaches TLS teardown unguarded, and a free
+    // after `sdd` destroyed its collector panics in `dealloc`. The guard still
+    // needs one hook call before that point; see `opt_out.rs`.
+    if inner.liveset.is_some() {
+        crate::memory_profiling::opt_out::check_shutdown();
+    }
 }
 
 /// Draw the next bytes-until-sample gap.
