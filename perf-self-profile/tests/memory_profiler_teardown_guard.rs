@@ -61,7 +61,11 @@ unsafe impl GlobalAlloc for Routed {
 
 #[test]
 fn sampled_free_after_sdd_teardown_takes_the_shutdown_path() {
-    let rec = recorder(MemoryBuffer::new(1 << 20).expect("memory buffer")).build();
+    // Paused so the flush thread doesn't drain: the test drains, so it must be
+    // the only consumer of the late free. The allocator hooks run either way.
+    let rec = recorder(MemoryBuffer::new(1 << 20).expect("memory buffer"))
+        .paused()
+        .build();
     let _guard = MemoryProfiler::from_config(
         MemoryProfilingConfig::builder()
             .sample_rate_bytes(64 << 10)
@@ -91,18 +95,24 @@ fn sampled_free_after_sdd_teardown_takes_the_shutdown_path() {
     .join()
     .expect("worker thread, including TLS teardown");
 
-    let shared = rec.shared().expect("enabled recorder");
+    let shared = rec.shared().expect("live recorder");
     shared.flush_sources();
+    let mut sampled_alloc = false;
     let mut freed = false;
     for bytes in drain_encoded_batches(shared) {
         Decoder::new(&bytes)
             .expect("trace header")
             .for_each_event(|raw| {
                 let event: Value = raw.deserialize().expect("decode event");
+                sampled_alloc |= event["event"] == "AllocEvent" && event["addr"] == addr;
                 freed |= event["event"] == "FreeEvent" && event["addr"] == addr;
             })
             .expect("decode trace");
     }
+    assert!(
+        sampled_alloc,
+        "the 8 MiB allocation must be sampled, or the late free has nothing to account"
+    );
     assert!(
         freed,
         "the late free must be accounted through the shutdown drain"
