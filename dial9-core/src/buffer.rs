@@ -3647,6 +3647,45 @@ mod tests {
         assert!(!writer.should_drain());
     }
 
+    /// A drain rotation whose seal fails with an error other than `NotFound`
+    /// leaves the writer `Finished`. Once the next drain deadline passes,
+    /// `should_drain()` must stay false, or the flush loop bumps the drain
+    /// epoch and calls `drained()` every other cycle (#1109).
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn test_failed_drain_seal_stops_drains() {
+        use metrique_timesource::{TimeSource, tokio::set_time_source_for_current_runtime};
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = set_time_source_for_current_runtime(TimeSource::tokio(std::time::UNIX_EPOCH));
+
+        let dir = TempDir::new().unwrap();
+        let mut writer = DiskBuffer::builder()
+            .base_path(dir.path())
+            .max_file_size(u64::MAX)
+            .max_total_size(100_000)
+            .rotation_period(Duration::from_secs(60))
+            .build()
+            .unwrap();
+        writer.write_encoded_batch(&test_batch()).unwrap();
+
+        // Read-only directory: the `.active -> .bin` rename fails with PermissionDenied
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        tokio::time::advance(Duration::from_secs(61)).await;
+        assert!(writer.should_drain());
+        let err = writer.drained().unwrap_err();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+        assert!(matches!(writer.state, WriterState::Finished));
+
+        tokio::time::advance(Duration::from_secs(61)).await;
+        assert!(
+            !writer.should_drain(),
+            "a writer finished by a failed seal must not request drains \
+             after its deadlines expire"
+        );
+        assert!(!writer.drained().unwrap());
+    }
+
     /// Across a process restart, retained `.bin`/`.bin.gz` artifacts from the
     /// previous lifetime must count toward `max_total_size`. Without this, a
     /// crash-restart loop grows the trace directory unbounded.
