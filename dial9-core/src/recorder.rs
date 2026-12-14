@@ -701,6 +701,203 @@ mod tests {
         );
     }
 
+    /// `graceful_shutdown` returns once its drain timeout runs out, even while a
+    /// processor's blocking work (a symbolize or gzip call) is still running.
+    /// The rest of that segment's pipeline does not run, and the segment stays
+    /// on disk. Real time, not paused: the wait being bounded is the worker
+    /// runtime's shutdown, which no test clock drives.
+    #[cfg(feature = "pipeline")]
+    #[test]
+    fn graceful_shutdown_does_not_wait_for_blocking_work_past_its_timeout() {
+        use crate::pipeline::{ProcessError, SegmentData, SegmentProcessor};
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Arc as StdArc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        /// Blocks in `spawn_blocking` until the test releases it.
+        struct BlockingProcessor {
+            started: mpsc::Sender<()>,
+            release: Option<mpsc::Receiver<()>>,
+        }
+        impl SegmentProcessor for BlockingProcessor {
+            fn name(&self) -> &'static str {
+                "Blocking"
+            }
+            fn process(
+                &mut self,
+                data: SegmentData,
+            ) -> Pin<Box<dyn Future<Output = Result<SegmentData, ProcessError>> + Send + '_>>
+            {
+                let started = self.started.clone();
+                let release = self.release.take();
+                Box::pin(async move {
+                    tokio::task::spawn_blocking(move || {
+                        started.send(()).expect("the test is waiting");
+                        if let Some(release) = release {
+                            // Err once the test has dropped the sender: done either way.
+                            let _ = release.recv();
+                        }
+                    })
+                    .await
+                    .expect("blocking work panicked");
+                    Ok(data)
+                })
+            }
+        }
+
+        #[derive(Debug)]
+        struct CountingProcessor(StdArc<AtomicUsize>);
+        impl SegmentProcessor for CountingProcessor {
+            fn name(&self) -> &'static str {
+                "Counting"
+            }
+            fn process(
+                &mut self,
+                data: SegmentData,
+            ) -> Pin<Box<dyn Future<Output = Result<SegmentData, ProcessError>> + Send + '_>>
+            {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move { Ok(data) })
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        // A segment left by an earlier run: the worker takes it on its first
+        // poll, so the blocking work is running before shutdown starts.
+        let leftover = dir.path().join("trace.7.bin");
+        std::fs::write(&leftover, b"leftover segment").expect("write leftover segment");
+        let writer = DiskBuffer::single_file(dir.path().join("trace.bin")).expect("writer");
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let downstream = StdArc::new(AtomicUsize::new(0));
+        let recorder = recorder(writer)
+            .pipe(BlockingProcessor {
+                started: started_tx,
+                release: Some(release_rx),
+            })
+            .pipe(CountingProcessor(StdArc::clone(&downstream)))
+            .build();
+        started_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the worker never started the blocking work");
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let shutdown = std::thread::spawn(move || {
+            recorder.graceful_shutdown(Duration::from_millis(100));
+            done_tx.send(()).expect("the test is waiting");
+        });
+        // Liveness bound only: the call should return about 100 ms after it starts.
+        let returned = done_rx.recv_timeout(Duration::from_secs(10));
+        release_tx.send(()).expect("the blocking work is waiting");
+        shutdown.join().expect("shutdown thread panicked");
+        assert!(
+            returned.is_ok(),
+            "graceful_shutdown waited for blocking work past its 100 ms drain timeout"
+        );
+        assert_eq!(
+            downstream.load(Ordering::SeqCst),
+            0,
+            "the processor after the abandoned one ran"
+        );
+        assert!(leftover.exists(), "the abandoned segment must stay on disk");
+    }
+
+    /// `graceful_shutdown` waits, within its timeout, for blocking work that a
+    /// processor started and did not await. Real time, for the same reason as
+    /// the test above.
+    #[cfg(feature = "pipeline")]
+    #[test]
+    fn graceful_shutdown_waits_for_blocking_work_within_its_timeout() {
+        use crate::pipeline::{ProcessError, SegmentData, SegmentProcessor};
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Arc as StdArc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        /// Starts blocking work that waits for the test, and returns without
+        /// awaiting it.
+        struct FireAndForget {
+            spawned: mpsc::Sender<()>,
+            release: Option<mpsc::Receiver<()>>,
+            finished: StdArc<AtomicBool>,
+        }
+        impl SegmentProcessor for FireAndForget {
+            fn name(&self) -> &'static str {
+                "FireAndForget"
+            }
+            fn process(
+                &mut self,
+                data: SegmentData,
+            ) -> Pin<Box<dyn Future<Output = Result<SegmentData, ProcessError>> + Send + '_>>
+            {
+                let spawned = self.spawned.clone();
+                let release = self.release.take();
+                let finished = StdArc::clone(&self.finished);
+                Box::pin(async move {
+                    if let Some(release) = release {
+                        drop(tokio::task::spawn_blocking(move || {
+                            release.recv().expect("the test releases the work");
+                            finished.store(true, Ordering::SeqCst);
+                        }));
+                        spawned.send(()).expect("the test is waiting");
+                    }
+                    Ok(data)
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let leftover = dir.path().join("trace.7.bin");
+        std::fs::write(&leftover, b"leftover segment").expect("write leftover segment");
+        let writer = DiskBuffer::single_file(dir.path().join("trace.bin")).expect("writer");
+        let (spawned_tx, spawned_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let finished = StdArc::new(AtomicBool::new(false));
+        let recorder = recorder(writer)
+            .pipe(FireAndForget {
+                spawned: spawned_tx,
+                release: Some(release_rx),
+                finished: StdArc::clone(&finished),
+            })
+            .build();
+        spawned_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the processor never ran");
+
+        let handle = recorder.handle().clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let shutdown = std::thread::spawn(move || {
+            recorder.graceful_shutdown(Duration::from_secs(30));
+            done_tx.send(()).expect("the test is waiting");
+        });
+        // Once the worker reports `Stopped`, only the blocking work is left.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !matches!(
+            handle.pipeline_status(),
+            crate::pipeline::PipelineStatus::Stopped { .. }
+        ) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the worker never stopped"
+            );
+            std::thread::yield_now();
+        }
+        let returned_early = done_rx.recv_timeout(Duration::from_millis(200));
+        release_tx.send(()).expect("the blocking work is waiting");
+        shutdown.join().expect("shutdown thread panicked");
+        assert!(
+            returned_early.is_err(),
+            "graceful_shutdown returned while the blocking work was still running"
+        );
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "graceful_shutdown returned before the blocking work finished"
+        );
+    }
+
     #[test]
     fn segment_metadata_merges_last_key_wins() {
         let mut md = vec![

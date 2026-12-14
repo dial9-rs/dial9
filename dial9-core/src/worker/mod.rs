@@ -121,19 +121,31 @@ pub(crate) fn run_background_task(
         .build()
         .expect("failed to create worker runtime");
 
-    rt.block_on(run_background_task_inner(config, shutdown, fs));
+    let grace = rt.block_on(run_background_task_inner(config, shutdown, fs));
+    // Dropping the runtime waits, without a bound, for `spawn_blocking` work
+    // still running (symbolize, gzip, file writes). Wait for it only for what
+    // is left of the drain timeout; with no bound (`None`), drop it.
+    #[cfg(not(shuttle))]
+    if let Some(grace) = grace {
+        rt.shutdown_timeout(grace);
+    }
+    // Shuttle's runtime stand-in has no `shutdown_timeout`; it is dropped.
+    #[cfg(shuttle)]
+    let _ = grace;
 }
 
 /// Builds the `WorkerLoop`, contains any panic escaping its initialization
 /// or run loop, and races the shutdown signal / drain timeout against it.
 /// Doesn't build its own Tokio runtime: [`run_background_task`] does that
 /// via `rt.block_on`. Fully shuttle-drivable (`shuttle_tests`), including
-/// the drain-timeout race, via `primitives::time::timeout`.
+/// the drain-timeout race, via `primitives::time::timeout`. Returns what is
+/// left of the drain timeout, for the runtime's shutdown to spend, or `None`
+/// if the timeout has no bound.
 async fn run_background_task_inner(
     mut config: BackgroundTaskConfig,
-    shutdown: tokio::sync::oneshot::Receiver<Duration>,
+    mut shutdown: tokio::sync::oneshot::Receiver<Duration>,
     fs: Arc<Fs>,
-) {
+) -> Option<Duration> {
     let state = config.state.take();
     // Declared before `run_fut` so it drops after it: a reader that sees
     // `Stopped` knows no stage code is still running (tasks they spawned may
@@ -186,23 +198,43 @@ async fn run_background_task_inner(
     // Poll the worker until we receive a shutdown signal with a drain timeout.
     let drain_timeout = crate::shuttle_select! {
         result = &mut run_fut => {
-            match result {
-                Ok(Ok(())) => record(StopCause::Exited),
+            let exited = match result {
+                Ok(Ok(())) => {
+                    record(StopCause::Exited);
+                    true
+                }
                 Ok(Err(error)) => {
                     tracing::error!(target: "dial9_worker", %error, "worker initialization failed");
                     record_initialize_failed();
+                    false
                 }
                 Err(_) => {
                     tracing::error!(target: "dial9_worker", "worker panicked");
                     record(StopCause::Panicked);
+                    false
                 }
-            }
+            };
             tracing::info!(target: "dial9_worker", "worker stopped");
-            return;
+            if !exited {
+                // A failed worker exits now; no drain budget was given.
+                return Some(Duration::ZERO);
+            }
+            // Before the stop signal, the worker exits only once the writer has
+            // sealed its last segment, which `graceful_shutdown` does just before
+            // it sends the drain timeout. `run_fut` is done, so publish
+            // `Stopped` now, then wait for that timeout: blocking work a
+            // processor left running still gets it.
+            drop(stopped);
+            let drain_timeout = shutdown.await.unwrap_or(Duration::ZERO);
+            return crate::primitives::time::now()
+                .checked_add(drain_timeout)
+                .map(|_| drain_timeout);
         }
-        msg = shutdown => msg.unwrap_or(Duration::ZERO),
+        msg = &mut shutdown => msg.unwrap_or(Duration::ZERO),
     };
     tracing::info!(target: "dial9_worker", ?drain_timeout, "stop signal received, draining");
+    // `None` when the timeout is too long to represent: it has no bound.
+    let deadline = crate::primitives::time::now().checked_add(drain_timeout);
     // Tell the worker to exit after its current processing cycle.
     stop.cancel();
     // Give it `drain_timeout` to finish; after that, drop the future.
@@ -225,6 +257,7 @@ async fn run_background_task_inner(
         }
     }
     tracing::info!(target: "dial9_worker", "worker stopped");
+    deadline.map(|deadline| deadline.saturating_duration_since(crate::primitives::time::now()))
 }
 
 /// Spawn the segment-processing worker on a dedicated thread, draining

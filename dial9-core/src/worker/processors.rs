@@ -4,7 +4,7 @@ use crate::payload::Payload;
 use crate::pipeline::{ProcessError, SegmentData, SegmentProcessor};
 use crate::rate_limit::rate_limited;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::Duration;
 
@@ -78,11 +78,40 @@ pub(super) fn gzip(raw: &Payload) -> std::io::Result<Vec<u8>> {
     encoder.finish()
 }
 
+/// Writes `chunks` to `{dest}.partial`, then renames it over `dest`, so a
+/// write cut off part-way by the process exiting or crashing never leaves a
+/// truncated file under `dest`, and an in-place write-back never truncates the
+/// segment. There is no `fsync`, so this does not cover a power loss. In the
+/// trace directory a leftover `.partial` is in the segment's file family, so
+/// eviction removes it with the segment; elsewhere it stays until the segment
+/// is written back again.
+pub(super) fn write_back_file<'a>(
+    dest: &Path,
+    chunks: impl IntoIterator<Item = &'a [u8]>,
+) -> std::io::Result<()> {
+    use std::io::{BufWriter, Write};
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut partial = dest.as_os_str().to_owned();
+    partial.push(".partial");
+    let partial = PathBuf::from(partial);
+    let mut f = BufWriter::new(std::fs::File::create(&partial)?);
+    for chunk in chunks {
+        f.write_all(chunk)?;
+    }
+    f.flush()?;
+    drop(f);
+    std::fs::rename(&partial, dest)
+}
+
 /// Writes the current payload bytes back to disk. If a
 /// `write_back_extension` metadata key is present, the bytes are written to
 /// `{original}{extension}` and the original segment file is removed.
 /// When `dir` is set, the file is written to that directory instead of
-/// alongside the original.
+/// alongside the original. The file is written under a `.partial` name and
+/// renamed into place, so a process that exits or crashes mid-write never
+/// leaves it half-written.
 #[derive(Debug, Default)]
 pub struct WriteBackProcessor {
     dir: Option<PathBuf>,
@@ -133,15 +162,7 @@ impl SegmentProcessor for WriteBackProcessor {
             let payload = data.payload().clone();
             let write_dest = dest_path.clone();
             let result = tokio::task::spawn_blocking(move || {
-                use std::io::{BufWriter, Write};
-                if let Some(parent) = write_dest.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                let mut f = BufWriter::new(std::fs::File::create(&write_dest)?);
-                for chunk in payload.chunks() {
-                    f.write_all(chunk)?;
-                }
-                f.flush()
+                write_back_file(&write_dest, payload.chunks().iter().map(|c| c.as_ref()))
             })
             .await;
             match result {
