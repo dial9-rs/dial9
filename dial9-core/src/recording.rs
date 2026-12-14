@@ -243,8 +243,9 @@ impl Recorder {
 
         // Runtime threads drop their handle in a thread-stop hook, but the
         // thread that attached the runtime gets no such hook and would hold a
-        // handle to a stopped recorder for the rest of its life.
-        crate::handle::clear_tl_handle();
+        // handle to a stopped recorder for the rest of its life. The handle
+        // stays if it belongs to another recorder.
+        crate::handle::clear_tl_handle_for(&self.handle);
     }
 
     /// Flush remaining events, seal the final segment, and (with `pipeline`)
