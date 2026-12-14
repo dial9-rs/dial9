@@ -42,6 +42,10 @@ pub(crate) struct MemoryProfileSource {
     /// Whether `metadata` has been appended yet. The fixed metadata is emitted
     /// once on the first flush; later flushes report no change.
     emitted: bool,
+    /// Test seam: runs once in the shutdown drain, between the liveset peek
+    /// and the removal, so a test can land a producer write in that window.
+    #[cfg(test)]
+    after_shutdown_peek: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl MemoryProfileSource {
@@ -66,6 +70,8 @@ impl MemoryProfileSource {
                 sample_rate_bytes.to_string(),
             )],
             emitted: false,
+            #[cfg(test)]
+            after_shutdown_peek: None,
         }
     }
 
@@ -106,7 +112,9 @@ impl MemoryProfileSource {
         //   greater than or equal to `f.ts_ns`, an address-reuse race (or
         //   timestamp tie on nearby cores) means the entry now belongs to a
         //   *later* allocation. Leave it; the new alloc's eventual
-        //   non-shutdown free will emit the correct event.
+        //   non-shutdown free will emit the correct event. The address can
+        //   also be reused after the peek, so the removal re-checks under
+        //   the bucket lock that the entry is still the one the peek read.
         let (size, alloc_ts_ns) = if f.shutdown {
             let Some((size, alloc_ts_ns)) = liveset.peek(f.addr) else {
                 return; // already cleaned, or never sampled
@@ -114,7 +122,13 @@ impl MemoryProfileSource {
             if alloc_ts_ns >= f.ts_ns {
                 return; // address-reuse race or timestamp tie — see comment above
             }
-            liveset.remove(f.addr);
+            #[cfg(test)]
+            if let Some(hook) = self.after_shutdown_peek.take() {
+                hook();
+            }
+            // A rewritten entry belongs to the new allocation: keep it. The
+            // resolved one was freed at `f.ts_ns` either way, so emit it.
+            liveset.remove_if_unchanged(f.addr, (size, alloc_ts_ns));
             (size, alloc_ts_ns)
         } else {
             (f.size, f.alloc_ts_ns)
@@ -692,6 +706,70 @@ mod tests {
             liveset.peek(0xAABB),
             Some((8192, 300)),
             "new alloc's entry must survive the race-aware drain"
+        );
+    }
+
+    /// Address reuse *inside* the drain: the consolidator's peek resolves the
+    /// dying thread's entry, and before it removes that entry another thread
+    /// is handed the released address, samples it, and `on_alloc` overwrites
+    /// the entry. The drain must remove only the entry it resolved: removing
+    /// the new allocation's entry would lose its eventual free, so it would
+    /// read as leaked.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn shutdown_drain_keeps_an_entry_rewritten_after_its_peek() {
+        use crate::memory_profiling::profiler::MemoryProfilerInner;
+        use crate::unwinder::Unwinder;
+        use dial9_core::handle::Dial9Handle;
+
+        let rings = rings(16, 16);
+        let liveset = fresh_liveset();
+        // The dying thread sampled this allocation at ts=100, then freed it
+        // during TLS teardown at ts=200.
+        liveset.insert(0xAABB, (4096, 100));
+        rings
+            .free_queue
+            .push(make_shutdown_free(0xAABB, 200, 7))
+            .ok();
+
+        // The producer that reuses the address: the real allocator hook,
+        // sampling every allocation, against the same liveset.
+        let producer_rings = Arc::new(RingBuffers::new(16, 16));
+        let producer = MemoryProfilerInner {
+            unwinder: Unwinder::install().expect("unwinder install"),
+            handle: Dial9Handle::disabled(),
+            rings: Arc::clone(&producer_rings),
+            sample_rate_bytes: 1,
+            liveset: Some(Arc::clone(&liveset)),
+            rng_seed: Some(0),
+        };
+        let mut source =
+            MemoryProfileSource::new(Arc::clone(&rings), Some(Arc::clone(&liveset)), 512 * 1024);
+        source.after_shutdown_peek = Some(Box::new(move || {
+            crate::memory_profiling::hook::on_alloc(&producer, 0xAABB as *mut u8, 8192);
+        }));
+
+        let shared = new_shared();
+        shared.push_source(Box::new(source));
+        let events = flush_and_collect(&shared);
+        assert_eq!(
+            producer_rings.alloc_queue.len(),
+            1,
+            "the reusing allocation must be sampled inside the drain"
+        );
+
+        let frees = of_kind(&events, "FreeEvent");
+        assert_eq!(frees.len(), 1, "the dying thread's free is still reported");
+        assert_eq!(field(frees[0], "size"), 4096, "from the resolved entry");
+        assert_eq!(field(frees[0], "alloc_timestamp_ns"), 100);
+        let survivor = liveset.peek(0xAABB);
+        assert!(
+            matches!(survivor, Some((8192, ts)) if ts > 200),
+            "the new allocation's entry must survive the drain, got {survivor:?}"
+        );
+        assert!(
+            liveset.may_contain(0xAABB),
+            "the surviving entry must stay visible to its free"
         );
     }
 
