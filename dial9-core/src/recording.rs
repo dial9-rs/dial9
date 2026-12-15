@@ -199,7 +199,8 @@ impl Recorder {
         }
     }
 
-    /// Disable recording and profilers' sampling.
+    /// Disable recording and profilers' sampling. See
+    /// [`Dial9Handle::disable`] for when sampling stops and what is kept.
     pub fn disable(&self) {
         self.handle.disable();
     }
@@ -940,6 +941,75 @@ mod tests {
             buffered.load(Ordering::Relaxed),
             flushes_before_shutdown,
             flushes.load(Ordering::Relaxed),
+        );
+    }
+
+    /// Sampling stops up to one flush cycle after `disable()`, and samples
+    /// generated in that window stay buffered in the source and are written
+    /// after the next `enable()` with their original timestamps. This retention
+    /// is the documented behavior (see `Dial9Handle::disable`); the test pins it.
+    #[test]
+    fn samples_buffered_after_disable_are_written_after_reenable() {
+        struct PendingSource {
+            /// A sample generated after `disable()` returned, buffered in
+            /// the source (set from the toggle hook, which runs after
+            /// `disable()` returns, to keep the test deterministic).
+            pending: Arc<AtomicBool>,
+            emitted: Arc<AtomicBool>,
+            flushes: Arc<AtomicUsize>,
+            disabled: Arc<AtomicUsize>,
+        }
+        impl Source for PendingSource {
+            fn flush(&mut self, _ctx: &FlushContext<'_>) {
+                self.flushes.fetch_add(1, Ordering::Relaxed);
+                if self.pending.swap(false, Ordering::Relaxed) {
+                    self.emitted.store(true, Ordering::Relaxed);
+                }
+            }
+            fn on_recording_disabled(&mut self) {
+                self.disabled.fetch_add(1, Ordering::Relaxed);
+                self.pending.store(true, Ordering::Relaxed);
+            }
+            fn name(&self) -> &'static str {
+                "pending"
+            }
+        }
+
+        let pending = Arc::new(AtomicBool::new(false));
+        let emitted = Arc::new(AtomicBool::new(false));
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let disabled = Arc::new(AtomicUsize::new(0));
+        let recorder = recorder(MemoryBuffer::new(1 << 20).expect("writer"))
+            .source(PendingSource {
+                pending: pending.clone(),
+                emitted: emitted.clone(),
+                flushes: flushes.clone(),
+                disabled: disabled.clone(),
+            })
+            .build();
+        wait_until(
+            || flushes.load(Ordering::Relaxed) >= 1,
+            Duration::from_secs(5),
+        );
+
+        recorder.disable();
+        wait_until(
+            || disabled.load(Ordering::Relaxed) == 1,
+            Duration::from_secs(5),
+        );
+        assert!(pending.load(Ordering::Relaxed));
+
+        let flushes_before_enable = flushes.load(Ordering::Relaxed);
+        recorder.enable();
+        wait_until(
+            || flushes.load(Ordering::Relaxed) > flushes_before_enable,
+            Duration::from_secs(5),
+        );
+
+        assert!(
+            emitted.load(Ordering::Relaxed),
+            "a sample buffered after disable() returned must be written after \
+             re-enable, as Dial9Handle::disable documents"
         );
     }
 }

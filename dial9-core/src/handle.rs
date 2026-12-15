@@ -215,6 +215,11 @@ impl Dial9Handle {
     }
 
     /// Disable telemetry recording and profiler sampling. No-op on a disabled handle.
+    ///
+    /// The flush thread stops the profilers up to one flush cycle (about 5 ms)
+    /// after this returns. Samples they take in that window, like data they
+    /// buffered before it, are kept and written to the trace after the next
+    /// [`enable`](Self::enable), or at shutdown.
     pub fn disable(&self) {
         if let Some(inner) = &self.inner {
             inner.shared.disable();

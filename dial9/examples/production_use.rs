@@ -29,6 +29,10 @@
 //!     is kept and written after `enable()`, or at shutdown if recording is still disabled, with
 //!     its original timestamps: CPU and scheduler samples taken in the flush cycle before the pause
 //!     took effect, and the frees tracked above.
+//!   - `disable()` is therefore not a hard cut-off. Samples the profilers take after it returns,
+//!     until the flush thread applies the pause (up to one flush cycle, about 5 ms), are part of
+//!     that retained data and reach the trace. Do not rely on `disable()` to keep data generated
+//!     right after the call out of the trace, for example for privacy or compliance.
 //!
 //!   What remains is a small fixed cost: the per-poll hook dispatch, one atomic check per
 //!   allocation, the perf ring buffers staying mapped (512 KB each by default: one per CPU for

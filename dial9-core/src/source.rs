@@ -143,7 +143,8 @@ pub trait Source: Any + Send {
     /// the shutdown flush reaches it while paused too.
     ///
     /// Called from the flush thread on the state transition, so it may run up
-    /// to one flush cycle after [`Recorder::disable`]. Also called on the
+    /// to one flush cycle after
+    /// [`Recorder::disable`](crate::recording::Recorder::disable). Also called on the
     /// first flush cycle of a recorder built
     /// [`paused`](crate::recorder::RecorderBuilder::paused), and at
     /// registration for a source added while the other sources are paused;
