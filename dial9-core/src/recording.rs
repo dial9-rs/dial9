@@ -882,9 +882,8 @@ mod tests {
 
     /// A source with data buffered at the moment recording is disabled (the
     /// tail of the last capture) must have that data drained on shutdown, even
-    /// though shutdown happens while paused. `flush_once` gates
-    /// `flush_sources()` on `is_enabled()`, so on the exit cycle the buffered
-    /// data is silently dropped.
+    /// though shutdown happens while paused: the exit cycle flushes sources
+    /// whatever the recording state.
     #[test]
     fn shutdown_while_paused_flushes_buffered_source_data() {
         struct BufferedSource {

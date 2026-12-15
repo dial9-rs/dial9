@@ -177,7 +177,8 @@ pub unsafe fn start(
     // none of their timers may stay armed. Teardown leaves each thread's next
     // SIGPROF to disarm its own timer, which a thread idle since never takes.
     // Every entry is from an earlier session: none can join this one before
-    // the lock is released.
+    // the lock is released. A SIGPROF generated before this disarm can still
+    // land after `RUNNING` is set below; that thread then takes one sample.
     {
         let mut timers = timers();
         SESSION.fetch_add(1, Ordering::Relaxed);
@@ -757,7 +758,7 @@ mod tests {
     /// that would disarm it, so its timer is still armed when the next
     /// session's `start` clears `PAUSED`/`DISARM_REQUESTED`. Per the module
     /// docs (Lifecycle, step 4) it must not sample in the new session until
-    /// it calls `register_thread` again: but nothing disarms it, so it does.
+    /// it calls `register_thread` again, so `start` must disarm it.
     #[test]
     fn start_does_not_let_an_earlier_sessions_thread_sample_without_registering() {
         use std::sync::mpsc;

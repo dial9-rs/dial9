@@ -844,11 +844,12 @@ mod tests {
             // enabled-from-birth recorder: sources are pushed, `Recorder::start`
             // spawns the flush thread, and only then does `build` call `enable()`.
             // `SharedState` starts Disabled while `sources_recording` starts
-            // `true`, so if the flush thread's first cycle syncs before `enable()`
-            // lands, sources get `on_recording_disabled` then
-            // `on_recording_enabled`: contradicting the hook contract
-            // ("not called when a recorder starts recording: only to resume a
-            // source that was paused"). Shuttle explores both orderings.
+            // `true`, and the flush thread's first cycle can sync before
+            // `enable()` lands. That sync must not take the starting Disabled
+            // for a pause, or sources get `on_recording_disabled` then
+            // `on_recording_enabled`, contradicting the hook contract ("not
+            // called when a recorder starts recording: only to resume a source
+            // that was paused"). Shuttle explores both orderings.
             fn shuttle_startup_never_tells_sources_disabled() {
                 let shared = Arc::new(SharedState::new(0));
                 let disabled = Arc::new(crate::primitives::sync::atomic::AtomicUsize::new(0));
