@@ -73,9 +73,25 @@ impl<'a> FlushContext<'a> {
 /// `dial9.source.<name>.segment_metadata_panicked` set to `"true"`, where
 /// `<name>` is [`name`](Self::name).
 ///
+/// # Locking
+///
+/// The recorder calls these methods with its source list locked (all but
+/// `segment_processor`, called once at build). The [`Dial9Handle`] methods
+/// that reach sources take the same lock: [`with_source`],
+/// [`with_source_or_insert`], [`track_current_thread`], and dropping the
+/// [`ThreadTrackingGuard`] it returns. Implementations must not call any of
+/// them from a method of this trait: the call deadlocks the calling thread.
+/// For [`flush`] and the recording hooks that is usually the flush thread,
+/// which then stops recording for good.
+///
 /// [`flush`]: Source::flush
 /// [`segment_metadata`]: Source::segment_metadata
 /// [`RecorderBuilder::source`]: crate::recorder::RecorderBuilder::source
+/// [`Dial9Handle`]: crate::handle::Dial9Handle
+/// [`with_source`]: crate::handle::Dial9Handle::with_source
+/// [`with_source_or_insert`]: crate::handle::Dial9Handle::with_source_or_insert
+/// [`track_current_thread`]: crate::handle::Dial9Handle::track_current_thread
+/// [`ThreadTrackingGuard`]: crate::thread::ThreadTrackingGuard
 pub trait Source: Any + Send {
     /// Drain pending data into the trace. Called once per flush cycle.
     fn flush(&mut self, ctx: &FlushContext<'_>);
