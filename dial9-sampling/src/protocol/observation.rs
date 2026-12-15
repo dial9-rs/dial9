@@ -145,7 +145,8 @@ impl ObservationDriver {
                         .is_some_and(|end| now <= end.saturating_add(timing.age))
                 {
                     if trim.survival.includes(self.config.draw("trim", &trim.salt)) {
-                        // An unknown weight (a roster creator's) stays unknown when thinned.
+                        // An unknown weight (a roster creator's or claimant's)
+                        // stays unknown when thinned.
                         if let Some(weights) = &self.weights
                             && weights.current_expansion_weight().is_some()
                         {

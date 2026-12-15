@@ -21,6 +21,9 @@ pub(crate) enum DecisionReason {
     Roster,
     /// This process created the pool's roster and leads it.
     CreatedRoster,
+    /// This process took over a roster whose lease was released or had lapsed
+    /// while it had no fresh population estimate, and leads it.
+    ClaimedRoster,
     OutsideCutoff,
     TargetZero,
     MissingRoster,
@@ -526,25 +529,37 @@ pub(crate) async fn prepare_using(
     };
     // A new pool has no population to sample from. Its creator profiles so the
     // pool never bootstraps with zero profilers; trimming corrects overshoot.
-    let mut created = false;
-    if reason == DecisionReason::MissingRoster {
-        match create_roster(&config, store.as_ref(), clock.as_ref(), deadline).await {
+    // A roster with no fresh estimate and a released or lapsed lease is in the
+    // same position, whether every process stopped or the leader exited before
+    // publishing an estimate: the first process to take the lease over profiles.
+    let mut unconditional = false;
+    let lapsed = observed.as_ref().filter(|o| {
+        reason == DecisionReason::UnsettledRoster
+            && claimable(o, &config, store.as_ref(), clock.now())
+    });
+    if reason == DecisionReason::MissingRoster || lapsed.is_some() {
+        match claim_roster(&config, store.as_ref(), clock.as_ref(), lapsed, deadline).await {
             Ok(Some(Decoded::Roster(claimed))) => {
-                created = true;
+                unconditional = true;
                 recording = true;
-                reason = DecisionReason::CreatedRoster;
+                reason = if reason == DecisionReason::MissingRoster {
+                    DecisionReason::CreatedRoster
+                } else {
+                    DecisionReason::ClaimedRoster
+                };
                 startup_probability = 1.0;
                 observed = Some(claimed);
             }
             Ok(Some(Decoded::Foreign(other))) => {
                 foreign = Some(other);
+                observed = None;
                 reason = DecisionReason::IncompatiblePolicy;
             }
-            // Another process created the roster first.
+            // Another process created or took over the roster first.
             Ok(None) => {}
             Err(error) => {
                 rate_limited!(Duration::from_secs(60), {
-                    tracing::warn!(%error, "could not create sampling roster at startup");
+                    tracing::warn!(%error, "could not claim sampling roster at startup");
                 });
             }
         }
@@ -553,14 +568,15 @@ pub(crate) async fn prepare_using(
         reason,
         DecisionReason::MissingRoster
             | DecisionReason::CreatedRoster
+            | DecisionReason::ClaimedRoster
             | DecisionReason::IncompatiblePolicy
             | DecisionReason::Roster
             | DecisionReason::OutsideCutoff
             | DecisionReason::UnsettledRoster
     );
-    // The creator was not randomly sampled, so its expansion weight is unknown.
+    // A creator or claimant was not randomly sampled, so its expansion weight is unknown.
     let weights = recording.then(|| {
-        if created {
+        if unconditional {
             crate::trace_weights::TraceWeights::unknown(config.pool_path())
         } else {
             crate::trace_weights::TraceWeights::new(config.pool_path(), 1.0 / startup_probability)
@@ -639,21 +655,34 @@ pub(crate) async fn prepare_using(
     }
 }
 
-/// Claims a missing roster within the startup deadline; `None` means another process won.
-async fn create_roster(
+/// Within the startup deadline, creates a missing roster or takes over `lapsed`
+/// with one conditional write, as an election would. `None` means another
+/// process won.
+async fn claim_roster(
     config: &Config,
     store: &dyn SamplingStore,
     clock: &dyn Clock,
+    lapsed: Option<&Observed>,
     deadline: Instant,
 ) -> Result<Option<Decoded>, StoreError> {
-    let mut roster = Roster::created(config, &config.invocation_id, millis(clock.now())?);
+    let (mut roster, previous) = match lapsed {
+        None => (
+            Roster::created(config, &config.invocation_id, millis(clock.now())?),
+            None,
+        ),
+        Some(observed) => {
+            let mut roster = observed.roster.clone();
+            roster.released = false;
+            (roster, Some(&observed.version))
+        }
+    };
     roster.mutate(&config.invocation_id)?;
-    tokio::time::timeout_at(deadline, replace(config, store, clock, &roster, None))
+    tokio::time::timeout_at(deadline, replace(config, store, clock, &roster, previous))
         .await
         .map_err(|_| {
             StoreError::new(
                 StoreErrorKind::unavailable(),
-                "startup deadline expired while creating the roster",
+                "startup deadline expired while claiming the roster",
             )
         })?
 }
@@ -751,7 +780,7 @@ impl Worker {
                 (Some(o), None) => claimable(o, &config, store.as_ref(), clock.now()),
                 (None, None) => true,
             };
-        // A roster created at startup is led at once, so a process that exits
+        // A roster created or claimed at startup is led at once, so a process that exits
         // before its first maintenance pass still releases the lease.
         let leader = observed
             .as_ref()
