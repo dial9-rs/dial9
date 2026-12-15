@@ -135,6 +135,8 @@ mod linux {
         config: SocketAcceptQueuesConfig,
         last_sample: Option<Instant>,
         cache: SocketAcceptQueueCache,
+        /// Set by the recording hooks; while set, `flush` takes no sample.
+        paused: bool,
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -165,6 +167,7 @@ mod linux {
                 config,
                 last_sample: None,
                 cache: SocketAcceptQueueCache::default(),
+                paused: false,
             }
         }
     }
@@ -178,6 +181,11 @@ mod linux {
 
     impl Source for SocketAcceptQueuesSource {
         fn flush(&mut self, ctx: &FlushContext<'_>) {
+            // Samples when flushed, so takes nothing while paused: the shutdown
+            // cycle flushes a paused recorder's sources too.
+            if self.paused {
+                return;
+            }
             let now = Instant::now();
             if let Some(last_sample) = self.last_sample
                 && now.duration_since(last_sample) < self.config.sample_interval
@@ -201,6 +209,14 @@ mod linux {
 
         fn name(&self) -> &'static str {
             "socket_accept_queues"
+        }
+
+        fn on_recording_disabled(&mut self) {
+            self.paused = true;
+        }
+
+        fn on_recording_enabled(&mut self) {
+            self.paused = false;
         }
     }
 
@@ -524,6 +540,29 @@ mod linux {
         use std::cell::Cell;
         use std::collections::HashMap;
         use std::path::PathBuf;
+
+        /// A sample is a fresh sock_diag reading, so a paused source takes
+        /// none, even when the shutdown cycle flushes it; resuming samples
+        /// again. `last_sample` is set exactly when a sample is attempted.
+        #[cfg(feature = "test-util")]
+        #[test]
+        fn source_takes_no_sample_while_paused() {
+            let shared = dial9_core::shared_state::SharedState::new(0);
+            let ctx = shared.flush_context();
+            let mut source = SocketAcceptQueuesSource::new(SocketAcceptQueuesConfig::default());
+
+            source.on_recording_disabled();
+            source.flush(&ctx);
+            let while_paused = source.last_sample.is_some();
+            source.on_recording_enabled();
+            source.flush(&ctx);
+
+            assert_eq!(
+                (while_paused, source.last_sample.is_some()),
+                (false, true),
+                "(sampled while paused, sampled after resume)"
+            );
+        }
 
         #[test]
         fn parse_socket_inode_extracts_socket_symlink_inode() {

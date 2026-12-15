@@ -26,8 +26,9 @@
 //!     allocator. Frees and reallocs of allocations sampled before the pause are still tracked when
 //!     liveset tracking is on.
 //!   - Nothing is written to the trace while disabled. Data already buffered when recording paused
-//!     is kept and written after `enable()`, with its original timestamps: CPU and scheduler
-//!     samples taken in the flush cycle before the pause took effect, and the frees tracked above.
+//!     is kept and written after `enable()`, or at shutdown if recording is still disabled, with
+//!     its original timestamps: CPU and scheduler samples taken in the flush cycle before the pause
+//!     took effect, and the frees tracked above.
 //!
 //!   What remains is a small fixed cost: the per-poll hook dispatch, one atomic check per
 //!   allocation, the perf ring buffers staying mapped (512 KB each by default: one per CPU for

@@ -93,7 +93,13 @@ impl<'a> FlushContext<'a> {
 /// [`track_current_thread`]: crate::handle::Dial9Handle::track_current_thread
 /// [`ThreadTrackingGuard`]: crate::thread::ThreadTrackingGuard
 pub trait Source: Any + Send {
-    /// Drain pending data into the trace. Called once per flush cycle.
+    /// Drain pending data into the trace. Called once per flush cycle while
+    /// recording, and once more on the shutdown cycle even while paused, so
+    /// data buffered before a pause still reaches the trace.
+    ///
+    /// A source that takes a reading here, rather than draining what it
+    /// buffered, should take none while paused: see
+    /// [`on_recording_disabled`](Self::on_recording_disabled).
     fn flush(&mut self, ctx: &FlushContext<'_>);
 
     /// Diagnostic name for this source (e.g. `"cpu_profile"`, `"sched"`).
@@ -127,9 +133,12 @@ pub trait Source: Any + Send {
     /// Called when recording turns off. Sources that generate data on their
     /// own (an OS sampler, a timer, a kernel ring buffer) should stop it here
     /// and resume it in [`on_recording_enabled`](Self::on_recording_enabled).
-    /// The flush loop stops draining a paused recorder on its own, but nothing
-    /// else tells a source to stop producing, so a source that ignores these
-    /// hooks keeps using CPU while recording is off.
+    /// The flush loop stops flushing a paused recorder's sources until
+    /// shutdown, but nothing else tells a source to stop producing, so a
+    /// source that ignores these hooks keeps using CPU while recording is off.
+    /// A source that takes a reading in [`flush`](Self::flush) should skip it
+    /// from here until [`on_recording_enabled`](Self::on_recording_enabled):
+    /// the shutdown flush reaches it while paused too.
     ///
     /// Called from the flush thread on the state transition, so it may run up
     /// to one flush cycle after [`Recorder::disable`]. Also called on the

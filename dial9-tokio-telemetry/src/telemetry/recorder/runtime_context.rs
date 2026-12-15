@@ -298,6 +298,8 @@ pub(crate) struct TokioRuntimesSource {
     runtime_metrics: Vec<(tokio::runtime::Id, Option<String>, RuntimeMetrics)>,
     last_sample: Instant,
     sample_interval: Duration,
+    /// Set by the recording hooks; while set, `flush` takes no sample.
+    paused: bool,
     /// Fingerprint of the metadata emitted on the last `segment_metadata` call,
     /// used to skip the rebuild when nothing changed. See `segment_metadata` for
     /// what it is and why it is sufficient. `(0, 0)` means "nothing emitted yet".
@@ -328,6 +330,7 @@ impl TokioRuntimesSource {
             runtime_metrics: Vec::new(),
             last_sample: time_source().instant(),
             sample_interval: Duration::from_millis(10),
+            paused: false,
             last_fingerprint: (0, 0),
             detached_runtimes: 0,
             fixed_metadata_emitted: false,
@@ -432,6 +435,11 @@ pub(crate) fn register_attached_runtime(
 
 impl Source for TokioRuntimesSource {
     fn flush(&mut self, ctx: &FlushContext<'_>) {
+        // Samples when flushed, so takes nothing while paused: the shutdown
+        // cycle flushes a paused recorder's sources too.
+        if self.paused {
+            return;
+        }
         if self.last_sample.elapsed() < self.sample_interval {
             return;
         }
@@ -458,6 +466,14 @@ impl Source for TokioRuntimesSource {
 
     fn name(&self) -> &'static str {
         "tokio_runtimes"
+    }
+
+    fn on_recording_disabled(&mut self) {
+        self.paused = true;
+    }
+
+    fn on_recording_enabled(&mut self) {
+        self.paused = false;
     }
 
     fn segment_metadata(&mut self, out: &mut Vec<(String, String)>) {
@@ -1073,6 +1089,36 @@ mod tests {
             || k == "tokio.poll_coverage"
             || k == "tokio.local_queue"
             || k == "tokio.unstable"));
+    }
+
+    /// Runtime metrics are a fresh reading, so a paused source takes none,
+    /// even when the shutdown cycle flushes it; resuming samples again.
+    #[test]
+    fn source_takes_no_sample_while_paused() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let contexts: RuntimeContextRegistry = Arc::new(Mutex::new(Vec::new()));
+        let mut source = TokioRuntimesSource::new(contexts);
+        source.sample_interval = Duration::ZERO;
+        source
+            .runtime_metrics
+            .push((rt.handle().id(), Some("main".to_string()), rt.metrics()));
+        let shared = crate::telemetry::recorder::SharedState::new(0);
+        let ctx = shared.flush_context();
+
+        source.on_recording_disabled();
+        source.flush(&ctx);
+        let while_paused = dial9_core::test_util::drain_encoded_batches(&shared).len();
+        source.on_recording_enabled();
+        source.flush(&ctx);
+        let after_resume = dial9_core::test_util::drain_encoded_batches(&shared).len();
+
+        assert_eq!(
+            (while_paused, after_resume),
+            (0, 1),
+            "(batches recorded while paused, batches recorded after resume)"
+        );
     }
 
     #[test]
