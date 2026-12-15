@@ -797,6 +797,17 @@ the liveset:
   pushed every dealloc into the free queue and filtered on the consolidator,
   causing ~84% CPU in the profiler under contention.
 
+A map lookup still costs tens of nanoseconds on a miss: `scc` pins an epoch
+guard (a full memory barrier) before it hashes and scans a bucket. So a 64 KiB
+counting filter sits in front of the map (`liveset.rs`). Each one-byte slot
+is incremented before an insert and decremented after a removal, so it never
+counts fewer than the entries whose address hashes to it; a slot that reaches
+255 stays set. A zero slot proves the address has no entry, so the free returns
+after the shutdown check and one relaxed load, before any `scc` access. A
+nonzero slot falls through to the lookup above. `realloc` checks the old
+pointer the same way. The shutdown check stays first: it is what registers
+the teardown guard (see the init-order invariant below).
+
 ### OPT_OUT TLS sentinel
 
 `scc` (via `sdd`) uses TLS internally. If the allocator hook is called
@@ -964,7 +975,7 @@ Tracked as a follow-up.
 
 ~64 bytes per entry in `scc::HashIndex`. At default 512 KiB sample rate
 and 1 GiB live heap: ~2K entries → ~128 KiB. At 10 GiB live heap: ~20K
-entries → ~1.3 MiB.
+entries → ~1.3 MiB. The free-path filter adds a fixed 64 KiB.
 
 ### Performance
 
@@ -976,6 +987,8 @@ entries → ~1.3 MiB.
 | Sampled dealloc cost | ~9.3 ns + consolidator lookup | ~25 ns (peek + remove + push) |
 
 The throughput improvement comes from eliminating 99.9% of queue pushes.
+The free-path filter (see Producer-side filtering) later removed the
+`HashIndex` miss from most unsampled deallocs.
 Single-threaded per-op cost is higher (due to epoch-based reclamation
 bookkeeping), but under contention the reduction in CAS retries at the
 queue tail dominates.

@@ -33,7 +33,7 @@
 //!
 //! See design §6 (Reentrancy) for the full argument.
 
-use crate::memory_profiling::profiler::{Liveset, MemoryProfilerInner};
+use crate::memory_profiling::profiler::MemoryProfilerInner;
 use crate::memory_profiling::ring::{DEFAULT_MAX_FRAMES, RawAlloc, RawFree};
 use dial9_core::clock::clock_monotonic_ns;
 use dial9_core::sampling::SplitMix64;
@@ -224,52 +224,27 @@ fn record_sample(
     // The caller still holds the sampling borrow;
     // scc::HashIndex::insert_sync is allocation-free on the hot path (it uses
     // epoch-based reclamation internally with no heap allocation per insert
-    // on the common path).
-    //
-    // **Stale-entry handling.** `scc::HashIndex::insert_sync` returns `Err` and
-    // does NOT overwrite when the key already exists. The address space is
-    // reused by the OS allocator, so a stale entry can land here in two
-    // cases:
-    //   1. The matching dealloc was skipped during thread-teardown by the
-    //      OPT_OUT sentinel (see `opt_out.rs`).
-    //   2. The matching dealloc's `RawFree` was dropped because the free
-    //      queue was full (`MemoryProfileOverflowEvent` was emitted).
-    // In both cases we'd otherwise emit a `FreeEvent` later carrying the
-    // *old* allocation's `(size, ts_ns)` — wrong data. Detect the failure
-    // and fall through to the `entry()` API to atomically overwrite (or
-    // insert, if a concurrent dealloc cleared the entry between our
-    // `insert` and `entry`). The hot path stays on the cheap lock-free
-    // `insert`; only the rare stale case pays the bucket-lock cost.
+    // on the common path). `Liveset::insert` overwrites a stale entry for a
+    // reused address; see its docs.
     //
     // **OPT_OUT init ordering invariant.** `check_shutdown()` MUST be
     // called before any `liveset` op on this thread. It initialises
     // `sdd`'s collector before `LIFETIME_GUARD`, so the guard flips
     // `IS_SHUTTING_DOWN = true` before sdd's destructor frees memory. If
-    // anyone moves the `liveset.insert_sync` call site, `check_shutdown` must
+    // anyone moves the `liveset.insert` call site, `check_shutdown` must
     // be called first on every code path that touches the liveset, or
     // we'll panic in `sdd::Collector::current()` during teardown.
     if let Some(liveset) = &inner.liveset
         && !crate::memory_profiling::opt_out::check_shutdown()
     {
-        let key = ptr as u64;
-        let val = (size as u64, timestamp_ns);
-        if let Err((k, v)) = liveset.insert_sync(key, val) {
-            use scc::hash_index::Entry;
-            match liveset.entry_sync(k) {
-                Entry::Occupied(mut o) => o.update(v),
-                Entry::Vacant(ve) => {
-                    // Concurrent dealloc removed the stale entry between our
-                    // `insert` and `entry` — treat as fresh insert.
-                    let _ = ve.insert_entry(v);
-                }
-            }
-        }
+        liveset.insert(ptr as u64, (size as u64, timestamp_ns));
     }
 }
 
 /// Allocator hook for dealloc. With the producer-side liveset, only pushes
 /// a `RawFree` if the address was previously sampled (filtering ~99.9% of
-/// deallocs on the producer side).
+/// deallocs on the producer side). After the shutdown check, the liveset's
+/// filter answers for most frees before any `scc` access; see `liveset.rs`.
 ///
 /// **OPT_OUT init ordering invariant.** `check_shutdown()` MUST be called
 /// before any `liveset` op. See the matching comment on `on_alloc`'s liveset
@@ -305,8 +280,17 @@ pub(crate) fn on_dealloc(inner: &MemoryProfilerInner, ptr: *mut u8, _size: usize
         return;
     };
     let addr = ptr as u64;
+    // `check_shutdown` runs on every free, sampled or not: a thread's first
+    // call registers the teardown guard (see `opt_out.rs`). The filter is
+    // process-global, not TLS, so a dying thread can still consult it.
     if crate::memory_profiling::opt_out::check_shutdown() {
-        record_shutdown_free(inner, addr);
+        if liveset.may_contain(addr) {
+            record_shutdown_free(inner, addr);
+        }
+        return;
+    }
+    // Never sampled: nothing to emit, so skip the map.
+    if !liveset.may_contain(addr) {
         return;
     }
     // Non-shutdown branch: take the SAMPLE_STATE borrow as a re-entrancy
@@ -319,7 +303,7 @@ pub(crate) fn on_dealloc(inner: &MemoryProfilerInner, ptr: *mut u8, _size: usize
         let Ok(_state) = cell.try_borrow_mut() else {
             return;
         };
-        if let Some((size, alloc_ts_ns)) = take_liveset_entry(liveset, addr) {
+        if let Some((size, alloc_ts_ns)) = liveset.take(addr) {
             record_free(inner, addr, size, alloc_ts_ns);
         }
     });
@@ -358,61 +342,6 @@ fn record_free(inner: &MemoryProfilerInner, addr: u64, size: u64, alloc_ts_ns: u
     inner.rings.push_free(sample);
 }
 
-/// Atomically read and remove the liveset entry for `addr`, returning its
-/// `(size, alloc_ts_ns)`.
-///
-/// Misses take a lock-free `peek_with` and return early. The liveset holds
-/// only sampled allocations, so the overwhelming majority of calls miss, and
-/// `entry()` would take the bucket write lock and reserve a vacant entry
-/// before the caller could observe the miss. This mirrors `on_alloc`, whose
-/// hot path stays on the lock-free `insert`.
-///
-/// Hits then re-resolve through `entry()`, so the read and the remove stay
-/// atomic with respect to anything else mutating that bucket, and the
-/// returned metadata always describes the entry that was actually removed.
-/// An entry can go vacant between the peek and the `entry()` — a concurrent
-/// remove, or the shutdown drain — which reads as a miss, exactly as it
-/// would have before the peek was added.
-///
-/// Note what this atomicity does *not* buy: it does not rule out popping a
-/// different allocation's entry for the same address. Only the caller
-/// invariant below does that.
-///
-/// **Caller invariant: exclusive ownership of `addr`.** Atomicity alone does
-/// not make the popped entry belong to the allocation being freed — if the
-/// address has already been released to the inner allocator, another thread
-/// can have been handed it and overwritten the entry, and we would pop the
-/// *new* allocation's metadata. Every caller must still exclusively own the
-/// address:
-/// - `on_dealloc` runs before `Dial9Allocator::dealloc` forwards to the
-///   inner allocator, so `ptr` has not been released yet.
-/// - `on_realloc_before` runs before `Dial9Allocator::realloc` forwards, for
-///   the same reason. See [`ReallocState`].
-///
-/// Must be called with the `SAMPLE_STATE` re-entrancy guard held and after
-/// `check_shutdown()` — see the callers.
-///
-/// SAFETY: must be allocation-free — see module docs.
-#[inline]
-fn take_liveset_entry(liveset: &Liveset, addr: u64) -> Option<(u64, u64)> {
-    liveset.peek_with(&addr, |_, _| ())?;
-    take_sampled_liveset_entry(liveset, addr)
-}
-
-// The lock-free peek filtered the common miss; only sampled addresses get here.
-#[cold]
-#[inline(never)]
-fn take_sampled_liveset_entry(liveset: &Liveset, addr: u64) -> Option<(u64, u64)> {
-    use scc::hash_index::Entry;
-    if let Entry::Occupied(o) = liveset.entry_sync(addr) {
-        let val = *o.get();
-        o.remove_entry();
-        Some(val)
-    } else {
-        None
-    }
-}
-
 /// State carried across the inner allocator's `realloc` call.
 ///
 /// **Why `realloc` cannot just call `on_dealloc` afterwards.** `on_dealloc`
@@ -430,7 +359,7 @@ fn take_sampled_liveset_entry(liveset: &Liveset, addr: u64) -> Option<(u64, u64)
 /// So the liveset removal moves *before* the inner realloc, while we still
 /// own `ptr`, and only the emit happens after — once we know whether the
 /// realloc actually succeeded. That restores the same exclusive-ownership
-/// invariant the `dealloc` path relies on. See [`take_liveset_entry`].
+/// invariant the `dealloc` path relies on. See `Liveset::take`.
 ///
 /// Stack-resident and `Copy`-free by construction; carrying it across the
 /// inner call allocates nothing.
@@ -440,7 +369,8 @@ pub(crate) struct ReallocState {
     /// consolidator's `alloc_ts_ns >= ts_ns` address-reuse guard sound for
     /// shutdown-flagged frees (see `MemoryProfileSource::handle_free`): any
     /// later allocation of this address is necessarily stamped after it.
-    /// `None` when liveset tracking is disabled and no free can be emitted.
+    /// `None` when no free can be emitted: liveset tracking is disabled, or
+    /// the liveset's filter shows the old block was never sampled.
     ts_ns: Option<u64>,
     /// `(size, alloc_ts_ns)` popped from the liveset, if the old block was
     /// sampled. `None` means it was not.
@@ -467,28 +397,35 @@ pub(crate) struct ReallocState {
 /// SAFETY: must be allocation-free — see module docs.
 #[inline]
 pub(crate) fn on_realloc_before(inner: &MemoryProfilerInner, old_ptr: *mut u8) -> ReallocState {
-    let Some(liveset) = &inner.liveset else {
-        return ReallocState {
-            ts_ns: None,
-            taken: None,
-            shutdown: false,
-        };
+    let unsampled = ReallocState {
+        ts_ns: None,
+        taken: None,
+        shutdown: false,
     };
+    let Some(liveset) = &inner.liveset else {
+        return unsampled;
+    };
+    let addr = old_ptr as u64;
+    // As in `on_dealloc`, the shutdown check runs on every call.
+    let shutdown = crate::memory_profiling::opt_out::check_shutdown();
+    // Never sampled: no free to emit, so no timestamp or map lookup.
+    if !liveset.may_contain(addr) {
+        return unsampled;
+    }
     let ts_ns = clock_monotonic_ns();
-    if crate::memory_profiling::opt_out::check_shutdown() {
+    if shutdown {
         return ReallocState {
             ts_ns: Some(ts_ns),
             taken: None,
             shutdown: true,
         };
     }
-    let addr = old_ptr as u64;
     let mut taken = None;
     let _ = SAMPLE_STATE.try_with(|cell| {
         let Ok(_state) = cell.try_borrow_mut() else {
             return;
         };
-        taken = take_liveset_entry(liveset, addr);
+        taken = liveset.take(addr);
     });
     ReallocState {
         ts_ns: Some(ts_ns),
@@ -592,9 +529,9 @@ fn restore_realloc_entry(inner: &MemoryProfilerInner, old_ptr: *mut u8, val: (u6
             return;
         };
         // Cannot collide: we still own `addr` (see the doc above), so the
-        // only way this errs is a stale entry that `on_alloc` would have
-        // overwritten anyway.
-        let _ = liveset.insert_sync(addr, val);
+        // only possible existing entry is a stale one, which `insert`
+        // overwrites as `on_alloc` would.
+        liveset.insert(addr, val);
     });
 }
 
@@ -602,6 +539,7 @@ fn restore_realloc_entry(inner: &MemoryProfilerInner, old_ptr: *mut u8, val: (u6
 #[cfg(target_os = "linux")]
 mod tests {
     use super::*;
+    use crate::memory_profiling::liveset::Liveset;
     use crate::memory_profiling::profiler::MemoryProfilerInner;
     use crate::memory_profiling::ring::RingBuffers;
     use crate::unwinder::Unwinder;
@@ -967,10 +905,7 @@ mod tests {
     ) -> MemoryProfilerInner {
         let unwinder = Unwinder::install().expect("unwinder install");
         let rings = Arc::new(RingBuffers::new(ring_capacity, ring_capacity));
-        let liveset = Arc::new(scc::HashIndex::with_capacity_and_hasher(
-            0,
-            dial9_trace_format::encoder::FxBuildHasher::default(),
-        ));
+        let liveset = Arc::new(Liveset::new());
         MemoryProfilerInner {
             unwinder,
             handle: Dial9Handle::disabled(),
@@ -1084,7 +1019,7 @@ mod tests {
         // must not have removed it.
         let liveset = inner.liveset.as_ref().expect("liveset configured");
         assert!(
-            liveset.peek_with(&addr_u64, |_, _| ()).is_some(),
+            liveset.peek(addr_u64).is_some(),
             "re-entrant on_dealloc must skip the liveset.remove_sync; entry was \
              unexpectedly removed (the guard is not in place)"
         );
@@ -1177,7 +1112,7 @@ mod tests {
         // free is reported.
         let liveset = inner.liveset.as_ref().expect("liveset configured");
         assert_eq!(
-            liveset.peek_with(&(old_addr_u as u64), |_, v| v.0),
+            liveset.peek(old_addr_u as u64).map(|v| v.0),
             Some(999),
             "the recycled allocation must keep its liveset entry; resolving \
              the address after the inner realloc would have removed it"
@@ -1227,7 +1162,7 @@ mod tests {
 
         let liveset = inner.liveset.as_ref().expect("liveset configured");
         assert!(
-            liveset.peek_with(&(addr_u as u64), |_, _| ()).is_none(),
+            liveset.peek(addr_u as u64).is_none(),
             "the real dealloc must have drained the restored entry"
         );
     }
@@ -1259,17 +1194,65 @@ mod tests {
         );
         let liveset = inner.liveset.as_ref().expect("liveset configured");
         assert!(
-            liveset.peek_with(&(old_addr_u as u64), |_, _| ()).is_none(),
+            liveset.peek(old_addr_u as u64).is_none(),
             "a realloc miss must not leave an entry in the liveset"
         );
     }
 
-    /// Pins `take_liveset_entry`'s miss branch on the `on_dealloc` path. The
-    /// overwhelming majority of deallocs are for addresses that were never
-    /// sampled, so the helper returns on the lock-free `peek_with` without
-    /// reaching `entry()`. A miss must push no `RawFree` and leave no entry
-    /// behind — if the peek ever reported a false hit, the `entry()` below it
-    /// would emit a free carrying another allocation's metadata.
+    /// A never-sampled address whose filter slot is set by a sampled one gets
+    /// past the filter, so `Liveset::take` returns on the lock-free
+    /// `peek_with` without reaching `entry()`. It must push no `RawFree` and
+    /// leave the sampled entry alone — if the peek ever reported a false hit,
+    /// the `entry()` below it would emit a free carrying another allocation's
+    /// metadata.
+    #[test]
+    fn on_dealloc_filter_false_positive_leaves_the_sampled_entry() {
+        let inner = Arc::new(make_inner_with_liveset(1, 64));
+        let inner_for_thread = Arc::clone(&inner);
+        let addrs = crate::memory_profiling::liveset::addresses_in_slot(0x55, 2);
+        let (sampled, unsampled) = (addrs[0], addrs[1]);
+
+        std::thread::spawn(move || {
+            seed_thread_sampling_state(0xDEAD_C0DE, 1);
+            on_alloc(&inner_for_thread, sampled as usize as *mut u8, 64);
+            on_dealloc(&inner_for_thread, unsampled as usize as *mut u8, 64);
+        })
+        .join()
+        .expect("scenario thread");
+
+        let liveset = inner.liveset.as_ref().expect("liveset configured");
+        assert!(
+            liveset.may_contain(unsampled),
+            "the two addresses share a slot"
+        );
+        assert!(liveset.peek(unsampled).is_none());
+        assert!(liveset.peek(sampled).is_some(), "the sampled entry stays");
+        assert!(
+            inner.rings.free_queue.is_empty(),
+            "a filter false positive must not push a RawFree"
+        );
+    }
+
+    /// A realloc of a never-sampled block returns on the filter: no free can
+    /// be emitted, so it does not even read the clock. Fails if an empty slot
+    /// reads as "maybe".
+    #[test]
+    fn realloc_of_never_sampled_block_returns_on_the_filter() {
+        let inner = Arc::new(make_inner_with_liveset(1, 64));
+        let inner_for_thread = Arc::clone(&inner);
+        let state = std::thread::spawn(move || {
+            seed_thread_sampling_state(0xDEAD_C0DE, 1);
+            on_realloc_before(&inner_for_thread, 0x0BAD_0BAD_usize as *mut u8)
+        })
+        .join()
+        .expect("scenario thread");
+        assert_eq!(state.ts_ns, None, "a filter miss records no timestamp");
+        assert!(state.taken.is_none() && !state.shutdown);
+    }
+
+    /// A dealloc of a never-sampled address, the filter's miss branch that
+    /// nearly every dealloc takes, must push no `RawFree` and leave no entry
+    /// behind.
     #[test]
     fn on_dealloc_ignores_address_that_was_never_sampled() {
         let inner = Arc::new(make_inner_with_liveset(1, 64));
@@ -1287,7 +1270,7 @@ mod tests {
 
         let liveset = inner.liveset.as_ref().expect("liveset configured");
         assert!(
-            liveset.peek_with(&addr_u64, |_, _| ()).is_none(),
+            liveset.peek(addr_u64).is_none(),
             "a dealloc miss must not leave an entry in the liveset"
         );
         assert!(
