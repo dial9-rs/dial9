@@ -82,9 +82,9 @@ impl<'a> FlushContext<'a> {
 /// [`ThreadTrackingGuard`] it returns. Implementations must not call any of
 /// them from a method of this trait, nor anything built on them, such as
 /// attaching or detaching a Tokio runtime: the call deadlocks the calling
-/// thread. For [`flush`] and the recording hooks that is usually the flush
-/// thread, so recording stops, dropping or shutting down the recorder hangs,
-/// and every later [`track_current_thread`] blocks.
+/// thread while it holds that lock, so the flush thread blocks on the lock
+/// too, whichever thread deadlocked. Recording stops, dropping or shutting
+/// down the recorder hangs, and every later [`track_current_thread`] blocks.
 ///
 /// [`flush`]: Source::flush
 /// [`segment_metadata`]: Source::segment_metadata

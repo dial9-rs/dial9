@@ -21,18 +21,21 @@
 //!   - Tokio event writes are no-ops behind a relaxed atomic read; the runtime hooks stay installed.
 //!   - CPU and scheduler profiling stop sampling: perf events are disabled and ctimer timers are
 //!     disarmed, so the kernel takes no samples. This is applied by the flush thread within one
-//!     flush cycle (a few milliseconds) of `disable()`, and resumed the same way on `enable()`.
+//!     flush cycle (usually a few milliseconds) of `disable()`, and resumed the same way on
+//!     `enable()`.
 //!   - Memory profiling stops sampling: allocations check one atomic and go straight to the inner
 //!     allocator. Frees and reallocs of allocations sampled before the pause are still tracked when
 //!     liveset tracking is on.
-//!   - Nothing is written to the trace while disabled. Data already buffered when recording paused
-//!     is kept and written after `enable()`, or at shutdown if recording is still disabled, with
-//!     its original timestamps: CPU and scheduler samples taken in the flush cycle before the pause
-//!     took effect, and the frees tracked above.
+//!   - Nothing new is recorded once the pause takes effect. Data already buffered then is kept and
+//!     written after `enable()`, or at shutdown if recording is still disabled, with its original
+//!     timestamps: CPU and scheduler samples taken in the flush cycle before the pause took effect,
+//!     and the frees tracked above. Scheduler samples buffered for a thread that stops first are
+//!     lost when it stops, as they are while recording.
 //!   - `disable()` is therefore not a hard cut-off. Samples the profilers take after it returns,
-//!     until the flush thread applies the pause (up to one flush cycle, about 5 ms), are part of
-//!     that retained data and reach the trace. Do not rely on `disable()` to keep data generated
-//!     right after the call out of the trace, for example for privacy or compliance.
+//!     until the flush thread applies the pause (up to one flush cycle: a 5 ms wait plus that
+//!     cycle's write work), are part of that retained data and reach the trace. Do not rely on
+//!     `disable()` to keep data generated right after the call out of the trace, for example for
+//!     privacy or compliance.
 //!
 //!   What remains is a small fixed cost: the per-poll hook dispatch, one atomic check per
 //!   allocation, the perf ring buffers staying mapped (512 KB each by default: one per CPU for

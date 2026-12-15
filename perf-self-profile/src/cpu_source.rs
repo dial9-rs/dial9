@@ -513,7 +513,8 @@ impl CpuProfiler {
     }
 
     /// CPU samples from this process drained since start. Updated on the flush
-    /// thread each flush cycle while recording; unchanged while paused.
+    /// thread each flush cycle while recording, and on the shutdown cycle even
+    /// while paused; otherwise unchanged while paused.
     pub fn samples_drained(&self) -> u64 {
         self.samples_drained
     }
@@ -733,7 +734,8 @@ impl SchedProfiler {
     }
 
     /// Scheduler samples drained since start. Updated on the flush thread each
-    /// flush cycle while recording; unchanged while paused.
+    /// flush cycle while recording, and on the shutdown cycle even while
+    /// paused; otherwise unchanged while paused.
     pub fn samples_drained(&self) -> u64 {
         self.samples_drained
     }
