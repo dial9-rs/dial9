@@ -23,8 +23,9 @@
 //!    Threads may still register while paused: their timer stays disarmed until
 //!    `enable`.
 //! 4. Teardown: `disarm_all_timers` disarms timers globally (called automatically on
-//!    `CtimerSampler` drop). A subsequent `start` is required to sample again, and
-//!    each thread must call `register_thread` again, which re-arms the timer it kept.
+//!    `CtimerSampler` drop). A subsequent `start` is required to sample again; it
+//!    disarms any timer an earlier session left armed, and each thread must call
+//!    `register_thread` again, which re-arms the timer it kept.
 
 use std::cell::Cell;
 use std::io;
@@ -142,7 +143,8 @@ thread_local! {
 /// Install SIGPROF handler and remember the sampling interval.
 ///
 /// Must be called exactly once, from a single thread, before any `register_thread` calls.
-/// Calling again replaces the handler and resets the interval without re-arming existing timers.
+/// Calling again replaces the handler, resets the interval and starts a new session: every
+/// timer registered so far is disarmed until its thread calls `register_thread` again.
 ///
 /// # Safety
 ///
@@ -171,10 +173,17 @@ pub unsafe fn start(
         return Err(io::Error::last_os_error());
     }
 
-    // A new session: threads from an earlier one must register again.
+    // A new session: threads from an earlier one must register again, so
+    // none of their timers may stay armed. Teardown leaves each thread's next
+    // SIGPROF to disarm its own timer, which a thread idle since never takes.
+    // Every entry is from an earlier session: none can join this one before
+    // the lock is released.
     {
-        let _timers = timers();
+        let mut timers = timers();
         SESSION.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: a zero-filled `itimerspec` disarms (all-zero interval and value).
+        let zero: libc::itimerspec = unsafe { mem::zeroed() };
+        set_timers(&mut timers, |_| true, &zero, "disarming on start");
     }
     INTERVAL_NS.store(interval_ns, Ordering::Release);
     DISARM_REQUESTED.store(false, Ordering::Release);
@@ -291,8 +300,8 @@ unsafe fn ensure_armed(timerid: libc::timer_t, interval_ns: i64) -> io::Result<(
 /// Create and arm a per-thread CPU timer for the *calling* thread.
 ///
 /// A thread that kept its timer from an earlier session gets it re-armed: that
-/// session's teardown lets the SIGPROF handler disarm it, and the session may
-/// have used another interval. While paused, the timer is left disarmed for
+/// session's teardown or the next `start` disarms it, and the session may have
+/// used another interval. While paused, the timer is left disarmed for
 /// `enable` to arm.
 pub fn register_thread() -> Result<(), io::Error> {
     if !RUNNING.load(Ordering::Acquire) {
@@ -738,6 +747,75 @@ mod tests {
         assert!(
             !still_registered,
             "a thread that exited without unregistering is still in TIMERS after disable/enable"
+        );
+    }
+
+    /// Companion to `enable_does_not_rearm_a_thread_registered_only_in_an_earlier_session`,
+    /// covering the other half of the lifecycle: that test's thread burns CPU
+    /// after teardown so the handler self-disarms it. A thread that is idle
+    /// (blocked, consuming no CPU) across teardown never takes the SIGPROF
+    /// that would disarm it, so its timer is still armed when the next
+    /// session's `start` clears `PAUSED`/`DISARM_REQUESTED`. Per the module
+    /// docs (Lifecycle, step 4) it must not sample in the new session until
+    /// it calls `register_thread` again: but nothing disarms it, so it does.
+    #[test]
+    fn start_does_not_let_an_earlier_sessions_thread_sample_without_registering() {
+        use std::sync::mpsc;
+        let guard = ctimer_state_lock();
+        let (go, wait_go) = mpsc::channel::<()>();
+        let (report, reports) = mpsc::channel::<(Option<i64>, u64)>();
+
+        // Session A: thread T registers, then blocks without burning CPU, so
+        // teardown's self-disarm signal never reaches it.
+        unsafe { start(1_000_000, watching_self_disarming_handler) }.expect("start session A");
+        let t = std::thread::spawn(move || {
+            WATCHED_TID.store(gettid(), Ordering::Relaxed);
+            register_thread().expect("register in session A");
+            let timer = current_thread_timer_id().expect("registered");
+            report.send((armed_interval_ns(timer), 0)).unwrap();
+
+            // Session B is running; T never registered in it.
+            wait_go.recv().unwrap();
+            burn_cpu(100_000_000);
+            let hits = WATCHED_HITS.load(Ordering::Relaxed);
+            report.send((armed_interval_ns(timer), hits)).unwrap();
+
+            wait_go.recv().unwrap();
+            unregister_thread();
+        });
+
+        let (in_session_a, _) = reports.recv().expect("session A report");
+
+        // Session A teardown, as `CtimerSampler::drop` does. T is blocked on
+        // the channel, so it takes no SIGPROF and its timer stays armed.
+        disarm_all_timers();
+
+        // Session B: a new sampler starts. T does not register in it.
+        unsafe { start(1_000_000, watching_self_disarming_handler) }.expect("start session B");
+        WATCHED_HITS.store(0, Ordering::Relaxed);
+        go.send(()).unwrap();
+        let (in_session_b, hits_in_session_b) = reports.recv().expect("session B report");
+
+        go.send(()).unwrap();
+        t.join().expect("thread T");
+        RUNNING.store(false, Ordering::Release);
+        PAUSED.store(false, Ordering::Release);
+        DISARM_REQUESTED.store(false, Ordering::Release);
+        // Release before asserting, so a failure here does not poison the lock
+        // for the other tests.
+        drop(guard);
+
+        assert_eq!(
+            in_session_a,
+            Some(1_000_000),
+            "precondition: T armed in session A"
+        );
+        assert_eq!(
+            (in_session_b, hits_in_session_b),
+            (None, 0),
+            "a thread registered only in session A sampled in session B \
+             without registering (timer interval ns, SIGPROFs delivered to \
+             it over 100ms of its CPU)"
         );
     }
 }
