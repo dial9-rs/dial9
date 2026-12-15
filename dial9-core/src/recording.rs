@@ -879,4 +879,68 @@ mod tests {
         assert_eq!(load(&counts.enabled), 1);
         assert_eq!(load(&counts.disabled), 2);
     }
+
+    /// A source with data buffered at the moment recording is disabled (the
+    /// tail of the last capture) must have that data drained on shutdown, even
+    /// though shutdown happens while paused. `flush_once` gates
+    /// `flush_sources()` on `is_enabled()`, so on the exit cycle the buffered
+    /// data is silently dropped.
+    #[test]
+    fn shutdown_while_paused_flushes_buffered_source_data() {
+        struct BufferedSource {
+            buffered: Arc<AtomicBool>,
+            flushes: Arc<AtomicUsize>,
+            disabled: Arc<AtomicUsize>,
+        }
+        impl Source for BufferedSource {
+            fn flush(&mut self, _ctx: &FlushContext<'_>) {
+                self.flushes.fetch_add(1, Ordering::Relaxed);
+                self.buffered.store(false, Ordering::Relaxed);
+            }
+            fn on_recording_disabled(&mut self) {
+                self.disabled.fetch_add(1, Ordering::Relaxed);
+                // Samples taken before the pause, still sitting in the source.
+                self.buffered.store(true, Ordering::Relaxed);
+            }
+            fn name(&self) -> &'static str {
+                "buffered"
+            }
+        }
+
+        let buffered = Arc::new(AtomicBool::new(false));
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let disabled = Arc::new(AtomicUsize::new(0));
+        let recorder = recorder(MemoryBuffer::new(1 << 20).expect("writer"))
+            .source(BufferedSource {
+                buffered: buffered.clone(),
+                flushes: flushes.clone(),
+                disabled: disabled.clone(),
+            })
+            .build();
+        wait_until(
+            || flushes.load(Ordering::Relaxed) >= 1,
+            Duration::from_secs(5),
+        );
+
+        recorder.disable();
+        // The pause has synced: the source was told, and holds buffered data.
+        wait_until(
+            || disabled.load(Ordering::Relaxed) == 1,
+            Duration::from_secs(5),
+        );
+        assert!(buffered.load(Ordering::Relaxed));
+        let flushes_before_shutdown = flushes.load(Ordering::Relaxed);
+
+        recorder.graceful_shutdown(Duration::ZERO);
+
+        assert!(
+            !buffered.load(Ordering::Relaxed)
+                && flushes.load(Ordering::Relaxed) > flushes_before_shutdown,
+            "shutdown while paused must drain buffered source data \
+             (buffered={}, flushes {} -> {})",
+            buffered.load(Ordering::Relaxed),
+            flushes_before_shutdown,
+            flushes.load(Ordering::Relaxed),
+        );
+    }
 }
