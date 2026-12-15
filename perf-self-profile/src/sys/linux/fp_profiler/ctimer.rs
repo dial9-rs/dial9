@@ -726,12 +726,26 @@ mod tests {
     fn toggling_forgets_a_thread_that_exited_without_unregistering() {
         let guard = ctimer_state_lock();
         unsafe { start(1_000_000, counting_handler) }.expect("start");
-        let dead = std::thread::spawn(|| {
+        let (dead, dead_tid) = std::thread::spawn(|| {
             register_thread().expect("register");
-            current_thread_timer_id().expect("registered") as usize
+            let timer = current_thread_timer_id().expect("registered") as usize;
+            (timer, gettid())
         })
         .join()
         .expect("short-lived thread");
+        // `join` returns once the kernel clears the thread's tid, which it
+        // does before it releases the thread. Until the release the thread's
+        // timer still accepts `timer_settime`, so `disable` would not see it
+        // exited. The thread's /proc entry goes at the release.
+        let task = format!("/proc/self/task/{dead_tid}");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::path::Path::new(&task).exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "thread {dead_tid} not released within 5s of join"
+            );
+            std::thread::yield_now();
+        }
 
         disable();
         enable();
