@@ -688,6 +688,109 @@ mod worker_pipeline_tests {
         Duration::from_secs(1)
     }
 
+    /// A worker that drains and exits by itself, because its writer is done,
+    /// before the stop signal arrives (the memory backend always does) still
+    /// waits, within the drain timeout the signal carries, for blocking work a
+    /// processor did not await. Real time, not paused: the wait is the runtime's
+    /// shutdown, which no test clock drives.
+    #[test]
+    fn worker_that_exits_before_the_signal_waits_for_unawaited_blocking_work() {
+        use crate::pipeline::{PipelineStatus, StopCause};
+        use crate::worker::state::PipelineState;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc;
+
+        /// Starts blocking work that waits for the test, and returns without
+        /// awaiting it.
+        struct FireAndForget {
+            spawned: mpsc::Sender<()>,
+            release: Option<mpsc::Receiver<()>>,
+            finished: Arc<AtomicBool>,
+        }
+        impl SegmentProcessor for FireAndForget {
+            fn name(&self) -> &'static str {
+                "FireAndForget"
+            }
+            fn process(
+                &mut self,
+                data: SegmentData,
+            ) -> Pin<Box<dyn Future<Output = Result<SegmentData, ProcessError>> + Send + '_>>
+            {
+                let spawned = self.spawned.clone();
+                let release = self.release.take();
+                let finished = Arc::clone(&self.finished);
+                Box::pin(async move {
+                    if let Some(release) = release {
+                        drop(tokio::task::spawn_blocking(move || {
+                            release.recv().expect("the test releases the work");
+                            finished.store(true, Ordering::SeqCst);
+                        }));
+                        spawned.send(()).expect("the test is waiting");
+                    }
+                    Ok(data)
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("trace.0.bin"), b"seg0").unwrap();
+        let fs = fs_for(dir.path());
+        fs.mark_writer_done();
+        let (spawned_tx, spawned_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let finished = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(PipelineState::new(vec!["FireAndForget"]));
+        let mut config = BackgroundTaskConfig::builder()
+            .trace_dir(dir.path())
+            .trace_stem("trace")
+            .poll_interval(Duration::from_millis(10))
+            .processors(vec![Box::new(FireAndForget {
+                spawned: spawned_tx,
+                release: Some(release_rx),
+                finished: Arc::clone(&finished),
+            }) as Box<dyn SegmentProcessor>])
+            .build();
+        config.set_state(Arc::clone(&state));
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            run_background_task(config, shutdown_rx, fs);
+            done_tx.send(()).expect("the test is waiting");
+        });
+        spawned_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the processor never ran");
+        // `Stopped` is published before the worker waits for the signal.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !matches!(
+            state.status(),
+            PipelineStatus::Stopped {
+                cause: StopCause::Exited,
+                ..
+            }
+        ) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the worker never exited"
+            );
+            std::thread::yield_now();
+        }
+        shutdown_tx
+            .send(Duration::from_secs(30))
+            .expect("the worker waits for the signal");
+        let returned_early = done_rx.recv_timeout(Duration::from_millis(200));
+        release_tx.send(()).expect("the blocking work is waiting");
+        worker.join().expect("worker thread panicked");
+        check!(
+            returned_early.is_err(),
+            "the worker shut down while its blocking work was still running"
+        );
+        check!(
+            finished.load(Ordering::SeqCst),
+            "the worker returned before the blocking work finished"
+        );
+    }
+
     /// Stage that always fails with a retryable transfer error, standing in
     /// for any upload processor that hit a transient failure.
     struct RetryableFail;
@@ -906,6 +1009,7 @@ mod worker_pipeline_tests {
         let gz_path = dir.path().join("trace.0.bin.gz");
         check!(gz_path.exists());
         check!(std::fs::read(&gz_path).unwrap() == b"payload");
+        check!(!dir.path().join("trace.0.bin.gz.partial").exists());
     }
 
     #[tokio::test]
@@ -976,6 +1080,54 @@ mod worker_pipeline_tests {
         check!(result.is_ok());
 
         check!(std::fs::read(&seg_path).unwrap() == b"new");
+        check!(!dir.path().join("trace.0.bin.partial").exists());
+    }
+
+    /// Writes `dest` and cuts the write off after its first chunk, as when the
+    /// process exits during a write-back left running after a drain timeout. A
+    /// panic in the chunk iterator stands in for the exit.
+    fn cut_off_write_back(dest: &Path) {
+        let first: &[u8] = b"new bytes";
+        let chunks = std::iter::once(first).chain(std::iter::from_fn(|| -> Option<&[u8]> {
+            panic!("write-back cut off")
+        }));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::worker::processors::write_back_file(dest, chunks)
+        }));
+        check!(result.is_err(), "the write-back should have been cut off");
+    }
+
+    /// An in-place write-back cut off part-way leaves the sealed segment intact.
+    #[test]
+    fn cut_off_write_back_in_place_keeps_the_segment() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg_path = dir.path().join("trace.0.bin");
+        std::fs::write(&seg_path, b"sealed segment").unwrap();
+
+        cut_off_write_back(&seg_path);
+
+        check!(std::fs::read(&seg_path).unwrap() == b"sealed segment");
+    }
+
+    /// A write-back cut off part-way leaves no truncated file under the
+    /// destination name. What it leaves is in the segment's file family, so
+    /// eviction removes it with the segment.
+    #[test]
+    fn cut_off_write_back_leaves_no_truncated_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("trace.0.bin.gz");
+
+        cut_off_write_back(&dest);
+
+        check!(!dest.exists());
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            check!(
+                sealed::parse_segment_artifact(&name, "trace")
+                    == Some(sealed::SegmentArtifact::Retained { index: 0 }),
+                "{name} is not in trace.0's family"
+            );
+        }
     }
 
     /// The full GzipCompressor → WriteBackProcessor pipeline writes a `.bin.gz`

@@ -2,7 +2,7 @@
 //! `Source` impl that drains the alloc and free queues each flush cycle.
 
 use crate::memory_profiling::events::{AllocEvent, FreeEvent, MemoryProfileOverflowEvent};
-use crate::memory_profiling::profiler::Liveset;
+use crate::memory_profiling::liveset::Liveset;
 use crate::memory_profiling::ring::{RawAlloc, RawFree, RingBuffers};
 use dial9_core::clock::clock_monotonic_ns;
 use dial9_core::primitives::sync::Arc;
@@ -108,13 +108,13 @@ impl MemoryProfileSource {
         //   *later* allocation. Leave it; the new alloc's eventual
         //   non-shutdown free will emit the correct event.
         let (size, alloc_ts_ns) = if f.shutdown {
-            let Some((size, alloc_ts_ns)) = liveset.peek_with(&f.addr, |_, v| *v) else {
+            let Some((size, alloc_ts_ns)) = liveset.peek(f.addr) else {
                 return; // already cleaned, or never sampled
             };
             if alloc_ts_ns >= f.ts_ns {
                 return; // address-reuse race or timestamp tie — see comment above
             }
-            liveset.remove_sync(&f.addr);
+            liveset.remove(f.addr);
             (size, alloc_ts_ns)
         } else {
             (f.size, f.alloc_ts_ns)
@@ -269,10 +269,7 @@ mod tests {
 
     /// Build a fresh empty liveset with the same hasher we use in production.
     fn fresh_liveset() -> Arc<Liveset> {
-        Arc::new(scc::HashIndex::with_capacity_and_hasher(
-            0,
-            dial9_trace_format::encoder::FxBuildHasher::default(),
-        ))
+        Arc::new(Liveset::new())
     }
 
     /// Convenience: build a `MemoryProfileSource` for tests where we don't
@@ -615,9 +612,7 @@ mod tests {
         let liveset = fresh_liveset();
         // Producer-side state: the dying thread sampled this allocation
         // earlier with timestamp 100 and size 4096.
-        liveset
-            .insert_sync(0xAABB, (4096, 100))
-            .expect("liveset insert");
+        liveset.insert(0xAABB, (4096, 100));
 
         // Producer pushed a shutdown-flagged free at ts=200.
         rings
@@ -647,8 +642,12 @@ mod tests {
         assert_eq!(field(f, "alloc_timestamp_ns"), 100, "from liveset peek");
 
         assert!(
-            liveset.peek_with(&0xAABB, |_, _| ()).is_none(),
+            liveset.peek(0xAABB).is_none(),
             "consolidator must have removed the entry"
+        );
+        assert!(
+            !liveset.may_contain(0xAABB),
+            "the removal must clear the entry's filter slot"
         );
     }
 
@@ -665,9 +664,7 @@ mod tests {
         // Liveset contains the NEW allocation's data — the dying thread's
         // entry was already overwritten by `on_alloc` (via the
         // remove-then-reinsert path) before the consolidator ran.
-        liveset
-            .insert_sync(0xAABB, (8192, 300))
-            .expect("liveset insert");
+        liveset.insert(0xAABB, (8192, 300));
 
         // Producer's shutdown push has ts=100 (older than the new alloc).
         rings
@@ -692,7 +689,7 @@ mod tests {
         // The new alloc's entry must remain so its eventual free still
         // emits a correct FreeEvent.
         assert_eq!(
-            liveset.peek_with(&0xAABB, |_, v| *v),
+            liveset.peek(0xAABB),
             Some((8192, 300)),
             "new alloc's entry must survive the race-aware drain"
         );
@@ -731,9 +728,7 @@ mod tests {
         let rings = rings(16, 16);
         let liveset = fresh_liveset();
         // Liveset entry has alloc_ts_ns = 100.
-        liveset
-            .insert_sync(0xBBCC, (2048, 100))
-            .expect("liveset insert");
+        liveset.insert(0xBBCC, (2048, 100));
 
         // Shutdown free also has ts_ns = 100 (tie).
         rings
@@ -757,7 +752,7 @@ mod tests {
 
         // Entry must remain intact.
         assert_eq!(
-            liveset.peek_with(&0xBBCC, |_, v| *v),
+            liveset.peek(0xBBCC),
             Some((2048, 100)),
             "liveset entry must survive when timestamps tie"
         );

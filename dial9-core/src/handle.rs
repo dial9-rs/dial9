@@ -116,6 +116,15 @@ impl Dial9Handle {
         }
     }
 
+    /// Whether both handles point at the same recorder, or both are disabled.
+    fn same_recorder(&self, other: &Self) -> bool {
+        match (&self.inner, &other.inner) {
+            (Some(a), Some(b)) => Arc::ptr_eq(&a.shared, &b.shared),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     pub(crate) fn control_tx(
         &self,
     ) -> Option<&crate::primitives::sync::mpsc::SyncSender<ControlCommand>> {
@@ -399,6 +408,18 @@ pub fn clear_tl_handle() {
     CURRENT_HANDLE.with(|cell| *cell.borrow_mut() = None);
 }
 
+/// Clear the current thread's [`Dial9Handle`] if it belongs to the same recorder
+/// as `handle`, otherwise leave it alone. Disabled handles all count as the same
+/// recorder.
+pub(crate) fn clear_tl_handle_for(handle: &Dial9Handle) {
+    CURRENT_HANDLE.with(|cell| {
+        let mut current = cell.borrow_mut();
+        if current.as_ref().is_some_and(|c| c.same_recorder(handle)) {
+            *current = None;
+        }
+    });
+}
+
 /// Install `handle` as the process-global [`Dial9Handle`], unless another is
 /// already installed.
 pub(crate) fn set_global_handle(handle: Dial9Handle) -> Result<(), InstallGlobalHandleError> {
@@ -447,7 +468,50 @@ pub fn current_handle() -> Dial9Handle {
 #[cfg(all(test, not(shuttle)))]
 mod tests {
     use super::*;
+    use crate::buffer::MemoryBuffer;
     use crate::encoder::run_after_tls_teardown;
+    use crate::recorder::{recorder, recorder_disabled};
+    use crate::recording::Recorder;
+
+    fn live_recorder() -> Recorder {
+        recorder(MemoryBuffer::new(1 << 20).expect("buffer")).build()
+    }
+
+    fn tl_handle_belongs_to(recorder: &Recorder) -> bool {
+        Dial9Handle::try_current_thread().is_some_and(|h| h.same_recorder(recorder.handle()))
+    }
+
+    /// Dropping a recorder only clears the thread handle if it is its own.
+    #[test]
+    fn dropping_another_recorder_keeps_tl_handle() {
+        let live = live_recorder();
+        set_tl_handle(live.handle().clone());
+
+        drop(recorder_disabled());
+        assert!(
+            tl_handle_belongs_to(&live),
+            "cleared by a disabled recorder"
+        );
+
+        drop(live_recorder());
+        assert!(tl_handle_belongs_to(&live), "cleared by another recorder");
+
+        live_recorder().graceful_shutdown(std::time::Duration::from_secs(1));
+        assert!(tl_handle_belongs_to(&live), "cleared by a shutdown");
+
+        drop(live);
+        assert!(Dial9Handle::try_current_thread().is_none());
+    }
+
+    /// A disabled recorder takes its own (disabled) handle with it, so the
+    /// thread can fall back to the process-global handle again.
+    #[test]
+    fn dropping_disabled_recorder_clears_disabled_tl_handle() {
+        let disabled = recorder_disabled();
+        set_tl_handle(disabled.handle().clone());
+        drop(disabled);
+        assert!(Dial9Handle::try_current_thread().is_none());
+    }
 
     /// A late TLS destructor resolving the handle after `CURRENT_HANDLE` is
     /// destroyed sees no thread handle instead of aborting the process.

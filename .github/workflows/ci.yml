@@ -8,8 +8,18 @@ on:
 permissions:
   contents: read
 
+# A new push to a PR cancels that PR's superseded run so it stops holding
+# runners. merge_group and push runs each get a group of their own, so they are
+# never cancelled or queued behind another run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   STABLE_TOOLCHAIN: "1.94.1"
+  # dtolnay/rust-toolchain already exports this for the jobs that use it; set
+  # it workflow-wide so every cargo invocation skips incremental artifacts.
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   release-published:
@@ -42,13 +52,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      # No rust-cache: rustfmt compiles nothing, so a cache only costs a
+      # restore and repository cache space.
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
           toolchain: nightly
           components: rustfmt
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --all -- --check
 
   clippy:
@@ -60,9 +69,8 @@ jobs:
         with:
           toolchain: ${{ env.STABLE_TOOLCHAIN }}
           components: clippy
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # No Rust cache: a hit saves under 2.5 min here (measured), and the
+      # 10 GB repository cache is kept for the jobs where it saves more.
       - name: Run clippy check
         run: cargo clippy --all-targets --all-features -- -D warnings
         env:
@@ -92,16 +100,23 @@ jobs:
   min-versions:
     name: Min versions test (Tokio ${{ matrix.tokio }})
     runs-on: ubuntu-latest
+    # Not in the merge queue: each PR's own run gates it, and a break that
+    # only appears when queued PRs combine is caught by the push to main.
+    if: github.event_name != 'merge_group'
     strategy:
       fail-fast: false
       matrix:
         include:
+          # No Rust cache: it (0.8 GB) saves ~1.4 min per hit, and the 10 GB
+          # repository cache is kept for the jobs where it saves more.
           - tokio: "1.51.0"
             manifest: tests/min-versions/Cargo.toml
+            cache: false
           # Task dumps require Tokio 1.53.2 and schedule latency requires 1.54;
           # exercise the full workspace at 1.54.1 to cover both.
           - tokio: "1.54.1"
             manifest: ""
+            cache: true
     env:
       RUST_BACKTRACE: 1
       CARGO_TARGET_DIR: target
@@ -112,11 +127,15 @@ jobs:
           toolchain: ${{ env.STABLE_TOOLCHAIN }}
           tokio-version: ${{ matrix.tokio }}
           test-manifest: ${{ matrix.manifest }}
+          cache: ${{ matrix.cache }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
   freebsd:
     name: FreeBSD 15.1
     runs-on: ubuntu-latest
+    # Advisory (continue-on-error, not in ci-pass), so it stays out of the
+    # merge queue and runs on pull_request and push only.
+    if: github.event_name != 'merge_group'
     continue-on-error: true
     timeout-minutes: 30
     env:
@@ -130,22 +149,30 @@ jobs:
           release: "15.1"
           usesh: true
           copyback: false
-          cache-after-prepare: true
-          envs: "RUST_BACKTRACE RUSTFLAGS"
+          # No prepared-image cache: it is a 1.7 GB entry in the 10 GB
+          # repository cache, which evicted the Rust caches of gating jobs.
+          envs: "RUST_BACKTRACE RUSTFLAGS CARGO_INCREMENTAL"
+          # FreeBSD has no nextest package; use the project's prebuilt
+          # x86_64-unknown-freebsd release, pinned and checksum-verified.
           prepare: |
             pkg install -y rustup-init gmake
             rustup-init -y --profile minimal --default-toolchain "${{ env.STABLE_TOOLCHAIN }}"
             . "$HOME/.cargo/env"
+            nextest=cargo-nextest-0.9.152-x86_64-unknown-freebsd.tar.gz
+            fetch -o "/tmp/$nextest" "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.152/$nextest"
+            sha256 -c 0b2bcb3ad7887140e6ca7a42a0277c14eaa2931aad080b5ca3796ce917c346df "/tmp/$nextest"
+            tar -xzf "/tmp/$nextest" -C "$HOME/.cargo/bin"
           run: |
             . "$HOME/.cargo/env"
             freebsd-version
             rustc --version
-            cargo test -p dial9-core \
+            cargo nextest --version
+            cargo nextest run -p dial9-core \
               freebsd_tid_matches_kernel_thread_id
-            cargo test -p dial9-tokio-telemetry \
+            cargo nextest run -p dial9-tokio-telemetry \
               --test park_unpark_tid \
               --test process_resource_usage
-            cargo test -p dial9-perf-self-profile \
+            cargo nextest run -p dial9-perf-self-profile \
               --features "process-resource test-util" \
               process_resource
 
@@ -188,26 +215,6 @@ jobs:
             --example basic \
             --target aarch64-linux-android
 
-  # TEMPORARY: the nightly build is disabled while aws-runtime fails to compile
-  # on nightly rustc (E0282 type-inference regression upstream). This gate skips
-  # `build-nightly` until 2026-07-20 (UTC), after which the job re-enables
-  # automatically. Remove this `nightly-gate` job and the `needs:`/`if:` lines on
-  # `build-nightly` once the upstream issue resolves.
-  nightly-gate:
-    name: Nightly build gate
-    runs-on: ubuntu-latest
-    outputs:
-      enabled: ${{ steps.check.outputs.enabled }}
-    steps:
-      - id: check
-        run: |
-          if [[ "$(date -u +%Y-%m-%d)" < "2026-07-20" ]]; then
-            echo "Nightly build temporarily disabled until 2026-07-20; skipping."
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          fi
-
   build-nightly:
     name: Build (${{ matrix.os }}, nightly)
     runs-on: ${{ matrix.os }}
@@ -215,9 +222,10 @@ jobs:
     # action deletes Cargo.lock on nightly). This is an early-warning canary for
     # toolchain/ecosystem breakage and is intentionally NOT part of `ci-pass`, so
     # a nightly rustc regression or a freshly published dependency does not block
-    # PRs. Watch it on main; fix forward when it goes red.
-    needs: nightly-gate
-    if: needs.nightly-gate.outputs.enabled == 'true'
+    # PRs. Watch it on main; fix forward when it goes red. Being advisory, it
+    # stays out of the merge queue: `CI Pass` never waited for it there, but it
+    # still held two runners, one of them macOS.
+    if: github.event_name != 'merge_group'
     continue-on-error: true
     strategy:
       fail-fast: false
@@ -230,7 +238,9 @@ jobs:
       - uses: ./.github/actions/rust-build
         with:
           toolchain: nightly
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # The nightly toolchain, and so the cache key, changes every day,
+          # so a saved cache rarely hits but costs ~1 GB of repository cache.
+          save-if: "false"
 
   feature-check:
     name: Feature combinations
@@ -244,7 +254,7 @@ jobs:
           toolchain: ${{ env.STABLE_TOOLCHAIN }}
       - uses: taiki-e/install-action@184183c2401be73c3bf42c2e61268aa5855379c1 # v2
         with:
-          tool: cargo-hack
+          tool: cargo-hack,nextest
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -257,7 +267,7 @@ jobs:
           --exclude simple-local
           --exclude-features _shuttle
       - name: Test viewer without S3
-        run: cargo test -p dial9-viewer --no-default-features --lib
+        run: cargo nextest run -p dial9-viewer --no-default-features --lib
       - name: Check local-only viewer excludes AWS dependencies
         run: |
           cargo tree -p dial9-viewer --no-default-features \
@@ -321,11 +331,10 @@ jobs:
         with:
           toolchain: nightly
           components: rust-docs
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # No rust-cache: this job runs only on pull_request, so it never saved a
+      # cache and every restore missed.
       - run: command -v jq >/dev/null || (sudo apt-get update && sudo apt-get install -y jq)
-      - run: cargo install cargo-docs-rs
+      - run: cargo install --locked cargo-docs-rs
       - run: ./scripts/check-docsrs.sh
 
   trace-integrity:
@@ -347,6 +356,8 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
+          cache: npm
+          cache-dependency-path: dial9-viewer/ui/package-lock.json
       - name: Enable perf_event_open and kallsyms for tests
         run: |
           sudo sysctl kernel.perf_event_paranoid=1
@@ -367,7 +378,29 @@ jobs:
           cache: npm
           cache-dependency-path: dial9-viewer/ui/package-lock.json
       - run: npm ci
-      - run: npx playwright install --with-deps chromium
+      - name: Read the Playwright version
+        id: playwright
+        run: echo "version=$(node -p "require('playwright/package.json').version")" >> "$GITHUB_OUTPUT"
+      # Restore on every event, save only from main, so PR runs cannot add
+      # per-PR copies of the browser to the repository cache.
+      - name: Restore Playwright browsers
+        id: playwright-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright.outputs.version }}
+      - name: Install Playwright browsers
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: npx playwright install --with-deps chromium
+      - name: Install Playwright system dependencies
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: npx playwright install-deps chromium
+      - name: Save Playwright browsers
+        if: github.ref == 'refs/heads/main' && steps.playwright-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ steps.playwright-cache.outputs.cache-primary-key }}
       - run: npx tsc --noEmit
       # Re-checks src/types/*.d.ts with skipLibCheck OFF: the main config's
       # skipLibCheck (for node_modules) also skips our hand-written frozen-core
@@ -389,7 +422,12 @@ jobs:
         with:
           toolchain: nightly
           components: rust-src
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      # No rust-cache: the nightly toolchain changes daily and build-std
+      # rebuilds std regardless; a hit saved ~0.3 min but every PR run saved a
+      # ~400 MB per-PR entry to the repository cache.
+      - uses: taiki-e/install-action@184183c2401be73c3bf42c2e61268aa5855379c1 # v2
+        with:
+          tool: nextest
       - name: Enable perf_event_open and kallsyms
         run: |
           sudo sysctl kernel.perf_event_paranoid=1
@@ -397,14 +435,14 @@ jobs:
       - name: Run perf-self-profile tests under ASAN (perf path)
         run: |
           sudo prlimit --pid $$ --memlock=unlimited:unlimited
-          cargo test -p dial9-perf-self-profile --lib --all-features \
+          cargo nextest run -p dial9-perf-self-profile --lib --all-features \
             -Z build-std --target x86_64-unknown-linux-gnu
       - name: Run memory profiler under ASAN without frame pointers
         env:
           CARGO_TARGET_DIR: target/asan-no-frame-pointers
           RUSTFLAGS: "--cfg tokio_unstable -C force-frame-pointers=no -Zsanitizer=address"
         run: |
-          cargo test --release \
+          cargo nextest run --release \
             -p dial9-perf-self-profile \
             --test memory_profiler_no_frame_pointers \
             --features memory-profiling \
@@ -417,7 +455,7 @@ jobs:
         # With paranoid=3, /proc/kallsyms shows zero kernel addresses on this runner
         run: |
           sudo prlimit --pid $$ --memlock=unlimited:unlimited
-          cargo test -p dial9-perf-self-profile --lib --all-features \
+          cargo nextest run -p dial9-perf-self-profile --lib --all-features \
             -Z build-std --target x86_64-unknown-linux-gnu \
             -- --skip sys::linux::symbolize::tests::resolve_kernel_symbol_returns_name
 
@@ -432,7 +470,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
           toolchain: ${{ env.STABLE_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      # No Rust cache: a hit saves under 2.5 min here (measured), and the
+      # 10 GB repository cache is kept for the jobs where it saves more.
+      - uses: taiki-e/install-action@184183c2401be73c3bf42c2e61268aa5855379c1 # v2
+        with:
+          tool: nextest
       - name: Restrict perf_event_open (simulate ECS/Fargate)
         # paranoid=3 blocks perf_event_open to trigger the ctimer fallback path
         run: sudo sysctl kernel.perf_event_paranoid=3
@@ -442,11 +484,11 @@ jobs:
         # Kernel symbolization is also irrelevant to this path: frame-pointer unwinding only captures
         # userspace addresses.
         run: |
-          cargo test -p dial9-perf-self-profile --lib --all-features \
+          cargo nextest run -p dial9-perf-self-profile --lib --all-features \
             -- --skip sys::linux::symbolize::tests::resolve_kernel_symbol_returns_name
       - name: Test optimized caller stacks with perf blocked
         run: |
-          cargo test --release -p dial9-perf-self-profile \
+          cargo nextest run --release -p dial9-perf-self-profile \
             --features cpu-profiling --test call_site_inline_stack \
             -- ctimer_inline_stack_points_to_call_site
 
@@ -468,7 +510,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
           toolchain: ${{ env.STABLE_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      # No Rust cache: a hit saves under 2.5 min here (measured), and the
+      # 10 GB repository cache is kept for the jobs where it saves more.
+      - uses: taiki-e/install-action@184183c2401be73c3bf42c2e61268aa5855379c1 # v2
+        with:
+          tool: nextest
       - name: Enable perf_event_open for the perf backend
         run: sudo sysctl kernel.perf_event_paranoid=1
       - name: perf backend (the on-CPU default)
@@ -477,18 +523,18 @@ jobs:
           DIAL9_EXPECT_LEAVES: frameless
         run: |
           sudo prlimit --pid $$ --memlock=unlimited:unlimited
-          cargo test --release \
+          cargo nextest run --release \
             -p dial9-perf-self-profile --features cpu-profiling \
-            --test perf_backend_leaf_caller -- --nocapture
+            --test perf_backend_leaf_caller --no-capture
       - name: ctimer backend (the SIGPROF fallback)
         env:
           DIAL9_FORCE_CTIMER: 1
           DIAL9_NO_SKIP: 1
           DIAL9_EXPECT_LEAVES: frameless
         run: |
-          cargo test --release \
+          cargo nextest run --release \
             -p dial9-perf-self-profile --features cpu-profiling \
-            --test leaf_caller_recovery -- --nocapture
+            --test leaf_caller_recovery --no-capture
       # Both backends apply the rule with their own `chain_ret`, so both need
       # checking for a duplicated frame, not just the perf one.
       - name: No duplicate frame when leaves are framed (perf)
@@ -498,8 +544,8 @@ jobs:
           DIAL9_EXPECT_LEAVES: framed
         run: |
           sudo prlimit --pid $$ --memlock=unlimited:unlimited
-          cargo test --release -p dial9-perf-self-profile --features cpu-profiling \
-            --test perf_backend_leaf_caller -- --nocapture
+          cargo nextest run --release -p dial9-perf-self-profile --features cpu-profiling \
+            --test perf_backend_leaf_caller --no-capture
       - name: No duplicate frame when leaves are framed (ctimer)
         env:
           RUSTFLAGS: "--cfg tokio_unstable -C force-frame-pointers=yes"
@@ -507,8 +553,8 @@ jobs:
           DIAL9_NO_SKIP: 1
           DIAL9_EXPECT_LEAVES: framed
         run: |
-          cargo test --release -p dial9-perf-self-profile --features cpu-profiling \
-            --test leaf_caller_recovery -- --nocapture
+          cargo nextest run --release -p dial9-perf-self-profile --features cpu-profiling \
+            --test leaf_caller_recovery --no-capture
 
   frame-pointer-detection:
     name: Missing frame pointers are detected
@@ -523,11 +569,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
           toolchain: ${{ env.STABLE_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+      # No Rust cache: a hit saves under 2.5 min here (measured), and the
+      # 10 GB repository cache is kept for the jobs where it saves more.
+      - uses: taiki-e/install-action@184183c2401be73c3bf42c2e61268aa5855379c1 # v2
+        with:
+          tool: nextest
       - name: Verify MemoryProfiler::install() detects missing frame pointers
         run: |
-          cargo test -p dial9 --features memory-profiling \
-            --test memory_profiling_missing_frame_pointers -- --ignored
+          cargo nextest run -p dial9 --features memory-profiling \
+            --test memory_profiling_missing_frame_pointers --run-ignored only
 
   shuttle:
     name: Shuttle tests
@@ -543,6 +593,9 @@ jobs:
       - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: taiki-e/install-action@184183c2401be73c3bf42c2e61268aa5855379c1 # v2
+        with:
+          tool: nextest
       - name: Run shuttle tests
         run: scripts/test-shuttle.sh
 
@@ -558,9 +611,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
           toolchain: ${{ env.STABLE_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # No Rust cache: this job runs only on pull requests and caches are
+      # saved only from main, so a restore could never hit.
       - name: Install cargo-semver-checks
         uses: taiki-e/install-action@184183c2401be73c3bf42c2e61268aa5855379c1 # v2
         with:
@@ -595,9 +647,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
           toolchain: ${{ env.STABLE_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # No Rust cache: this job runs only on pull requests and caches are
+      # saved only from main, so a restore could never hit.
       - name: Verify all publishable crates package cleanly
         env:
           RUSTFLAGS: "--cfg tokio_unstable"
@@ -659,9 +710,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
         with:
           toolchain: ${{ env.STABLE_TOOLCHAIN }}
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # No Rust cache: a hit saves under 2.5 min here (measured), and the
+      # 10 GB repository cache is kept for the jobs where it saves more.
       - name: Run dial9 doctests
         run: cargo test -p dial9 --doc --all-features
         env:
@@ -675,6 +725,10 @@ jobs:
   fuzz:
     name: Fuzz (${{ matrix.target }})
     runs-on: ubuntu-latest
+    # Not in the merge queue: a new crash found by a random 60 s run would
+    # drop whichever unrelated PRs share the queue group. PR runs and pushes
+    # to main keep fuzzing.
+    if: github.event_name != 'merge_group'
     strategy:
       fail-fast: false
       matrix:
@@ -688,10 +742,8 @@ jobs:
       - uses: taiki-e/install-action@184183c2401be73c3bf42c2e61268aa5855379c1 # v2
         with:
           tool: cargo-fuzz
-      - uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
-        with:
-          workspaces: dial9-trace-format/fuzz
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # No rust-cache: on a nightly toolchain that changes daily a hit saved
+      # ~0.1 min.
       - name: Run ${{ matrix.target }} for 60s
         working-directory: dial9-trace-format
         run: cargo fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} -- -max_total_time=60
@@ -699,11 +751,76 @@ jobs:
   ci-pass:
     name: CI Pass
     runs-on: ubuntu-latest
+    permissions:
+      # Read-only: the second step lists this run's jobs.
+      actions: read
+      contents: read
     needs: [release-published, fmt, clippy, build, min-versions, android-aarch64-build, feature-check, no-tokio-unstable, check-docs, trace-integrity, ui, asan, ecs-sim, frame-pointer-detection, leaf-caller-recovery, shuttle, package, doctests, fuzz]
     if: always()
     steps:
-      - run: |
-          if [[ "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}" == "true" ]]; then
-            echo "One or more required jobs failed or were cancelled"
+      - name: Check required jobs
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          # Jobs whose `if:` skips them on this event by design. Keep this in
+          # step with those conditions: any other skipped job fails the check,
+          # so a broken condition cannot turn into a vacuous pass.
+          case "$EVENT" in
+            pull_request) allowed_skips="" ;;
+            merge_group) allowed_skips="min-versions fuzz check-docs package" ;;
+            *) allowed_skips="check-docs package" ;;
+          esac
+          if [ "$(jq length <<<"$NEEDS")" -eq 0 ]; then
+            echo "::error::no required job results"
             exit 1
           fi
+          status=0
+          while read -r job result; do
+            case "$result" in
+              success) ;;
+              skipped)
+                if [[ " $allowed_skips " != *" $job "* ]]; then
+                  echo "::error::$job was skipped on $EVENT"
+                  status=1
+                fi
+                ;;
+              *)
+                echo "::error::$job: $result"
+                status=1
+                ;;
+            esac
+          done < <(jq -r 'to_entries[] | "\(.key) \(.value.result)"' <<<"$NEEDS")
+          exit "$status"
+      - name: Check each job of this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          # `needs.<matrix job>.result` can read as success while a matrix
+          # entry was cancelled (e.g. a macOS build that never got a runner).
+          # So also check every job of this run attempt except the advisory
+          # ones `CI Pass` does not gate on, which may still be running.
+          gh api --paginate \
+            "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | [.name, .status, (.conclusion // "none")] | @tsv' > "$RUNNER_TEMP/jobs.tsv"
+          status=0
+          while IFS=$'\t' read -r name job_status conclusion; do
+            case "$name" in
+              "CI Pass" | "Build ("*", nightly)" | "FreeBSD 15.1" | "Semver checks" | "Windows CLI check") continue ;;
+            esac
+            if [ "$job_status" != completed ]; then
+              echo "::error::$name: $job_status"
+              status=1
+              continue
+            fi
+            case "$conclusion" in
+              success | skipped) ;;
+              *)
+                echo "::error::$name: $conclusion"
+                status=1
+                ;;
+            esac
+          done < "$RUNNER_TEMP/jobs.tsv"
+          exit "$status"
