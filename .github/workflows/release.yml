@@ -84,13 +84,19 @@ jobs:
           RELEASE_PLZ_VERSION: "0.3.174"
         run: |
           # sha256 of release-plz-<target>.tar.gz from the GitHub release.
+          # Use the gnu builds, which release-plz/action's cargo-binstall also
+          # installs. The 0.3.174 musl builds fail to parse the changelog
+          # templates ("stack limit reached"): musl reports only the
+          # already-mapped part of the main thread's stack, which trips the
+          # 64 KiB stack check in pest 2.9.4. The gnu builds link the runner's
+          # glibc (2.34 or newer) and libgcc_s, and on x86_64 also libz.
           case "${RUNNER_OS}/${RUNNER_ARCH}" in
             Linux/X64)
-              target=x86_64-unknown-linux-musl
-              sha256=8240e953608d40e709d042e9ac0e206d518825de3d88a3da9ebeaf2a3ff57ea9 ;;
+              target=x86_64-unknown-linux-gnu
+              sha256=411433a5e3bc833140dcab89f4ef482d6390298f72c6c15a958aef4e98003438 ;;
             Linux/ARM64)
-              target=aarch64-unknown-linux-musl
-              sha256=ab1a5a36d93cc4abedd9474381300a709ea06cd915c88c67c187118dbd9475d1 ;;
+              target=aarch64-unknown-linux-gnu
+              sha256=55545dab9b455095043433aa510098fc0e6eef3624fba007be59ae65e8094a2d ;;
             *)
               echo "::error::no pinned release-plz build for ${RUNNER_OS}/${RUNNER_ARCH}"
               exit 1 ;;
