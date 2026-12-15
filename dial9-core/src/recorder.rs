@@ -342,6 +342,12 @@ impl<M: BufferMode> RecorderBuilder<M> {
         for source in sources {
             shared.push_source(source);
         }
+        if !self.enabled {
+            // Choose the paused state before the flush thread starts, so its
+            // first cycle pauses the sources, which start live. An enabled
+            // recorder chooses its state in `enable()` below.
+            shared.disable();
+        }
 
         // The worker borrows `&writer`, so it must be spawned before the writer
         // moves into `Recorder::start`.

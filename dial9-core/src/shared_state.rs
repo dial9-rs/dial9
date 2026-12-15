@@ -40,6 +40,12 @@ struct SharedState {
     /// the `sources` lock and after the hooks ran; a source registered later
     /// starts in this state, so the next transition reaches it too.
     sources_recording: AtomicBool,
+    /// Whether `enable`, `disable` or `disable_permanently` has run. Until
+    /// then `Disabled` is only the constructor's starting value, not a pause:
+    /// `build` enables an enabled-from-birth recorder after its flush thread
+    /// starts, so [`sync_sources_recording`](Self::sync_sources_recording)
+    /// leaves the sources, which start live, alone until this is set.
+    recording_state_chosen: AtomicBool,
     /// What the handle reads about the pipeline, fixed at build.
     #[cfg(feature = "pipeline")]
     pipeline: crate::worker::state::PipelineShared,
@@ -70,6 +76,7 @@ impl SharedState {
                 tl_buffers: Mutex::new(Vec::new()),
                 sources: Mutex::new(Vec::new()),
                 sources_recording: AtomicBool::new(true),
+                recording_state_chosen: AtomicBool::new(false),
                 #[cfg(feature = "pipeline")]
                 pipeline: crate::worker::state::PipelineShared::default(),
                 #[cfg(feature = "test-util")]
@@ -170,6 +177,7 @@ impl SharedState {
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             );
+            self.mark_recording_state_chosen();
         }
     }
 
@@ -181,11 +189,20 @@ impl SharedState {
             Ordering::Relaxed,
             Ordering::Relaxed,
         );
+        self.mark_recording_state_chosen();
     }
 
     #[cfg(feature = "pipeline")]
     pub(crate) fn disable_permanently(&self) {
         self.state.fetch_max(State::Failed as u8, Ordering::Relaxed);
+        self.mark_recording_state_chosen();
+    }
+
+    /// Release after the state write, so a
+    /// [`sync_sources_recording`](Self::sync_sources_recording) that sees the
+    /// flag also sees that write.
+    fn mark_recording_state_chosen(&self) {
+        self.recording_state_chosen.store(true, Ordering::Release);
     }
 
     /// Stop for good: recording off, [`enable`](Self::enable) and new attaches
@@ -357,7 +374,13 @@ impl SharedState {
         /// one broken source can't skip its siblings' turn or poison the flush
         /// thread.
         fn sync_sources_recording(&self) -> bool {
+            // Read before the state: once set, the state read below sees the
+            // transition that set it, never the constructor's `Disabled`.
+            let chosen = self.recording_state_chosen.load(Ordering::Acquire);
             let recording = self.is_enabled();
+            if !chosen {
+                return recording;
+            }
             // Unlocked fast path; rechecked under the lock below.
             if recording == self.sources_recording.load(Ordering::Relaxed) {
                 return recording;
@@ -792,6 +815,71 @@ mod tests {
                     live.load(Ordering::SeqCst),
                     recording,
                     "a source's sampling must follow recording once synced"
+                );
+            }
+        }
+
+        /// Counts recording-toggle hooks. `LiveFlagSource` only tracks the final
+        /// state, which hides a spurious disable->enable pair at startup.
+        struct ToggleCountSource {
+            disabled: Arc<crate::primitives::sync::atomic::AtomicUsize>,
+            enabled: Arc<crate::primitives::sync::atomic::AtomicUsize>,
+        }
+        impl Source for ToggleCountSource {
+            fn flush(&mut self, _ctx: &FlushContext<'_>) {}
+            fn on_recording_enabled(&mut self) {
+                self.enabled.fetch_add(1, Ordering::SeqCst);
+            }
+            fn on_recording_disabled(&mut self) {
+                self.disabled.fetch_add(1, Ordering::SeqCst);
+            }
+            fn name(&self) -> &'static str {
+                "toggle_count"
+            }
+        }
+
+        crate::shuttle_test! {
+            default;
+            // Startup, as `RecorderBuilder::build` sequences it for an
+            // enabled-from-birth recorder: sources are pushed, `Recorder::start`
+            // spawns the flush thread, and only then does `build` call `enable()`.
+            // `SharedState` starts Disabled while `sources_recording` starts
+            // `true`, so if the flush thread's first cycle syncs before `enable()`
+            // lands, sources get `on_recording_disabled` then
+            // `on_recording_enabled`: contradicting the hook contract
+            // ("not called when a recorder starts recording: only to resume a
+            // source that was paused"). Shuttle explores both orderings.
+            fn shuttle_startup_never_tells_sources_disabled() {
+                let shared = Arc::new(SharedState::new(0));
+                let disabled = Arc::new(crate::primitives::sync::atomic::AtomicUsize::new(0));
+                let enabled = Arc::new(crate::primitives::sync::atomic::AtomicUsize::new(0));
+                shared.push_source(Box::new(ToggleCountSource {
+                    disabled: disabled.clone(),
+                    enabled: enabled.clone(),
+                }));
+                let handle = handle_on(&shared);
+
+                // The flush thread's first cycles.
+                let flusher = {
+                    let shared = shared.clone();
+                    crate::primitives::thread::spawn(move || {
+                        for _ in 0..2 {
+                            shared.sync_sources_recording();
+                        }
+                    })
+                };
+                // `build()` enabling the recorder after `Recorder::start`.
+                handle.enable();
+                flusher.join().unwrap();
+
+                // The flush thread's next cycle settles the final state.
+                assert!(shared.sync_sources_recording());
+                assert_eq!(
+                    disabled.load(Ordering::SeqCst),
+                    0,
+                    "an enabled-from-birth recorder must never deliver \
+                     on_recording_disabled (enabled hook fired {} times)",
+                    enabled.load(Ordering::SeqCst),
                 );
             }
         }
