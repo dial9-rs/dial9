@@ -98,9 +98,11 @@ Storage is configured with [`S3SamplingStore::builder`], which reuses the upload
 Processes read a shared roster at startup and on a fixed schedule: once a minute while profiling, and once every five minutes otherwise. Processes fall into two classes:
 
 1. A subset of nodes are "reporting": Each minute, processes make a fresh sampling decision and report once at a randomly chosen instant. These reports estimate the mean number of live processes during that completed minute.
-2. A smaller subset of nodes are "profiling": These nodes have profiling enabled. The startup decision stays fixed; the sampler may later stop an enabled profiler.
+2. A smaller subset of nodes are "profiling": These nodes have profiling enabled. The startup decision stays fixed for the life of the process; the sampler may later stop an enabled profiler. A restarted process is a new run and draws again, so a restart can change whether a host profiles.
 
 When a pool has no roster yet, the first process to create one becomes its leader and profiles, whatever `if_failed` says. This keeps a freshly deployed fleet from starting with zero profilers. Its trace weight is unknown, and trimming thins it like any other profiler. Other processes that start before the first population estimate is published use `if_failed`.
+
+A population estimate stays usable for ten windows (about ten minutes) after the minute it counts ends. The leader publishes each minute shortly after it ends, so when every process in a pool stops, the newest estimate is already up to a minute and a half old, and a stop of about nine minutes can be enough for it to expire. The same happens when no estimate is published for that long, for example during a storage outage. While the roster object exists, the next processes to start then all use `if_failed`. None of them profiles unconditionally, because only the process that creates the roster does, and processes that are already running never start profiling later. With [`StartupFailure::disabled`], such a pool stays unprofiled until processes start after a fresh estimate is published. Fleets that are regularly stopped entirely, such as test or scheduled fleets, should prefer [`StartupFailure::assume_population`].
 
 One leader updates the roster using a bounded sample of the lowest random hashes from the completed minute. Reports remain immutable after a process exits, and old windows expire through the storage lifecycle policy.
 
