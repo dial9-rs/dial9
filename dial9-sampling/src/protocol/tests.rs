@@ -234,6 +234,15 @@ async fn startup_is_one_read_and_expired_source_uses_configured_fallback() {
         .shutdown(Duration::from_secs(1))
         .await;
     tokio::time::advance(Duration::from_secs(600)).await;
+    // The leader is still alive and renewing its lease, but has not published a
+    // fresh estimate.
+    publish(
+        store.as_ref(),
+        &config,
+        &roster,
+        WriteCondition::unconditional(),
+    )
+    .await;
     let prepared =
         prepare_using(config, store.clone(), Duration::from_secs(1), store.clone()).await;
     assert!(!prepared.enabled);
@@ -345,6 +354,193 @@ async fn a_creator_exiting_before_maintenance_runs_releases_its_lease() {
         released.released,
         "a successor need not wait for lease expiry"
     );
+}
+
+/// Publishes a roster from `previous` whose estimate is stale by the time every
+/// process has been stopped for ten minutes. With `released`, the last leader
+/// releases its lease at the end, so only the release makes it claimable.
+async fn stopped_pool(store: &MemoryStore, previous: &Config, released: bool) -> Roster {
+    let mut roster = Roster::initial(previous, &previous.invocation_id);
+    roster.population = Some(Population {
+        window: 8,
+        estimate: 20.0,
+        computed_ms: 560_000,
+    });
+    roster.released = released;
+    publish(store, previous, &roster, WriteCondition::absent()).await;
+    tokio::time::advance(Duration::from_secs(600)).await;
+    if released {
+        publish(store, previous, &roster, WriteCondition::unconditional()).await;
+    }
+    roster
+}
+
+#[rstest::rstest]
+#[case::released_lease(true, false)]
+#[case::lapsed_lease(false, false)]
+#[case::live_leader(false, true)]
+#[tokio::test(start_paused = true)]
+async fn after_a_full_stop_the_process_taking_over_the_lease_profiles(
+    #[case] released: bool,
+    #[case] leader_alive: bool,
+) {
+    let store = store_at(600_000);
+    let previous = config_for(15, "previous");
+    let roster = stopped_pool(&store, &previous, released).await;
+    if leader_alive {
+        // The leader renews its lease without publishing a fresh estimate.
+        publish(
+            store.as_ref(),
+            &previous,
+            &roster,
+            WriteCondition::unconditional(),
+        )
+        .await;
+    }
+    let mut restarted = config_for(15, "restarted");
+    restarted.if_failed = super::super::StartupFailure::disabled();
+    let before = store.operation_count();
+    let prepared = prepare_using(
+        restarted.clone(),
+        store.clone(),
+        Duration::from_secs(1),
+        store.clone(),
+    )
+    .await;
+    let operations = store.operation_count() - before;
+    let stored = stored_roster(&store, &restarted).await;
+    if leader_alive {
+        assert!(
+            !prepared.enabled,
+            "a live leader keeps the configured fallback"
+        );
+        assert_eq!(prepared.reason, DecisionReason::UnsettledRoster);
+        assert_eq!(operations, 1, "one GET");
+        assert_eq!(stored.holder, previous.invocation_id);
+        prepared
+            .into_session()
+            .unwrap()
+            .shutdown(Duration::from_secs(1))
+            .await;
+        return;
+    }
+    assert!(
+        prepared.enabled,
+        "a disabled fallback cannot leave a stopped pool unprofiled"
+    );
+    assert_eq!(prepared.reason, DecisionReason::ClaimedRoster);
+    assert_eq!(operations, 2, "one GET and one conditional PUT");
+    let session = prepared.into_session().unwrap();
+    assert_eq!(metadata_weight(&session.weights().unwrap()), "null");
+    assert_eq!(stored.holder, restarted.invocation_id);
+    assert!(!stored.released);
+    assert_eq!(stored.epoch, roster.epoch + 1);
+
+    let mut joiner = config_for(15, "joiner");
+    joiner.if_failed = super::super::StartupFailure::disabled();
+    let joined = prepare_using(joiner, store.clone(), Duration::from_secs(1), store.clone()).await;
+    assert!(!joined.enabled, "only the claimant bypasses the fallback");
+    assert_eq!(joined.reason, DecisionReason::UnsettledRoster);
+
+    // The claimant's maintenance starts as leader without waiting for an election.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let led = stored_roster(&store, &restarted).await;
+    assert_eq!(led.holder, restarted.invocation_id);
+    assert!(led.epoch > stored.epoch, "the claimant ran a leader pass");
+    joined
+        .into_session()
+        .unwrap()
+        .shutdown(Duration::from_secs(1))
+        .await;
+    session.shutdown(Duration::from_secs(1)).await;
+}
+
+/// Holds the responses to the first `held` GETs until all of them have been
+/// read, so every starting process sees the same roster version and sends its
+/// conditional PUT against it.
+struct SimultaneousReads {
+    inner: Arc<MemoryStore>,
+    held: usize,
+    reads: AtomicUsize,
+    barrier: tokio::sync::Barrier,
+}
+impl SamplingStore for SimultaneousReads {
+    fn get(&self, key: String) -> StoreFuture<'_, Option<StoredObject>> {
+        Box::pin(async move {
+            let read = self.inner.get(key).await;
+            if self.reads.fetch_add(1, Ordering::SeqCst) < self.held {
+                self.barrier.wait().await;
+            }
+            read
+        })
+    }
+    fn put(&self, request: PutRequest) -> StoreFuture<'_, PutOutcome> {
+        self.inner.put(request)
+    }
+    fn list_sorted_page(&self, request: ListRequest) -> StoreFuture<'_, ListPage> {
+        self.inner.list_sorted_page(request)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn processes_starting_together_after_a_full_stop_admit_one_claimant() {
+    const STARTING: usize = 4;
+    let inner = store_at(600_000);
+    stopped_pool(&inner, &config_for(15, "previous"), true).await;
+    let store = Arc::new(SimultaneousReads {
+        inner: inner.clone(),
+        held: STARTING,
+        reads: AtomicUsize::new(0),
+        barrier: tokio::sync::Barrier::new(STARTING),
+    });
+    let configs: Vec<Config> = (0..STARTING)
+        .map(|i| {
+            let mut config = config_for(15, &format!("restarted-{i}"));
+            config.if_failed = super::super::StartupFailure::disabled();
+            config
+        })
+        .collect();
+    let starts: Vec<_> = configs
+        .iter()
+        .map(|config| {
+            tokio::spawn(prepare_using(
+                config.clone(),
+                store.clone(),
+                Duration::from_secs(1),
+                inner.clone(),
+            ))
+        })
+        .collect();
+    let mut prepared = Vec::new();
+    for start in starts {
+        prepared.push(start.await.unwrap());
+    }
+    let claimants: Vec<usize> = prepared
+        .iter()
+        .enumerate()
+        .filter(|(_, prepared)| prepared.enabled)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(claimants.len(), 1, "exactly one process wins the lapse");
+    for (i, prepared) in prepared.iter().enumerate() {
+        let expected = if claimants.contains(&i) {
+            DecisionReason::ClaimedRoster
+        } else {
+            DecisionReason::UnsettledRoster
+        };
+        assert_eq!(prepared.reason, expected);
+    }
+    assert_eq!(
+        stored_roster(&inner, &configs[0]).await.holder,
+        configs[claimants[0]].invocation_id
+    );
+    for prepared in prepared {
+        prepared
+            .into_session()
+            .unwrap()
+            .shutdown(Duration::from_secs(1))
+            .await;
+    }
 }
 
 #[tokio::test(start_paused = true)]
