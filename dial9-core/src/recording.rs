@@ -301,7 +301,8 @@ mod tests {
     use crate::recorder::recorder;
     use crate::source::{FlushContext, Source};
     use crate::test_support::{decode_segment_metadata, sealed_segment};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use dial9_trace_format::decoder::{DecodedFrameRef, Decoder};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     // ── Test fixtures ────────────────────────────────────────────────
@@ -944,44 +945,57 @@ mod tests {
         );
     }
 
-    /// Sampling stops up to one flush cycle after `disable()`, and samples
-    /// generated in that window stay buffered in the source and are written
-    /// after the next `enable()` with their original timestamps. This retention
-    /// is the documented behavior (see `Dial9Handle::disable`); the test pins it.
+    /// Sampling stops up to one flush cycle after `disable()`, and a sample a
+    /// source takes in that window stays buffered in it and reaches the trace
+    /// after the next `enable()` with its original timestamp. This retention
+    /// is the documented behavior (see `Dial9Handle::disable`); the test pins
+    /// it by reading the sample back from the sealed trace.
     #[test]
     fn samples_buffered_after_disable_are_written_after_reenable() {
+        #[derive(Debug, dial9_trace_format::TraceEvent)]
+        struct TailSample {
+            #[traceevent(timestamp)]
+            timestamp_ns: u64,
+        }
+
         struct PendingSource {
-            /// A sample generated after `disable()` returned, buffered in
-            /// the source (set from the toggle hook, which runs after
-            /// `disable()` returns, to keep the test deterministic).
-            pending: Arc<AtomicBool>,
+            /// Timestamp of a sample taken after `disable()` returned and
+            /// buffered in the source, or 0 for none. Set from the toggle
+            /// hook, which runs after `disable()` returns, to keep the test
+            /// deterministic.
+            pending_ts: Arc<AtomicU64>,
             emitted: Arc<AtomicBool>,
             flushes: Arc<AtomicUsize>,
             disabled: Arc<AtomicUsize>,
         }
         impl Source for PendingSource {
-            fn flush(&mut self, _ctx: &FlushContext<'_>) {
+            fn flush(&mut self, ctx: &FlushContext<'_>) {
                 self.flushes.fetch_add(1, Ordering::Relaxed);
-                if self.pending.swap(false, Ordering::Relaxed) {
+                let ts = self.pending_ts.swap(0, Ordering::Relaxed);
+                if ts != 0 {
+                    ctx.record_event(&TailSample { timestamp_ns: ts });
                     self.emitted.store(true, Ordering::Relaxed);
                 }
             }
             fn on_recording_disabled(&mut self) {
                 self.disabled.fetch_add(1, Ordering::Relaxed);
-                self.pending.store(true, Ordering::Relaxed);
+                self.pending_ts
+                    .store(crate::clock::clock_monotonic_ns(), Ordering::Relaxed);
             }
             fn name(&self) -> &'static str {
                 "pending"
             }
         }
 
-        let pending = Arc::new(AtomicBool::new(false));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let writer = DiskBuffer::single_file(dir.path().join("trace.bin")).expect("writer");
+        let pending_ts = Arc::new(AtomicU64::new(0));
         let emitted = Arc::new(AtomicBool::new(false));
         let flushes = Arc::new(AtomicUsize::new(0));
         let disabled = Arc::new(AtomicUsize::new(0));
-        let recorder = recorder(MemoryBuffer::new(1 << 20).expect("writer"))
+        let recorder = recorder(writer)
             .source(PendingSource {
-                pending: pending.clone(),
+                pending_ts: pending_ts.clone(),
                 emitted: emitted.clone(),
                 flushes: flushes.clone(),
                 disabled: disabled.clone(),
@@ -997,19 +1011,32 @@ mod tests {
             || disabled.load(Ordering::Relaxed) == 1,
             Duration::from_secs(5),
         );
-        assert!(pending.load(Ordering::Relaxed));
+        let tail_ts = pending_ts.load(Ordering::Relaxed);
+        assert_ne!(tail_ts, 0);
 
-        let flushes_before_enable = flushes.load(Ordering::Relaxed);
         recorder.enable();
-        wait_until(
-            || flushes.load(Ordering::Relaxed) > flushes_before_enable,
-            Duration::from_secs(5),
-        );
+        wait_until(|| emitted.load(Ordering::Relaxed), Duration::from_secs(5));
+        recorder.graceful_shutdown(Duration::ZERO);
 
-        assert!(
-            emitted.load(Ordering::Relaxed),
-            "a sample buffered after disable() returned must be written after \
-             re-enable, as Dial9Handle::disable documents"
+        let bytes = std::fs::read(sealed_segment(dir.path())).expect("read segment");
+        let mut dec = Decoder::new(&bytes).expect("a trace");
+        let mut tail_timestamps = Vec::new();
+        while let Some(frame) = dec.next_frame_ref().expect("decode frame") {
+            if let DecodedFrameRef::Event {
+                type_id,
+                timestamp_ns,
+                ..
+            } = frame
+                && dec.registry().get(type_id).map(|s| s.name()) == Some("TailSample")
+            {
+                tail_timestamps.push(timestamp_ns);
+            }
+        }
+        assert_eq!(
+            tail_timestamps,
+            vec![tail_ts],
+            "a sample buffered after disable() returned must reach the trace after \
+             re-enable, with its original timestamp, as Dial9Handle::disable documents"
         );
     }
 }
