@@ -138,6 +138,8 @@ pub struct CudaGpuSource {
     config: CudaGpuConfig,
     device: DeviceIdentity,
     last_sample: Option<Instant>,
+    /// Set by the recording hooks; while set, `flush` takes no sample.
+    paused: bool,
 }
 
 impl CudaGpuSource {
@@ -165,12 +167,18 @@ impl CudaGpuSource {
             config,
             device,
             last_sample: None,
+            paused: false,
         })
     }
 }
 
 impl Source for CudaGpuSource {
     fn flush(&mut self, ctx: &FlushContext<'_>) {
+        // Samples when flushed, so takes nothing while paused: the shutdown
+        // cycle flushes a paused recorder's sources too.
+        if self.paused {
+            return;
+        }
         let now = Instant::now();
         if let Some(last_sample) = self.last_sample
             && now.duration_since(last_sample) < self.config.sample_interval
@@ -221,6 +229,14 @@ impl Source for CudaGpuSource {
 
     fn name(&self) -> &'static str {
         "cuda_gpu"
+    }
+
+    fn on_recording_disabled(&mut self) {
+        self.paused = true;
+    }
+
+    fn on_recording_enabled(&mut self) {
+        self.paused = false;
     }
 }
 

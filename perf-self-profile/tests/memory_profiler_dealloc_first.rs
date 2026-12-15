@@ -45,7 +45,7 @@ unsafe impl GlobalAlloc for WorkerAllocator {
 #[test]
 fn first_dealloc_suppresses_collector_allocations_and_preserves_sampling() {
     let rec = recorder(MemoryBuffer::new(1 << 20).expect("memory buffer"))
-        .paused()
+        .manual_flush()
         .build();
     let old_allocation = vec![0u8; 512];
     let _guard = MemoryProfiler::from_config(
