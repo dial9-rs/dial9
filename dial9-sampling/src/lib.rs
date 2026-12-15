@@ -188,10 +188,22 @@ impl Sampling {
         reason: &protocol::DecisionReason,
         maintenance: Option<&protocol::SamplingSession>,
     ) -> SamplingStatus {
-        tracing::info!(enabled, ?reason, "sampling startup decision");
         let probability = maintenance.map_or_else(
             || self.failure_cutoff() as f64 / (1u128 << 64) as f64,
             protocol::SamplingSession::startup_probability,
+        );
+        // Configuration rejected before any draw admits nothing.
+        let logged_probability = match reason {
+            protocol::DecisionReason::InvalidConfiguration { .. } => 0.0,
+            _ => probability,
+        };
+        tracing::info!(
+            enabled,
+            ?reason,
+            probability = logged_probability,
+            num_target_profilers = self.num_target_profilers,
+            pool = %self.pool_path(),
+            "sampling startup decision"
         );
         let initial_expansion_weight = enabled.then(|| 1.0 / probability);
         SamplingStatus {
@@ -227,6 +239,10 @@ impl<F> std::fmt::Debug for SamplingStartup<F> {
 
 impl<F> SamplingStartup<F> {
     /// Starts the application with the provided `SamplingStatus` decision available
+    ///
+    /// The decision is logged once at `info` as `sampling startup decision`, with
+    /// `enabled`, `reason`, the admission `probability`, `num_target_profilers`
+    /// and the `pool` (the sorted, escaped dimensions).
     ///
     /// # Panics
     ///
