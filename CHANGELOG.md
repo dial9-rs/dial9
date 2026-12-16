@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.11](https://github.com/dial9-rs/dial9/compare/dial9-v0.5.10...dial9-v0.5.11) - 2026-12-16
+
+### Added
+
+- stop profiling while recording is disabled ([#1183](https://github.com/dial9-rs/dial9/pull/1183))
+
+### Fixed
+
+- *(sampling)* profile the first process to restart a stopped pool ([#1221](https://github.com/dial9-rs/dial9/pull/1221))
+- *(core)* don't wait for blocking work after the drain timeout ([#1204](https://github.com/dial9-rs/dial9/pull/1204))
+- *(core)* keep another recorder's thread-local handle when a Recorder drops ([#1212](https://github.com/dial9-rs/dial9/pull/1212))
+- fix(perf-self-profile): avoid forcing wakeup=1 in sched ([#1210](https://github.com/dial9-rs/dial9/pull/1210)) ([#1211](https://github.com/dial9-rs/dial9/pull/1211))
+
+### Other
+
+- fix dial9-sampling README links and hidden doctest lines ([#1189](https://github.com/dial9-rs/dial9/pull/1189))
+- *(core)* cover a failed drain seal leaving the writer finished ([#1213](https://github.com/dial9-rs/dial9/pull/1213))
+- *(perf-self-profile)* skip the liveset map for frees that were never sampled ([#1202](https://github.com/dial9-rs/dial9/pull/1202))
+- *(perf-self-profile)* serialize unit tests sharing the ctimer engine ([#1191](https://github.com/dial9-rs/dial9/pull/1191))
+- *(trace-format)* decode scalar fields without register spills ([#1206](https://github.com/dial9-rs/dial9/pull/1206))
+- *(viewer)* list /api/browse prefixes in parallel and build only on-screen host labels ([#1200](https://github.com/dial9-rs/dial9/pull/1200))
+- *(tokio-telemetry)* count only the burning thread's samples in clock alignment ([#1187](https://github.com/dial9-rs/dial9/pull/1187))
+
 ## [0.5.10](https://github.com/dial9-rs/dial9/compare/dial9-v0.5.9...dial9-v0.5.10) - 2026-12-08
 
 ### Added
