@@ -2384,12 +2384,12 @@ describe("computePollWakes", () => {
       { start: 30, end: 40 },
     ];
     const wakes = [{ timestamp: 10, wakerTaskId: 7 }];
-    const eff = (out: ReturnType<typeof computePollWakes>) => out.map((m) => (m ? m.effectiveWake : null));
+    const eff = (out: ({ effectiveWake: number } | null)[]) => out.map((m) => (m ? m.effectiveWake : null));
     expect(eff(computePollWakes(polls, wakes))).toEqual([null, null, 20]);
     const ws = { 0: { polls: polls.map((p) => ({ taskId: 1, ...p })) } };
     const sd = computeSchedulingDelays(ws, [0], { 1: wakes });
     // Same answer as the list: 30 - 20.
-    expect(sd.map((d) => [d.pollTime, d.delay])).toEqual([[30, 10]]);
+    expect(sd.map((d: { pollTime: number; delay: number }) => [d.pollTime, d.delay])).toEqual([[30, 10]]);
 
     // Zero-width poll chain all touching t=10: the last of them contains it.
     const chain = [
