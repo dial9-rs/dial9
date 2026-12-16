@@ -6,13 +6,17 @@
 //! recorder and a plain Tokio runtime; a writer-setup failure is logged at
 //! `error!` and downgraded the same way. Only a failure to build the Tokio
 //! runtime itself surfaces as `Err`.
+//!
+//! [`recorder_from_env_builder`] is the same flow with code-supplied inputs: the
+//! trace writer, where the variables are read from, and the Tokio runtime setup.
 
+use std::env::VarError;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use dial9_core::buffer::{Disk, DiskBuffer, SegmentWriter};
+use dial9_core::buffer::{BufferMode, Disk, DiskBuffer, SegmentWriter};
 use dial9_core::recording::Recorder;
 use dial9_tokio_telemetry::telemetry::{
     AttachedRuntime, Dial9HandleTokioExt, TaskDumpConfig, TokioAttachOptions,
@@ -89,6 +93,31 @@ impl<S: EnvSource + ?Sized> EnvSource for &S {
     fn get(&self, name: &str) -> Result<String, std::env::VarError> {
         (*self).get(name)
     }
+}
+
+type Lookup = dyn Fn(&str) -> Result<String, VarError>;
+
+/// A caller-supplied variable lookup (see [`RecorderFromEnvBuilder::env`]).
+struct LookupEnv(Box<Lookup>);
+
+impl EnvSource for LookupEnv {
+    fn get(&self, name: &str) -> Result<String, VarError> {
+        (self.0)(name)
+    }
+}
+
+/// Builds the enabled recorder, or `None` when the writer cannot be created.
+type BuildEnvRecorder = dyn FnOnce(EnvRecorderSettings<'_>) -> Option<Recorder>;
+
+/// A caller-supplied trace writer, with its buffer mode erased.
+struct EnvWriter(Box<BuildEnvRecorder>);
+
+type ConfigureRuntime = Box<dyn FnOnce(&mut tokio::runtime::Builder)>;
+
+/// Recorder inputs supplied in code through [`RecorderFromEnvBuilder`].
+#[derive(Default)]
+struct CodeInputs {
+    writer: Option<EnvWriter>,
 }
 
 #[derive(Debug)]
@@ -215,6 +244,28 @@ struct RuntimeEnvConfig {
     socket_accept_queues_enabled: Option<bool>,
     #[cfg_attr(not(feature = "linux-socket"), allow(dead_code))]
     socket_accept_queues_sample_interval: Option<Duration>,
+}
+
+/// Everything besides the writer that goes into the enabled recorder.
+struct EnvRecorderSettings<'a> {
+    runtime: &'a RuntimeEnvConfig,
+    s3: Option<ResolvedS3Config>,
+    #[cfg(feature = "memory-profiling")]
+    memory_profiling: Option<dial9_perf_self_profile::memory_profiling::MemoryProfilingConfig>,
+}
+
+/// Variables that only configure the default disk writer, with whether each was set.
+fn disk_writer_vars(parsed: &ParsedEnvConfig) -> [(&'static str, bool); 5] {
+    [
+        (ENV_DIAL9_TRACE_DIR, parsed.trace_dir.is_some()),
+        (ENV_DIAL9_ROTATION_SECS, parsed.rotation_period.is_some()),
+        (ENV_DIAL9_MAX_DISK_USAGE_MB, parsed.max_total_size.is_some()),
+        (ENV_DIAL9_MAX_FILE_SIZE_MB, parsed.max_file_size.is_some()),
+        (
+            ENV_DIAL9_GC_DEAD_NAMESPACES,
+            parsed.gc_dead_namespaces.is_some(),
+        ),
+    ]
 }
 
 fn parse_env_config(env: &impl EnvSource) -> ParsedEnvConfig {
@@ -580,11 +631,120 @@ pub fn recorder_from_env_with(
     recorder_from_env_source(&ProcessEnv, configure)
 }
 
+/// Build a recorder and its instrumented Tokio runtime from `DIAL9_*`
+/// variables, with the inputs [`recorder_from_env`] fixes supplied in code.
+///
+/// Every setter is optional, and `recorder_from_env_builder().build()` is
+/// [`recorder_from_env`]:
+///
+/// - [`writer`](RecorderFromEnvBuilder::writer): record into this writer
+///   instead of the `DIAL9_TRACE_DIR` disk writer.
+/// - [`env`](RecorderFromEnvBuilder::env): read each `DIAL9_*` variable through
+///   this lookup instead of the process environment.
+/// - [`configure_runtime`](RecorderFromEnvBuilder::configure_runtime): adjust
+///   the Tokio runtime builder, as [`recorder_from_env_with`] does.
+///
+/// ```no_run
+/// use dial9::MemoryBuffer;
+///
+/// # fn main() -> std::io::Result<()> {
+/// let (recorder, runtime) = dial9::recorder_from_env_builder()
+///     // Keep segments in memory rather than in DIAL9_TRACE_DIR.
+///     .writer(|| MemoryBuffer::builder().max_total_size(96 * 1024 * 1024).build())
+///     // Read MYAPP_DIAL9_ENABLED, MYAPP_DIAL9_S3_BUCKET, ...
+///     .env(|name| std::env::var(format!("MYAPP_{name}")))
+///     .configure_runtime(|t| {
+///         t.worker_threads(4);
+///     })
+///     .build()?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Errors
+///
+/// Only if the Tokio runtime cannot be built, as for [`recorder_from_env`].
+#[bon::builder(
+    start_fn(name = recorder_from_env_builder, vis = "pub"),
+    builder_type(name = RecorderFromEnvBuilder, vis = "pub"),
+    state_mod(name = recorder_from_env_builder_state, vis = "pub"),
+    finish_fn(name = build, vis = "pub")
+)]
+fn recorder_from_env_options(
+    /// Record into this writer instead of the `DIAL9_TRACE_DIR` disk writer.
+    #[builder(setters(vis = "", name = writer_internal))]
+    writer: Option<EnvWriter>,
+    /// Read each `DIAL9_*` variable through this lookup instead of
+    /// [`std::env::var`]. It receives the standard name (for example
+    /// `DIAL9_ENABLED`); return [`VarError::NotPresent`] to leave a variable
+    /// unset.
+    #[builder(setters(vis = "pub", option_fn(vis = "")), with = |env: impl Fn(&str) -> Result<String, VarError> + 'static| LookupEnv(Box::new(env)))]
+    env: Option<LookupEnv>,
+    /// Adjust the Tokio runtime builder, pre-seeded with `enable_all()`, to set
+    /// worker counts, thread names, and flavor.
+    #[builder(setters(vis = "pub", option_fn(vis = "")), with = |configure: impl FnOnce(&mut tokio::runtime::Builder) + 'static| Box::new(configure) as ConfigureRuntime)]
+    configure_runtime: Option<ConfigureRuntime>,
+) -> io::Result<AttachedRuntime> {
+    let configure = configure_runtime.unwrap_or_else(|| Box::new(|_| {}));
+    let inputs = CodeInputs { writer };
+    match env {
+        Some(env) => recorder_from_env_parts(&env, inputs, configure),
+        None => recorder_from_env_parts(&ProcessEnv, inputs, configure),
+    }
+}
+
+impl<S: recorder_from_env_builder_state::State> RecorderFromEnvBuilder<S> {
+    /// Record into the writer `writer` returns instead of the `DIAL9_TRACE_DIR`
+    /// disk writer, for example a [`MemoryBuffer`](crate::MemoryBuffer).
+    ///
+    /// Called once, and only when `DIAL9_ENABLED` is on. An `Err` is logged at
+    /// `error!` and runs a plain Tokio runtime, as a disk writer failure does.
+    /// The variables that only configure the disk writer (`DIAL9_TRACE_DIR`,
+    /// `DIAL9_ROTATION_SECS`, `DIAL9_MAX_DISK_USAGE_MB`,
+    /// `DIAL9_MAX_FILE_SIZE_MB`, `DIAL9_GC_DEAD_NAMESPACES`) are ignored, with a
+    /// warning when set; configure those on the writer itself.
+    pub fn writer<M: BufferMode>(
+        self,
+        writer: impl FnOnce() -> io::Result<SegmentWriter<M>> + 'static,
+    ) -> RecorderFromEnvBuilder<recorder_from_env_builder_state::SetWriter<S>>
+    where
+        S::Writer: recorder_from_env_builder_state::IsUnset,
+    {
+        self.writer_internal(EnvWriter(Box::new(move |settings| match writer() {
+            Ok(writer) => Some(build_env_recorder(writer, settings)),
+            Err(e) => {
+                error(format_args!(
+                    "dial9: telemetry writer setup failed; falling back to plain tokio runtime: {e}"
+                ));
+                None
+            }
+        })))
+    }
+}
+
 fn recorder_from_env_source(
     env: &impl EnvSource,
     configure: impl FnOnce(&mut tokio::runtime::Builder),
 ) -> io::Result<AttachedRuntime> {
-    let (recorder, runtime_config) = env_recorder(resolve_env_config(parse_env_config(env)));
+    recorder_from_env_parts(env, CodeInputs::default(), configure)
+}
+
+fn recorder_from_env_parts(
+    env: &impl EnvSource,
+    inputs: CodeInputs,
+    configure: impl FnOnce(&mut tokio::runtime::Builder),
+) -> io::Result<AttachedRuntime> {
+    let parsed = parse_env_config(env);
+    if inputs.writer.is_some() {
+        for (name, set) in disk_writer_vars(&parsed) {
+            if set {
+                warn(format_args!(
+                    "dial9: {name} is ignored because the trace writer is supplied in code"
+                ));
+            }
+        }
+    }
+    let (recorder, runtime_config) = env_recorder(resolve_env_config(parsed), inputs);
     let recorder = recorder.unwrap_or_else(dial9_core::recorder::recorder_disabled);
 
     let mut builder = tokio::runtime::Builder::new_multi_thread();
@@ -599,8 +759,12 @@ fn recorder_from_env_source(
 
 /// Build the enabled recorder from resolved env config, plus the runtime knobs for the Tokio
 /// attach. Returns `None` for the recorder when telemetry is off or the writer
-/// cannot be created, so the caller runs a plain runtime.
-fn env_recorder(resolved: ResolvedEnvConfig) -> (Option<Recorder>, RuntimeEnvConfig) {
+/// cannot be created, so the caller runs a plain runtime. A code-supplied
+/// writer replaces the env-configured disk writer.
+fn env_recorder(
+    resolved: ResolvedEnvConfig,
+    inputs: CodeInputs,
+) -> (Option<Recorder>, RuntimeEnvConfig) {
     let ResolvedEnvConfig {
         enabled,
         trace_dir,
@@ -654,41 +818,59 @@ fn env_recorder(resolved: ResolvedEnvConfig) -> (Option<Recorder>, RuntimeEnvCon
         return (None, runtime_config);
     }
 
-    // Build the disk writer; on failure downgrade to no recorder so a bad trace
-    // config runs a plain runtime instead of aborting startup.
-    let writer = match build_env_disk_writer(
-        &trace_dir,
-        gc_dead_namespaces,
-        max_file_size,
-        max_total_size,
-        rotation_period,
-    ) {
-        Ok(writer) => writer,
-        Err(e) => {
-            error(format_args!(
-                "dial9: telemetry writer setup failed; falling back to plain tokio runtime: {e}"
-            ));
-            return (None, runtime_config);
-        }
+    let settings = EnvRecorderSettings {
+        runtime: &runtime_config,
+        s3,
+        #[cfg(feature = "memory-profiling")]
+        memory_profiling: memory_profiling_config,
     };
 
+    let recorder = match inputs.writer {
+        Some(EnvWriter(build)) => build(settings),
+        // Build the disk writer; on failure downgrade to no recorder so a bad trace
+        // config runs a plain runtime instead of aborting startup.
+        None => match build_env_disk_writer(
+            &trace_dir,
+            gc_dead_namespaces,
+            max_file_size,
+            max_total_size,
+            rotation_period,
+        ) {
+            Ok(writer) => Some(build_env_recorder(writer, settings)),
+            Err(e) => {
+                error(format_args!(
+                    "dial9: telemetry writer setup failed; falling back to plain tokio runtime: {e}"
+                ));
+                None
+            }
+        },
+    };
+    (recorder, runtime_config)
+}
+
+/// Build the enabled recorder on `writer` with the sources, memory profiling,
+/// and S3 upload selected by env config.
+fn build_env_recorder<M: BufferMode>(
+    writer: SegmentWriter<M>,
+    settings: EnvRecorderSettings<'_>,
+) -> Recorder {
     #[allow(unused_mut)]
-    let mut core = apply_core_sources(dial9_core::recorder::recorder(writer), &runtime_config);
+    let mut core = apply_core_sources(dial9_core::recorder::recorder(writer), settings.runtime);
 
     #[cfg(feature = "memory-profiling")]
-    if let Some(config) = memory_profiling_config {
+    if let Some(config) = settings.memory_profiling {
         core = core.with_memory_profiling(config);
     }
 
     // With S3 configured, sealed segments upload instead of being written back.
     #[cfg(feature = "worker-s3")]
-    let core = match s3 {
+    let core = match settings.s3 {
         Some(s3) => core.with_s3_uploader(build_s3_config(s3)),
         None => core,
     };
     #[cfg(not(feature = "worker-s3"))]
     let core = {
-        if s3.is_some() {
+        if settings.s3.is_some() {
             warn(format_args!(
                 "dial9: S3 upload requested but `worker-s3` feature is not enabled; ignoring"
             ));
@@ -696,7 +878,7 @@ fn env_recorder(resolved: ResolvedEnvConfig) -> (Option<Recorder>, RuntimeEnvCon
         core
     };
 
-    (Some(core.build()), runtime_config)
+    core.build()
 }
 
 /// The Tokio attach options derived from env: runtime name, task tracking,
@@ -763,10 +945,10 @@ fn sched_event_config(config: &RuntimeEnvConfig) -> dial9_perf_self_profile::Sch
 
 /// Register the flush-thread `Source`s (cpu / sched / rusage / socket) selected
 /// by env config onto the core recorder builder.
-fn apply_core_sources(
-    #[allow(unused_mut)] mut core: dial9_core::recorder::RecorderBuilder<Disk>,
+fn apply_core_sources<M: BufferMode>(
+    #[allow(unused_mut)] mut core: dial9_core::recorder::RecorderBuilder<M>,
     config: &RuntimeEnvConfig,
-) -> dial9_core::recorder::RecorderBuilder<Disk> {
+) -> dial9_core::recorder::RecorderBuilder<M> {
     #[cfg(feature = "cpu-profiling")]
     {
         if config.cpu_profile_enabled {
@@ -1332,7 +1514,10 @@ mod tests {
             vec!["runtime.api-runtime".to_string()],
             "exactly one runtime, named from env, should surface in segment metadata"
         );
-        let (_recorder, runtime_config) = env_recorder(resolve_env_config(parse_env_config(&env)));
+        let (_recorder, runtime_config) = env_recorder(
+            resolve_env_config(parse_env_config(&env)),
+            CodeInputs::default(),
+        );
         assert_eq!(
             env_task_dump_config(&runtime_config).map(|c| c.idle_threshold()),
             Some(Duration::from_millis(25)),
@@ -1418,6 +1603,152 @@ mod tests {
         );
     }
 
+    /// A `RecorderFromEnvBuilder::env` lookup over fixed values.
+    fn lookup(vars: &[(&str, &str)]) -> impl Fn(&str) -> Result<String, VarError> + 'static {
+        let vars: HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |name| vars.get(name).cloned().ok_or(VarError::NotPresent)
+    }
+
+    fn memory_writer() -> io::Result<crate::MemoryBuffer> {
+        crate::MemoryBuffer::new(1024 * 1024)
+    }
+
+    #[test]
+    fn builder_records_into_supplied_writer_instead_of_trace_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let trace_dir = dir.path().to_str().expect("utf8 tempdir").to_string();
+
+        let (rec, rt) = recorder_from_env_builder()
+            .env(lookup(&[
+                (ENV_DIAL9_ENABLED, "true"),
+                (ENV_DIAL9_TRACE_DIR, &trace_dir),
+            ]))
+            .writer(memory_writer)
+            .build()
+            .expect("build runtime from env");
+        rt.block_on(async { tokio::spawn(async {}).await.expect("spawned task") });
+
+        assert!(
+            rec.handle().is_enabled(),
+            "the supplied writer should record"
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path()).expect("trace dir").count(),
+            0,
+            "nothing should be written to DIAL9_TRACE_DIR when a writer is supplied"
+        );
+    }
+
+    #[test]
+    fn builder_does_not_build_writer_when_disabled() {
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_called = called.clone();
+
+        let (rec, rt) = recorder_from_env_builder()
+            .env(lookup(&[]))
+            .writer(move || {
+                writer_called.store(true, std::sync::atomic::Ordering::SeqCst);
+                memory_writer()
+            })
+            .build()
+            .expect("build runtime from env");
+
+        assert!(!rec.handle().is_enabled());
+        assert!(
+            !called.load(std::sync::atomic::Ordering::SeqCst),
+            "the writer should only be built when DIAL9_ENABLED is on"
+        );
+        assert_eq!(rt.block_on(async { 7u32 }), 7);
+    }
+
+    #[test]
+    fn builder_downgrades_to_disabled_when_supplied_writer_fails() {
+        let (rec, rt) = recorder_from_env_builder()
+            .env(lookup(&[(ENV_DIAL9_ENABLED, "true")]))
+            .writer(|| Err::<crate::MemoryBuffer, _>(io::Error::other("no writer")))
+            .build()
+            .expect("a writer failure should not fail the runtime build");
+
+        assert!(!rec.handle().is_enabled());
+        assert_eq!(rt.block_on(async { 42u32 }), 42);
+    }
+
+    #[rstest::rstest]
+    #[case::enabled(&[("MYAPP_DIAL9_ENABLED", "yes")], true)]
+    #[case::disabled(&[("MYAPP_DIAL9_ENABLED", "off")], false)]
+    #[case::standard_name_is_not_read(&[(ENV_DIAL9_ENABLED, "true")], false)]
+    #[case::unset(&[], false)]
+    fn builder_reads_variables_through_the_lookup(
+        #[case] vars: &[(&str, &str)],
+        #[case] want_enabled: bool,
+    ) {
+        let vars = lookup(vars);
+        let (rec, _rt) = recorder_from_env_builder()
+            .env(move |name| vars(&format!("MYAPP_{name}")))
+            .writer(memory_writer)
+            .build()
+            .expect("build runtime from env");
+
+        assert_eq!(rec.handle().is_enabled(), want_enabled);
+    }
+
+    #[test]
+    fn builder_configures_the_runtime() {
+        let (_rec, rt) = recorder_from_env_builder()
+            .env(lookup(&[]))
+            .configure_runtime(|t| {
+                t.worker_threads(3);
+            })
+            .build()
+            .expect("build runtime from env");
+
+        assert_eq!(rt.metrics().num_workers(), 3);
+    }
+
+    #[cfg(all(unix, feature = "process-resource"))]
+    #[test]
+    fn builder_registers_env_sources_on_supplied_writer() {
+        let (rec, _rt) = recorder_from_env_builder()
+            .env(lookup(&[(ENV_DIAL9_ENABLED, "true")]))
+            .writer(memory_writer)
+            .build()
+            .expect("build runtime from env");
+
+        assert!(
+            source_names(&rec)
+                .iter()
+                .any(|name| name == "process_resource_usage"),
+            "env-selected sources should be registered on a supplied writer"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::trace_dir(ENV_DIAL9_TRACE_DIR, "/var/tmp/dial9")]
+    #[case::rotation(ENV_DIAL9_ROTATION_SECS, "30")]
+    #[case::max_disk_usage(ENV_DIAL9_MAX_DISK_USAGE_MB, "64")]
+    #[case::max_file_size(ENV_DIAL9_MAX_FILE_SIZE_MB, "8")]
+    #[case::gc_dead_namespaces(ENV_DIAL9_GC_DEAD_NAMESPACES, "false")]
+    fn disk_writer_vars_reports_only_the_set_variable(
+        #[case] name: &'static str,
+        #[case] value: &str,
+    ) {
+        let parsed = parse_env_config(&FakeEnv::default().with(name, value));
+        let set: Vec<_> = disk_writer_vars(&parsed)
+            .into_iter()
+            .filter_map(|(var, set)| set.then_some(var))
+            .collect();
+        assert_eq!(set, vec![name]);
+    }
+
+    #[test]
+    fn disk_writer_vars_reports_nothing_for_an_empty_env() {
+        let parsed = parse_env_config(&FakeEnv::default());
+        assert!(disk_writer_vars(&parsed).iter().all(|(_, set)| !set));
+    }
+
     /// `DIAL9_RECOVER_LEAF_CALLERS` must survive resolving and reach both the
     /// CPU and the scheduler config. Their fields are private to
     /// `dial9-perf-self-profile`, so this reads them through `Debug`.
@@ -1438,7 +1769,7 @@ mod tests {
         assert_eq!(resolved.recover_leaf_callers, want);
 
         // `DIAL9_ENABLED` is unset, so no recorder is built.
-        let (_recorder, runtime) = env_recorder(resolved);
+        let (_recorder, runtime) = env_recorder(resolved, CodeInputs::default());
         let expected = format!("recover_leaf_callers: {want}");
         for config in [
             format!("{:?}", cpu_profiling_config(&runtime)),

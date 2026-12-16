@@ -110,7 +110,10 @@ pub mod analysis {
 #[cfg(feature = "tokio")]
 mod env_config;
 #[cfg(feature = "tokio")]
-pub use env_config::{recorder_from_env, recorder_from_env_with};
+pub use env_config::{
+    RecorderFromEnvBuilder, recorder_from_env, recorder_from_env_builder,
+    recorder_from_env_builder_state, recorder_from_env_with,
+};
 
 // One-call `.with_*` source sugar on the recorder builder. Available whenever a
 // perf source is compiled in.
