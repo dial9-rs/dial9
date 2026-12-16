@@ -118,6 +118,8 @@ type ConfigureRuntime = Box<dyn FnOnce(&mut tokio::runtime::Builder)>;
 #[derive(Default)]
 struct CodeInputs {
     writer: Option<EnvWriter>,
+    #[cfg(feature = "worker-s3")]
+    s3_client: Option<aws_sdk_s3::Client>,
 }
 
 #[derive(Debug)]
@@ -250,6 +252,8 @@ struct RuntimeEnvConfig {
 struct EnvRecorderSettings<'a> {
     runtime: &'a RuntimeEnvConfig,
     s3: Option<ResolvedS3Config>,
+    #[cfg(feature = "worker-s3")]
+    s3_client: Option<aws_sdk_s3::Client>,
     #[cfg(feature = "memory-profiling")]
     memory_profiling: Option<dial9_perf_self_profile::memory_profiling::MemoryProfilingConfig>,
 }
@@ -643,6 +647,8 @@ pub fn recorder_from_env_with(
 ///   this lookup instead of the process environment.
 /// - [`configure_runtime`](RecorderFromEnvBuilder::configure_runtime): adjust
 ///   the Tokio runtime builder, as [`recorder_from_env_with`] does.
+/// - `s3_client` (`worker-s3` feature): upload through this S3 client instead
+///   of one built from the default AWS credential chain.
 ///
 /// ```no_run
 /// use dial9::MemoryBuffer;
@@ -684,9 +690,19 @@ fn recorder_from_env_options(
     /// worker counts, thread names, and flavor.
     #[builder(setters(vis = "pub", option_fn(vis = "")), with = |configure: impl FnOnce(&mut tokio::runtime::Builder) + 'static| Box::new(configure) as ConfigureRuntime)]
     configure_runtime: Option<ConfigureRuntime>,
+    /// Upload through this S3 client (custom credentials, endpoint, or a test
+    /// double) instead of one built from the default AWS credential chain.
+    /// Uploads still need `DIAL9_S3_BUCKET`; without it the client is unused.
+    #[cfg(feature = "worker-s3")]
+    #[builder(setters(vis = "pub", option_fn(vis = "")))]
+    s3_client: Option<aws_sdk_s3::Client>,
 ) -> io::Result<AttachedRuntime> {
     let configure = configure_runtime.unwrap_or_else(|| Box::new(|_| {}));
-    let inputs = CodeInputs { writer };
+    let inputs = CodeInputs {
+        writer,
+        #[cfg(feature = "worker-s3")]
+        s3_client,
+    };
     match env {
         Some(env) => recorder_from_env_parts(&env, inputs, configure),
         None => recorder_from_env_parts(&ProcessEnv, inputs, configure),
@@ -821,6 +837,8 @@ fn env_recorder(
     let settings = EnvRecorderSettings {
         runtime: &runtime_config,
         s3,
+        #[cfg(feature = "worker-s3")]
+        s3_client: inputs.s3_client,
         #[cfg(feature = "memory-profiling")]
         memory_profiling: memory_profiling_config,
     };
@@ -864,9 +882,10 @@ fn build_env_recorder<M: BufferMode>(
 
     // With S3 configured, sealed segments upload instead of being written back.
     #[cfg(feature = "worker-s3")]
-    let core = match settings.s3 {
-        Some(s3) => core.with_s3_uploader(build_s3_config(s3)),
-        None => core,
+    let core = match (settings.s3, settings.s3_client) {
+        (Some(s3), Some(client)) => core.with_s3_uploader_client(build_s3_config(s3), client),
+        (Some(s3), None) => core.with_s3_uploader(build_s3_config(s3)),
+        (None, _) => core,
     };
     #[cfg(not(feature = "worker-s3"))]
     let core = {
@@ -1722,6 +1741,71 @@ mod tests {
                 .iter()
                 .any(|name| name == "process_resource_usage"),
             "env-selected sources should be registered on a supplied writer"
+        );
+    }
+
+    /// An S3 client backed by `s3s-fs` under `root`.
+    #[cfg(feature = "worker-s3")]
+    fn fake_s3_client(root: &Path) -> aws_sdk_s3::Client {
+        let fs = s3s_fs::FileSystem::new(root).expect("s3s-fs root");
+        let mut service = s3s::service::S3ServiceBuilder::new(fs);
+        service.set_auth(s3s::auth::SimpleAuth::from_single("test", "test"));
+        let transport: s3s_aws::Client = service.build().into();
+        aws_sdk_s3::Client::from_conf(
+            aws_sdk_s3::Config::builder()
+                .behavior_version_latest()
+                .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                    "test", "test", None, None, "test",
+                ))
+                .region(aws_sdk_s3::config::Region::new("us-east-1"))
+                .http_client(transport)
+                .force_path_style(true)
+                .build(),
+        )
+    }
+
+    /// Files under `dir`, recursively.
+    #[cfg(feature = "worker-s3")]
+    fn files_under(dir: &Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        let mut dirs = vec![dir.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read dir").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    files.push(path);
+                }
+            }
+        }
+        files
+    }
+
+    #[cfg(feature = "worker-s3")]
+    #[test]
+    fn builder_uploads_through_supplied_s3_client() {
+        let s3_root = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(s3_root.path().join("test-bucket")).expect("bucket dir");
+
+        let (rec, rt) = recorder_from_env_builder()
+            .env(lookup(&[
+                (ENV_DIAL9_ENABLED, "true"),
+                (ENV_DIAL9_S3_BUCKET, "test-bucket"),
+                (ENV_DIAL9_SERVICE_NAME, "test-svc"),
+            ]))
+            .writer(memory_writer)
+            .s3_client(fake_s3_client(s3_root.path()))
+            .build()
+            .expect("build runtime from env");
+        rt.block_on(async { tokio::spawn(async {}).await.expect("spawned task") });
+        drop(rt);
+        rec.graceful_shutdown(Duration::from_secs(5));
+
+        let uploaded = files_under(&s3_root.path().join("test-bucket").join(DEFAULT_S3_PREFIX));
+        assert!(
+            !uploaded.is_empty(),
+            "the sealed segment should upload through the supplied client"
         );
     }
 

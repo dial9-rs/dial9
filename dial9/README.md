@@ -129,7 +129,9 @@ async fn main() {
 The writer is built only when `DIAL9_ENABLED` is on, and a writer error downgrades to a plain
 runtime as a disk writer error does. With a supplied writer, the disk writer variables
 (`DIAL9_TRACE_DIR`, `DIAL9_ROTATION_SECS`, `DIAL9_MAX_DISK_USAGE_MB`, `DIAL9_MAX_FILE_SIZE_MB`,
-`DIAL9_GC_DEAD_NAMESPACES`) are ignored with a warning; configure those on the writer.
+`DIAL9_GC_DEAD_NAMESPACES`) are ignored with a warning; configure those on the writer. With
+the `worker-s3` feature, `.s3_client(client)` uploads through your own `aws_sdk_s3::Client`
+(custom credentials, endpoint, or a test double) when `DIAL9_S3_BUCKET` is set.
 
 Every `config` returns `std::io::Result<dial9::AttachedRuntime>`: the recorder plus a runtime
 attached to it. Attach through the recorder's handle, configuring the Tokio builder yourself:
