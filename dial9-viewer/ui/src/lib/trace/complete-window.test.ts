@@ -313,14 +313,14 @@ describe("a trace cut mid-frame", () => {
 
     const workerIds = [...new Set(ranged.events.map((e) => e.workerId))].filter((w) => w < 254);
     const { workerSpans } = buildWorkerSpans(ranged.events, workerIds, ranged.maxTs!);
-    const spawnPoints = (completeWindow: typeof ranged.completeWindow) =>
+    const spawnPoints = (completeWindow: NonNullable<typeof ranged.completeWindow> | null) =>
       filterPointsOfInterest("spawn-delay", workerSpans, workerIds, [], {
         taskSpawnTimes: ranged.taskSpawnTimes,
         completeWindow,
       });
     // The fixture has tasks spawned before the range and polled inside it.
     expect(spawnPoints(null).some((p) => p.time < startTime)).toBe(true);
-    expect(spawnPoints(ranged.completeWindow).every((p) => p.time >= startTime)).toBe(true);
+    expect(spawnPoints(ranged.completeWindow ?? null).every((p) => p.time >= startTime)).toBe(true);
   });
 
   it("keeps the load's ragged tail under Set Range, not the range's", async () => {
