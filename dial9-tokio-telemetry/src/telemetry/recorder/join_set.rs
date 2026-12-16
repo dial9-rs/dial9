@@ -1,4 +1,4 @@
-use super::handle::{Dial9TokioHandle, InstrumentedSpawnGuard};
+use super::handle::{Dial9TokioHandle, InstrumentedSpawnGuard, box_if_large};
 use crate::TracedFuture;
 use std::future::Future;
 use tokio::runtime::Handle;
@@ -38,7 +38,7 @@ impl<T> JoinSetExt<T> for JoinSet<T> {
         T: Send + 'static,
     {
         let _guard = InstrumentedSpawnGuard::enter();
-        self.spawn_on(TracedFuture::new_lazy(future), runtime)
+        box_if_large!(TracedFuture<F>, future => self.spawn_on(TracedFuture::new_lazy(future), runtime))
     }
 }
 
