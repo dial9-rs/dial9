@@ -31,16 +31,22 @@ enum DrainState {
 /// Perform one flush cycle: drain CPU profilers, drain the collector, write
 /// events to disk, and flush the writer. This is the only code path that
 /// touches the writer, and it runs exclusively on the flush thread.
+///
+/// `exit` marks the shutdown cycle, which drains the sources even while
+/// recording is off.
 fn flush_once<M: BufferMode>(
     writer: &mut SegmentWriter<M>,
     events_written: &mut u64,
     shared: &SharedState,
     drain_self: bool,
+    exit: bool,
     panicked_sources: &mut Vec<&'static str>,
 ) -> FlushStats {
     let events_before = *events_written;
     let cpu_events_time = std::time::Instant::now();
-    if shared.is_enabled() {
+    // A paused source may still hold data from before the pause; on the
+    // shutdown cycle there is no later cycle for it to reach the trace in.
+    if exit || shared.is_enabled() {
         panicked_sources.extend(shared.flush_sources());
     }
     let cpu_flush_duration = cpu_events_time.elapsed();
@@ -133,10 +139,20 @@ pub(crate) fn run_flush_loop<M: BufferMode>(
             Err(crate::primitives::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
 
+        // Test-only (`test-util`): a recorder built with
+        // `RecorderBuilder::manual_flush` has its flush cycle driven by hand.
+        // Always false in production builds.
+        if !exit && shared.is_manual_flush() {
+            continue;
+        }
+
+        // Start or stop the sources' own data generation on each transition.
+        let recording = shared.sync_sources_recording();
+
         // When disabled, skip all recording work (queue sampling, metadata
         // merging, drain coordination, flush). The loop still wakes every
         // 5ms to check for control commands and the exit signal.
-        if !exit && !shared.is_enabled() {
+        if !exit && !recording {
             continue;
         }
 
@@ -232,6 +248,7 @@ pub(crate) fn run_flush_loop<M: BufferMode>(
             &mut events_written,
             shared,
             drain_self,
+            exit,
             &mut pending_flush_panics,
         );
         flush_timer.stop();

@@ -71,6 +71,8 @@ pub struct CustomEventsSource {
     config: CustomEventsConfig,
     callback: CustomEventsCallback,
     last_run: Option<Instant>,
+    /// Set by the recording hooks; while set, `flush` takes no sample.
+    paused: bool,
 }
 
 impl std::fmt::Debug for CustomEventsSource {
@@ -92,12 +94,18 @@ impl CustomEventsSource {
             config,
             callback: Box::new(callback),
             last_run: None,
+            paused: false,
         }
     }
 }
 
 impl Source for CustomEventsSource {
     fn flush(&mut self, ctx: &FlushContext<'_>) {
+        // Samples when flushed, so takes nothing while paused: the shutdown
+        // cycle flushes a paused recorder's sources too.
+        if self.paused {
+            return;
+        }
         let now = Instant::now();
         if let Some(last_run) = self.last_run
             && now.duration_since(last_run) < self.config.minimum_interval
@@ -115,6 +123,14 @@ impl Source for CustomEventsSource {
 
     fn name(&self) -> &'static str {
         "custom_events"
+    }
+
+    fn on_recording_disabled(&mut self) {
+        self.paused = true;
+    }
+
+    fn on_recording_enabled(&mut self) {
+        self.paused = false;
     }
 }
 
@@ -219,5 +235,50 @@ mod tests {
         source.flush(&ctx);
 
         assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    /// The callback is a fresh reading, not buffered data, so a paused source
+    /// must not run it; resuming must run it again.
+    #[test]
+    fn source_skips_callback_while_paused() {
+        let shared = SharedState::new(0);
+        let ctx = shared.flush_context();
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let callback_calls = calls.clone();
+        let mut source = CustomEventsSource::new(CustomEventsConfig::default(), move |_ctx| {
+            callback_calls.fetch_add(1, Ordering::Relaxed);
+        });
+
+        source.on_recording_disabled();
+        source.flush(&ctx);
+        let while_paused = calls.load(Ordering::Relaxed);
+        source.on_recording_enabled();
+        source.flush(&ctx);
+
+        assert_eq!(
+            (while_paused, calls.load(Ordering::Relaxed)),
+            (0, 1),
+            "(callback runs while paused, callback runs after resume)"
+        );
+    }
+
+    /// Shutdown flushes a paused recorder's sources to drain what they
+    /// buffered; that must not run the callback of a recorder that never
+    /// recorded.
+    #[test]
+    fn paused_recorder_shutdown_does_not_run_the_callback() {
+        let calls = std::sync::Arc::new(AtomicUsize::new(0));
+        let callback_calls = calls.clone();
+        let recorder =
+            crate::recorder::recorder(crate::buffer::MemoryBuffer::new(1 << 20).expect("writer"))
+                .with_custom_events(CustomEventsConfig::default(), move |_ctx| {
+                    callback_calls.fetch_add(1, Ordering::Relaxed);
+                })
+                .paused()
+                .build();
+
+        recorder.graceful_shutdown(Duration::ZERO);
+
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 }

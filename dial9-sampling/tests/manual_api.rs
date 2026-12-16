@@ -525,28 +525,50 @@ fn zero_or_invalid_startup_does_not_poll_storage(
 #[test]
 fn cold_disabled_recorder_stays_off_when_a_later_invocation_is_enabled() {
     let store = Arc::new(MemoryStore::new());
-    // A prior invocation creates the roster, so this cold start is not its creator.
+    // A prior invocation creates the roster and keeps running as its leader, so
+    // this cold start neither creates nor takes over the roster.
+    policy()
+        .with_storage(async { Ok(store.clone()) })
+        .start_application(|SamplingStatus { enabled, .. }| {
+            assert!(enabled);
+            Sampling::builder()
+                .num_target_profilers(1)
+                .if_failed(StartupFailure::disabled())
+                .build()
+                .with_storage(async { Ok(store.clone()) })
+                .start_application(|status| {
+                    assert!(!status.enabled);
+                    let recorder = dial9_core::recorder::recorder(
+                        dial9_core::buffer::MemoryBuffer::new(1 << 20).unwrap(),
+                    )
+                    .build();
+                    status.register_recorder(&recorder);
+                    drop(status);
+                    policy()
+                        .with_storage(async { Ok(store.clone()) })
+                        .start_application(|SamplingStatus { enabled, .. }| assert!(enabled));
+                    assert!(!recorder.handle().is_enabled());
+                });
+        });
+}
+
+#[test]
+fn a_disabled_start_after_the_leader_exits_takes_over_and_profiles() {
+    let store = Arc::new(MemoryStore::new());
+    // The creator exits, releasing its lease, before any estimate is published.
     policy()
         .with_storage(async { Ok(store.clone()) })
         .start_application(|SamplingStatus { enabled, .. }| assert!(enabled));
-    Sampling::builder()
+    let enabled = Sampling::builder()
         .num_target_profilers(1)
         .if_failed(StartupFailure::disabled())
         .build()
         .with_storage(async { Ok(store.clone()) })
-        .start_application(|status| {
-            assert!(!status.enabled);
-            let recorder = dial9_core::recorder::recorder(
-                dial9_core::buffer::MemoryBuffer::new(1 << 20).unwrap(),
-            )
-            .build();
-            status.register_recorder(&recorder);
-            drop(status);
-            policy()
-                .with_storage(async { Ok(store.clone()) })
-                .start_application(|SamplingStatus { enabled, .. }| assert!(enabled));
-            assert!(!recorder.handle().is_enabled());
-        });
+        .start_application(|SamplingStatus { enabled, .. }| enabled);
+    assert!(
+        enabled,
+        "a pool with no leader and no estimate must not stay unprofiled"
+    );
 }
 
 #[test]
@@ -559,13 +581,17 @@ fn maintenance_termination_disables_registered_recorder_after_status_drop() {
     #[derive(Debug)]
     struct EndMaintenance {
         inner: Arc<MemoryStore>,
+        startup_put: AtomicBool,
         trigger: Mutex<Option<oneshot::Receiver<()>>>,
     }
     impl SamplingStore for EndMaintenance {
         fn get(&self, key: String) -> StoreFuture<'_, Option<StoredObject>> {
             self.inner.get(key)
         }
-        fn put(&self, _: PutRequest) -> StoreFuture<'_, PutOutcome> {
+        fn put(&self, request: PutRequest) -> StoreFuture<'_, PutOutcome> {
+            if self.startup_put.swap(false, Ordering::SeqCst) {
+                return self.inner.put(request);
+            }
             Box::pin(async move {
                 let trigger = self.trigger.lock().unwrap().take().unwrap();
                 trigger.await.unwrap();
@@ -577,8 +603,8 @@ fn maintenance_termination_disables_registered_recorder_after_status_drop() {
         }
     }
 
-    // Seed a released roster so the first intercepted PUT is a maintenance
-    // election rather than startup roster creation.
+    // Seed a released roster. Startup takes it over with one PUT, which passes
+    // through, so the first intercepted PUT is the new leader's maintenance pass.
     let seeded = Arc::new(MemoryStore::new());
     policy()
         .with_storage(async { Ok(seeded.clone()) })
@@ -588,6 +614,7 @@ fn maintenance_termination_disables_registered_recorder_after_status_drop() {
         .with_storage(async {
             Ok(EndMaintenance {
                 inner: seeded.clone(),
+                startup_put: AtomicBool::new(true),
                 trigger: Mutex::new(Some(end)),
             })
         })

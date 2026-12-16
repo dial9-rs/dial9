@@ -513,7 +513,8 @@ impl CpuProfiler {
     }
 
     /// CPU samples from this process drained since start. Updated on the flush
-    /// thread each flush cycle while recording; unchanged while paused.
+    /// thread each flush cycle while recording, and on the shutdown cycle even
+    /// while paused; otherwise unchanged while paused.
     pub fn samples_drained(&self) -> u64 {
         self.samples_drained
     }
@@ -597,6 +598,14 @@ impl Source for CpuProfiler {
     /// fallback, which arms a timer per thread.
     fn on_thread_start(&mut self) -> io::Result<()> {
         crate::register_current_thread()
+    }
+
+    fn on_recording_disabled(&mut self) {
+        self.sampler.disable();
+    }
+
+    fn on_recording_enabled(&mut self) {
+        self.sampler.enable();
     }
 
     fn on_thread_stop(&mut self) {
@@ -725,7 +734,8 @@ impl SchedProfiler {
     }
 
     /// Scheduler samples drained since start. Updated on the flush thread each
-    /// flush cycle while recording; unchanged while paused.
+    /// flush cycle while recording, and on the shutdown cycle even while
+    /// paused; otherwise unchanged while paused.
     pub fn samples_drained(&self) -> u64 {
         self.samples_drained
     }
@@ -787,6 +797,14 @@ impl Source for SchedProfiler {
 
     fn on_thread_stop(&mut self) {
         self.stop_tracking_current_thread();
+    }
+
+    fn on_recording_disabled(&mut self) {
+        self.sampler.disable();
+    }
+
+    fn on_recording_enabled(&mut self) {
+        self.sampler.enable();
     }
 
     fn name(&self) -> &'static str {
@@ -1042,6 +1060,70 @@ mod sampler_config_tests {
             .include_kernel(true)
             .sampler_config();
         assert!(!sampler.include_kernel);
+    }
+}
+
+#[cfg(test)]
+mod disable_stops_sampling_tests {
+    use super::*;
+    use dial9_core::source::Source;
+
+    #[test]
+    fn sched_disable_stops_sampling_enable_resumes_it() {
+        let Ok(mut profiler) = SchedProfiler::new(SchedEventConfig::default()) else {
+            eprintln!("skipping: SchedProfiler::new failed (likely no perf access)");
+            return;
+        };
+        if profiler.track_current_thread().is_err() {
+            eprintln!("skipping: track_current_thread failed (likely no perf access)");
+            return;
+        }
+
+        // Blocking on a channel ping-pong switches this thread off and back
+        // on each round, which is what SwContextSwitches samples.
+        fn force_context_switches(n: u32) {
+            let (ping_tx, ping_rx) = std::sync::mpsc::channel::<()>();
+            let (pong_tx, pong_rx) = std::sync::mpsc::channel::<()>();
+            let peer = std::thread::spawn(move || {
+                while ping_rx.recv().is_ok() {
+                    if pong_tx.send(()).is_err() {
+                        break;
+                    }
+                }
+            });
+            for _ in 0..n {
+                ping_tx.send(()).expect("peer alive");
+                pong_rx.recv().expect("peer alive");
+            }
+            drop(ping_tx);
+            peer.join().expect("ping-pong peer");
+        }
+
+        fn count_samples(profiler: &mut SchedProfiler) -> usize {
+            let mut n = 0;
+            profiler.drain(|_| n += 1);
+            n
+        }
+
+        force_context_switches(50);
+        profiler.on_recording_disabled();
+        count_samples(&mut profiler); // drain after pausing; see the CPU test
+        force_context_switches(50);
+        let while_disabled = count_samples(&mut profiler);
+        assert_eq!(
+            while_disabled, 0,
+            "the sched sampler kept producing samples after on_recording_disabled; \
+             disable() must stop the OS sampler, not just the flush-loop drain"
+        );
+
+        profiler.on_recording_enabled();
+        force_context_switches(50);
+        let while_enabled = count_samples(&mut profiler);
+        assert!(
+            while_enabled > 0,
+            "the sched sampler produced no samples after on_recording_enabled; \
+             enable() must resume it"
+        );
     }
 }
 

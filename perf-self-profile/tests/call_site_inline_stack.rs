@@ -95,7 +95,7 @@ fn check_inline_stack(config: CpuProfilingConfig, backend: &str) {
     };
     let rec = recorder(MemoryBuffer::new(16 << 20).expect("memory buffer"))
         .source(profiler)
-        .paused()
+        .manual_flush()
         .build();
     let shared = rec.shared().expect("live recorder").clone();
 
