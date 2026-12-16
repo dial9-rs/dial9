@@ -199,7 +199,25 @@ impl Liveset {
         self.map.peek_with(&addr, |_, v| *v)
     }
 
+    /// Remove the entry for `addr` only if it still holds `expected`, as read
+    /// by an earlier [`Self::peek`]. Returns whether it removed one.
+    ///
+    /// The shutdown drain removes addresses it does not own: the dying thread
+    /// has already released the block, so another thread can have been handed
+    /// the address and sampled it after the peek. The comparison runs under
+    /// the bucket lock, so a rewritten entry stays for its own free, and the
+    /// slot is given back only for an entry this call removed.
+    pub(crate) fn remove_if_unchanged(&self, addr: u64, expected: (u64, u64)) -> bool {
+        let removed = self.map.remove_if_sync(&addr, |v| *v == expected);
+        if removed {
+            self.count_removed(addr);
+        }
+        removed
+    }
+
     /// Remove the entry for `addr`. Returns whether there was one.
+    // No non-test caller; kept so `Liveset`'s API stays unchanged.
+    #[allow(dead_code)]
     pub(crate) fn remove(&self, addr: u64) -> bool {
         let removed = self.map.remove_sync(&addr);
         if removed {
@@ -281,6 +299,29 @@ mod tests {
         assert!(liveset.remove(addr));
         assert!(!liveset.may_contain(addr));
         assert!(!liveset.remove(addr), "a second remove finds nothing");
+    }
+
+    /// A conditional removal takes only the entry it was given. A rewritten
+    /// entry stays, and so does its count.
+    #[test]
+    fn remove_if_unchanged_keeps_a_rewritten_entry() {
+        let liveset = Liveset::new();
+        let addr = 0x7f00_0000_3000;
+        assert!(
+            !liveset.remove_if_unchanged(addr, (8, 3)),
+            "nothing to remove"
+        );
+        liveset.insert(addr, (8, 3));
+        liveset.insert(addr, (16, 4));
+        assert!(!liveset.remove_if_unchanged(addr, (8, 3)));
+        assert_eq!(liveset.peek(addr), Some((16, 4)));
+        assert!(
+            liveset.may_contain(addr),
+            "the rewritten entry keeps its slot"
+        );
+        assert!(liveset.remove_if_unchanged(addr, (16, 4)));
+        assert!(!liveset.may_contain(addr));
+        assert_eq!(liveset.peek(addr), None);
     }
 
     /// Entries sharing a slot keep it set until the last one goes.
@@ -367,12 +408,26 @@ mod tests {
         }
     }
 
+    fn remove_any(liveset: &Liveset, addr: u64) {
+        liveset.remove(addr);
+    }
+
+    /// The shutdown drain's removal: a peek, then a removal that fails
+    /// whenever an insert rewrote the entry in between.
+    fn remove_peeked(liveset: &Liveset, addr: u64) {
+        if let Some(seen) = liveset.peek(addr) {
+            liveset.remove_if_unchanged(addr, seen);
+        }
+    }
+
     /// Inserts and removals racing on one address (the shutdown drain removes
     /// addresses it does not own) take every `insert` path: fresh, overwrite,
     /// and vacated between the two lookups. The slot must end up counting
     /// exactly its entries and never hide a neighbour on the way.
-    #[test]
-    fn racing_insert_and_remove_keep_the_count_exact() {
+    #[rstest::rstest]
+    #[case::remove(remove_any)]
+    #[case::remove_if_unchanged(remove_peeked)]
+    fn racing_insert_and_remove_keep_the_count_exact(#[case] remove: fn(&Liveset, u64)) {
         use std::sync::atomic::AtomicBool;
         let liveset = Arc::new(Liveset::new());
         let [neighbour, raced] = addresses_in_slot(11, 2)[..] else {
@@ -383,9 +438,9 @@ mod tests {
         let checker = {
             let (liveset, done) = (Arc::clone(&liveset), Arc::clone(&done));
             std::thread::spawn(move || {
-                let mut hidden = 0u64;
+                let mut hidden = false;
                 while !done.load(Ordering::Relaxed) {
-                    hidden += u64::from(!liveset.may_contain(neighbour));
+                    hidden |= !liveset.may_contain(neighbour);
                 }
                 hidden
             })
@@ -394,7 +449,7 @@ mod tests {
             let liveset = Arc::clone(&liveset);
             std::thread::spawn(move || {
                 for _ in 0..20_000 {
-                    liveset.remove(raced);
+                    remove(&liveset, raced);
                 }
             })
         };
@@ -403,8 +458,8 @@ mod tests {
         }
         remover.join().unwrap();
         done.store(true, Ordering::Relaxed);
-        assert_eq!(checker.join().unwrap(), 0, "the neighbour was hidden");
-        let entries = 1 + u8::from(liveset.peek(raced).is_some());
+        assert!(!checker.join().unwrap(), "the neighbour was hidden");
+        let entries = if liveset.peek(raced).is_some() { 2 } else { 1 };
         assert_eq!(liveset.counts[11].load(Ordering::Relaxed), entries);
     }
 }

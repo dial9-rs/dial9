@@ -911,13 +911,13 @@ Protocol:
 2. **Consolidator (`MemoryProfileSource::handle_free`):** for shutdown-
    flagged frees, do the lookup here:
    ```rust
-   let Some((size, alloc_ts_ns)) = liveset.peek_with(&f.addr, |_, v| *v) else {
+   let Some((size, alloc_ts_ns)) = liveset.peek(f.addr) else {
        return; // already cleaned, or never sampled
    };
    if alloc_ts_ns >= f.ts_ns {
        return; // race or timestamp tie: leave entry for the new alloc
    }
-   liveset.remove_sync(&f.addr);
+   liveset.remove_if_unchanged(f.addr, (size, alloc_ts_ns));
    enc.encode(&FreeEvent { ts_ns: f.ts_ns, addr: f.addr, size, alloc_ts_ns, .. });
    ```
 
@@ -939,6 +939,12 @@ Protocol:
    `FreeEvent` — same outcome as the pre-shutdown-drain design — but we
    avoid emitting a *wrong* `FreeEvent` and avoid removing the new
    alloc's entry.
+
+   The address can also be reused after the peek and before the removal.
+   `remove_if_unchanged` compares the entry with the peeked value under
+   the bucket lock, so a rewritten entry (and its filter slot) stays for
+   the new alloc's free. The peeked alloc's `FreeEvent` is still emitted:
+   that block was freed at `f.ts_ns` either way.
 
 4. **Why a globally monotonic clock is required.** Earlier revisions
    exposed a `TimestampMode` knob (`ReusePollStart` / `None` /
