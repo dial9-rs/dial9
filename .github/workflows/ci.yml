@@ -103,6 +103,34 @@ jobs:
           toolchain: ${{ matrix.toolchain }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+  allocation-sampling-cost:
+    name: Allocation sampling instruction budget
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      RUSTFLAGS: "--cfg tokio_unstable -C force-frame-pointers=yes --cfg iai_enabled"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: dtolnay/rust-toolchain@3c5f7ea28cd621ae0bf5283f0e981fb97b8a7af9 # master
+        with:
+          toolchain: ${{ env.STABLE_TOOLCHAIN }}
+      - uses: awalsh128/cache-apt-pkgs-action@2c09a5e66da6c8016428a2172bd76e5e4f14bb17 # latest
+        with:
+          packages: valgrind
+          version: '1.0'
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        id: sampling-runner-cache
+        with:
+          path: ~/.cargo/bin/gungraun-runner
+          key: gungraun-runner-0.19.4
+      - uses: cargo-bins/cargo-binstall@aaa84a43aec4955a42c5ffc65d258961e39f276e # v1.19.1
+        if: steps.sampling-runner-cache.outputs.cache-hit != 'true'
+      - run: cargo binstall gungraun-runner --version 0.19.4 --no-confirm --locked
+        if: steps.sampling-runner-cache.outputs.cache-hit != 'true'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - run: cargo bench --locked -p dial9-perf-self-profile --features memory-profiling --bench memory_sampling_iai
+
   min-versions:
     name: Min versions test (Tokio ${{ matrix.tokio }})
     runs-on: ubuntu-latest
@@ -442,7 +470,8 @@ jobs:
       - name: Run perf-self-profile tests under ASAN (perf path)
         run: |
           sudo prlimit --pid $$ --memlock=unlimited:unlimited
-          cargo nextest run -p dial9-perf-self-profile --lib --all-features \
+          cargo nextest run -p dial9-perf-self-profile --lib \
+            --test memory_profiler_sampling --all-features \
             -Z build-std --target x86_64-unknown-linux-gnu
       - name: Run memory profiler under ASAN without frame pointers
         env:
@@ -762,7 +791,7 @@ jobs:
       # Read-only: the second step lists this run's jobs.
       actions: read
       contents: read
-    needs: [release-published, fmt, clippy, build, min-versions, android-aarch64-build, feature-check, no-tokio-unstable, check-docs, trace-integrity, ui, asan, ecs-sim, frame-pointer-detection, leaf-caller-recovery, shuttle, package, doctests, fuzz]
+    needs: [release-published, fmt, clippy, build, allocation-sampling-cost, min-versions, android-aarch64-build, feature-check, no-tokio-unstable, check-docs, trace-integrity, ui, asan, ecs-sim, frame-pointer-detection, leaf-caller-recovery, shuttle, package, doctests, fuzz]
     if: always()
     steps:
       - name: Check required jobs

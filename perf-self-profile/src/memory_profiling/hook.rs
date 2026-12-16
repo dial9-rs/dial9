@@ -793,31 +793,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn sample_rate_one_with_huge_alloc_is_fast() {
-        // Regression test for the sample-rate-1 footgun: previously,
-        // `on_alloc(size = 1 GiB)` with `sample_rate_bytes = 1` ran a
-        // loop that called `draw_exponential` ~1 billion times to
-        // climb the counter back from -1 GiB. With the single-draw
-        // redraw + the `== 1` magic-value short-circuit, even huge
-        // allocations complete in microseconds.
-        let seed = 0xFEED_FACE;
-        let sample_rate = 1;
-        let huge = 1024 * 1024 * 1024; // 1 GiB
-        let n = 16;
-
-        let start = std::time::Instant::now();
-        let actual = run_scenario(seed, sample_rate, huge, n);
-        let elapsed = start.elapsed();
-
-        assert_eq!(actual, n as u64);
-        assert!(
-            elapsed < std::time::Duration::from_millis(50),
-            "sample_rate=1 with 1 GiB allocs took {elapsed:?}; the redraw loop \
-             must have come back"
-        );
-    }
-
     /// Demonstrates that the Horvitz–Thompson estimator recovers the
     /// total bytes allocated regardless of allocation size distribution,
     /// when sampled at a fixed rate.

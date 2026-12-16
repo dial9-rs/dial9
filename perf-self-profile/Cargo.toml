@@ -45,6 +45,7 @@ test-util = []
 
 [lints.rust]
 missing_debug_implementations = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(iai_enabled)"] }
 
 [dependencies]
 bon = { workspace = true, optional = true }
@@ -74,6 +75,7 @@ libc = { version = "0.2", optional = true }
 criterion = "0.5"
 dial9-core = { workspace = true, features = ["test-util"] }
 dial9-trace-format = { workspace = true, features = ["serde-deserialize"] }
+gungraun = { workspace = true }
 rstest = { version = "0.27", default-features = false }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
@@ -83,3 +85,8 @@ tempfile = { workspace = true }
 name = "unwind"
 harness = false
 required-features = ["__internal-bench"]
+
+[[bench]]
+name = "memory_sampling_iai"
+harness = false
+required-features = ["memory-profiling"]
