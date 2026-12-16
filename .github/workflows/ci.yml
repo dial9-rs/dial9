@@ -81,12 +81,13 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        # No macOS on PR runs: hosted macOS runners are often not acquired at
-        # all, and the cancelled entry failed `CI Pass`. The merge queue still
-        # builds on macOS and `CI Pass` gates on it there; pushes to main build
-        # it too, so a break turns main red. PRs into `release-*` never build
-        # on macOS: those branches have no queue and no push trigger here.
-        os: ${{ fromJSON(github.event_name != 'pull_request' && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
+        # macOS on pushes to main only: hosted macOS runners are often not
+        # acquired at all, and the cancelled entry failed `CI Pass`, which
+        # failed PRs and ejected them from the merge queue. On main, `CI Pass`
+        # still checks it, so a macOS break, or a runner that never arrives,
+        # turns main red. Changes to `release-*` never build on macOS: the
+        # push trigger covers main only.
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
         toolchain: ["1.94.1"]
         # aarch64 Linux exercises arch-specific unwind asm, PAC stripping,
         # and ucontext layout that x86_64 Linux doesn't cover.
@@ -235,9 +236,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # No macOS on PR runs, as in `build`; this job skips the merge queue,
-        # so its macOS entry runs on pushes to main only.
-        os: ${{ fromJSON(github.event_name != 'pull_request' && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
+        # macOS on pushes to main only, as in `build`.
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-latest", "macos-latest"]' || '["ubuntu-latest"]') }}
     env:
       RUST_BACKTRACE: 1
     steps:
