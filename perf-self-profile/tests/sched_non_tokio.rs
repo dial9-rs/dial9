@@ -67,11 +67,11 @@ fn sched_event_tids(batches: &[Vec<u8>]) -> Vec<u32> {
 fn plain_threads_capture_sched_events_once_they_opt_in() {
     let sched = SchedProfiler::new(SchedEventConfig::default()).expect("sched profiler");
 
-    // Paused so the flush thread does not race us for the collector; this test
+    // Manual flush so the flush thread does not race us for the collector; this test
     // drives `flush_sources` and drains by hand.
     let rec = recorder(MemoryBuffer::new(1 << 20).expect("writer"))
         .source(sched)
-        .paused()
+        .manual_flush()
         .build();
     let handle = rec.handle().clone();
     let shared = rec.shared().expect("enabled recorder").clone();

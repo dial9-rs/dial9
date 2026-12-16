@@ -127,8 +127,9 @@ fn two_clients_upload_readable_trace_and_denied_process_allocates_no_writer() {
             .await
     };
     // The first process creates the pool's roster and profiles despite a disabled
-    // fallback. The second finds that roster without a population and is denied.
-    for expected in [true, false] {
+    // fallback. The second starts while the first still leads, finds that roster
+    // without a population and is denied.
+    let start = |expected: bool, meanwhile: &dyn Fn()| {
         Sampling::builder()
             .add_dimension("environment", "customer/prod")
             .add_dimension("az", "a")
@@ -177,8 +178,10 @@ fn two_clients_upload_readable_trace_and_denied_process_allocates_no_writer() {
                 });
                 drop(app);
                 recorder.graceful_shutdown(Duration::from_secs(5));
+                meanwhile();
             });
-    }
+    };
+    start(true, &|| start(false, &|| {}));
     assert_eq!(coordination_clients.load(Ordering::SeqCst), 2);
     assert_eq!(upload_clients.load(Ordering::SeqCst), 1);
     assert_eq!(writers.load(Ordering::SeqCst), 1);

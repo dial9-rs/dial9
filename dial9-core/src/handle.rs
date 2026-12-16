@@ -104,6 +104,7 @@ impl Dial9Handle {
     ///
     /// To ask only whether the handle is connected at all, regardless of
     /// pause state, use [`is_connected`](Self::is_connected).
+    #[inline]
     pub fn is_enabled(&self) -> bool {
         self.inner.as_ref().is_some_and(|i| i.shared.is_enabled())
     }
@@ -215,14 +216,22 @@ impl Dial9Handle {
             .flatten()
     }
 
-    /// Enable telemetry recording. No-op on a disabled handle.
+    /// Enable telemetry recording and profiler sampling. No-op on a disabled handle.
     pub fn enable(&self) {
         if let Some(inner) = &self.inner {
             inner.shared.enable();
         }
     }
 
-    /// Disable telemetry recording. No-op on a disabled handle.
+    /// Disable telemetry recording and profiler sampling. No-op on a disabled handle.
+    ///
+    /// The flush thread stops the profilers up to one flush cycle after this
+    /// returns: its 5 ms wait plus the write work of the cycle in progress.
+    /// Samples they take in that window, like data they buffered before it,
+    /// are kept and written to the trace after the next
+    /// [`enable`](Self::enable), or at shutdown. The exception is scheduler
+    /// samples buffered for a thread that stops first: they are lost when the
+    /// thread stops, as they are while recording.
     pub fn disable(&self) {
         if let Some(inner) = &self.inner {
             inner.shared.disable();
@@ -337,7 +346,7 @@ impl Dial9Handle {
                     return None;
                 }
                 if find_source::<T>(sources).is_none() {
-                    sources.push(Box::new(make()));
+                    inner.shared.register_source(sources, Box::new(make()));
                 }
                 Some(f(find_source::<T>(sources).expect("just registered")))
             })

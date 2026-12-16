@@ -37,7 +37,11 @@ use tokio::runtime::Runtime;
 ///
 /// A new pool has no population estimate yet. The process that creates its
 /// roster profiles regardless of `if_failed` and leads the pool; its trace
-/// weight is unknown because it was not randomly sampled.
+/// weight is unknown because it was not randomly sampled. When the roster has
+/// no fresh estimate and its leader lease was released or has lapsed, the first
+/// process to start takes the lease over and does the same. That happens after
+/// every process in the pool has stopped, and also when a leader exits before
+/// it has published an estimate.
 ///
 /// See the [complete runnable example][example].
 ///

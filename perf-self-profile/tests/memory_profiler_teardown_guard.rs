@@ -4,9 +4,8 @@
 //! the thread's TLS teardown reaches `scc` after `sdd` destroyed its collector,
 //! which panics inside `dealloc` and aborts the process.
 
-use dial9_core::buffer::MemoryBuffer;
+use dial9_core::buffer::DiskBuffer;
 use dial9_core::recorder::recorder;
-use dial9_core::test_util::drain_encoded_batches;
 use dial9_perf_self_profile::memory_profiling::{
     Dial9Allocator, MemoryProfiler, MemoryProfilingConfig,
 };
@@ -61,11 +60,18 @@ unsafe impl GlobalAlloc for Routed {
 
 #[test]
 fn sampled_free_after_sdd_teardown_takes_the_shutdown_path() {
-    // Paused so the flush thread doesn't drain: the test drains, so it must be
-    // the only consumer of the late free. The allocator hooks run either way.
-    let rec = recorder(MemoryBuffer::new(1 << 20).expect("memory buffer"))
-        .paused()
-        .build();
+    // Recording, so the 8 MiB allocation below is sampled: a paused recorder
+    // samples nothing. The free hooks the scenario relies on run either way.
+    // The flush thread drains as it runs, so the test reads the sealed trace
+    // after shutdown rather than draining it by hand.
+    let dir = tempfile::tempdir().expect("trace directory");
+    let writer = DiskBuffer::builder()
+        .base_path(dir.path())
+        .max_total_size(64 << 20)
+        .rotation_period(std::time::Duration::MAX)
+        .build()
+        .expect("writer");
+    let rec = recorder(writer).build();
     let _guard = MemoryProfiler::from_config(
         MemoryProfilingConfig::builder()
             .sample_rate_bytes(64 << 10)
@@ -95,11 +101,16 @@ fn sampled_free_after_sdd_teardown_takes_the_shutdown_path() {
     .join()
     .expect("worker thread, including TLS teardown");
 
-    let shared = rec.shared().expect("live recorder");
-    shared.flush_sources();
+    // The shutdown cycle drains the late free still queued in the profiler.
+    rec.graceful_shutdown(std::time::Duration::ZERO);
     let mut sampled_alloc = false;
     let mut freed = false;
-    for bytes in drain_encoded_batches(shared) {
+    let segments = std::fs::read_dir(dir.path())
+        .expect("trace directory")
+        .map(|entry| entry.expect("trace entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "bin"));
+    for path in segments {
+        let bytes = std::fs::read(&path).expect("sealed segment");
         Decoder::new(&bytes)
             .expect("trace header")
             .for_each_event(|raw| {

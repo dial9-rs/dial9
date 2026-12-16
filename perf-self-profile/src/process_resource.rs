@@ -86,6 +86,8 @@ mod unix {
     pub struct ProcessResourceUsageSource {
         config: ProcessResourceUsageConfig,
         last_sample: Option<Instant>,
+        /// Set by the recording hooks; while set, `flush` takes no sample.
+        paused: bool,
     }
 
     #[derive(Debug, Clone, Copy)]
@@ -107,12 +109,18 @@ mod unix {
             Self {
                 config,
                 last_sample: None,
+                paused: false,
             }
         }
     }
 
     impl Source for ProcessResourceUsageSource {
         fn flush(&mut self, ctx: &FlushContext<'_>) {
+            // Samples when flushed, so takes nothing while paused: the shutdown
+            // cycle flushes a paused recorder's sources too.
+            if self.paused {
+                return;
+            }
             let now = Instant::now();
             if let Some(last_sample) = self.last_sample
                 && now.duration_since(last_sample) < self.config.sample_interval
@@ -134,6 +142,14 @@ mod unix {
 
         fn name(&self) -> &'static str {
             "process_resource_usage"
+        }
+
+        fn on_recording_disabled(&mut self) {
+            self.paused = true;
+        }
+
+        fn on_recording_enabled(&mut self) {
+            self.paused = false;
         }
     }
 
@@ -339,6 +355,33 @@ mod unix {
             let event = &events[0];
             assert!(event.timestamp_ns > 0);
             assert!(event.max_rss_bytes > 0);
+        }
+
+        /// A sample is a fresh reading, so a paused source takes none, even
+        /// when the shutdown cycle flushes it; resuming samples again.
+        #[test]
+        fn source_takes_no_sample_while_paused() {
+            let shared = SharedState::new(0);
+            let ctx = shared.flush_context();
+            let mut source = ProcessResourceUsageSource::new(ProcessResourceUsageConfig::default());
+            let count = |shared: &SharedState| {
+                test_util::drain_encoded_batches(shared)
+                    .iter()
+                    .flat_map(|b| decode_process_resource_usage_events(b))
+                    .count()
+            };
+
+            source.on_recording_disabled();
+            source.flush(&ctx);
+            let while_paused = count(&shared);
+            source.on_recording_enabled();
+            source.flush(&ctx);
+
+            assert_eq!(
+                (while_paused, count(&shared)),
+                (0, 1),
+                "(samples while paused, samples after resume)"
+            );
         }
 
         #[test]
