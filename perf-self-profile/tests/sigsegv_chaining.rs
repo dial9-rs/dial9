@@ -106,6 +106,7 @@ static CALLS: AtomicUsize = AtomicUsize::new(0);
 static SEGV_BLOCKED: AtomicBool = AtomicBool::new(false);
 static USR1_BLOCKED: AtomicBool = AtomicBool::new(false);
 static PROF_BLOCKED: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "__internal-bench")]
 static SAMPLES: AtomicUsize = AtomicUsize::new(0);
 
 fn is_blocked(sig: libc::c_int) -> bool {
