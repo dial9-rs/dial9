@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.12](https://github.com/dial9-rs/dial9/compare/dial9-v0.5.11...dial9-v0.5.12) - 2026-12-18
+
+### Fixed
+
+- *(viewer)* leave hosts out of browser links when every listed host is selected ([#1229](https://github.com/dial9-rs/dial9/pull/1229))
+
+### Other
+
+- *(lints)* feature gate test variable ([#1227](https://github.com/dial9-rs/dial9/pull/1227))
+- *(perf-self-profile)* replace the sampling wall-clock limit ([#1226](https://github.com/dial9-rs/dial9/pull/1226))
+
 ## [0.5.11](https://github.com/dial9-rs/dial9/compare/dial9-v0.5.10...dial9-v0.5.11) - 2026-12-16
 
 ### Added
