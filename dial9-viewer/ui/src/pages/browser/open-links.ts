@@ -51,7 +51,22 @@ function scopeForKeys(
       ? els.rawSearchInput.value.trim()
       : state.form.prefix;
   }
+  // No host means every host the server finds in the window (URL_CONTRACT.md),
+  // so naming every listed host only makes the link long.
+  if (scope && coversListedHosts(store, els, scope)) scope.hosts = [];
   return scope;
+}
+
+// Whether a Browse-tab scope names every host of a complete service listing.
+function coversListedHosts(store: BrowserStore, els: BrowserEls, scope: TraceScope): boolean {
+  const { browse, ui } = store.getState();
+  if (ui.tab === "raw" || browse.listingTruncated) return false;
+  if (!scope.service || !scope.hosts.length) return false;
+  const keys = browse.segments.map(s => s.key);
+  const listed = scopeFromKeys(currentSource(store, els), keys, null, null);
+  if (!listed || listed.service !== scope.service) return false;
+  const selected = new Set(scope.hosts);
+  return listed.hosts.every(host => selected.has(host));
 }
 
 // The selection spanned too many hosts to name them all in the URL, so the

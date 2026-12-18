@@ -156,6 +156,8 @@ export interface ScopeEcho {
   service: string | null;
   /** The host filter the query was scoped to (empty = all hosts). */
   hosts: string[];
+  /** Every host in the matched scope; first tree event only, absent on older servers. */
+  matched_hosts?: string[];
   start_ns: number | null;
   end_ns: number | null;
   /** Active facet filter values (facet name -> value, "" = all). */

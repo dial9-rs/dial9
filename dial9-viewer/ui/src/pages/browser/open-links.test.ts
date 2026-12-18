@@ -257,7 +257,8 @@ describe("profile links without a heatmap selection", () => {
       expect(parsed.searchParams.get("service")).toBe("api");
       expect(parsed.searchParams.get("start_ns")).toBe("100000000000");
       expect(parsed.searchParams.get("end_ns")).toBe("200000000000");
-      expect(parsed.searchParams.getAll("host")).toEqual(["host-a", "host-b"]);
+      // Every listed host is selected, so the link names none.
+      expect(parsed.searchParams.getAll("host")).toEqual([]);
     }
     expect(String(open.mock.calls[0]![0])).toMatch(/^flamegraph\.html\?/);
     const flamegraph = new URL(String(open.mock.calls[0]![0]), "https://viewer.example/");
@@ -354,5 +355,79 @@ describe("profile links without a heatmap selection", () => {
     expect(els.healthBtn.disabled).toBe(false);
     expect(els.spansBtn.disabled).toBe(false);
     expect(els.selectionCount.textContent).toContain("Current service");
+  });
+});
+
+describe("host list in opened links", () => {
+  const allKeys = segments().map((segment) => segment.key);
+
+  function loadedStore() {
+    const store = createBrowserStore();
+    store.update("config", { aggregationEnabled: true });
+    store.update("browse", { segments: segments(), fullDomain: { tMin: 100, tMax: 200 } });
+    return store;
+  }
+
+  function linksFor(store: ReturnType<typeof createBrowserStore>, keys: string[] = []) {
+    const open = vi.fn();
+    vi.stubGlobal("window", { Dial9Creds: null, open });
+    vi.stubGlobal("alert", vi.fn());
+    const els = fakeEls();
+    const links = createOpenLinks({ store, els, getSelectedKeys: () => keys, launchDiff: vi.fn() });
+    const urls = () => open.mock.calls.map(([url]) => new URL(String(url), "https://viewer.example/"));
+    return { links, els, urls };
+  }
+
+  it("names no host when a box covers every listed host", () => {
+    const store = loadedStore();
+    store.update("browse", { selection: { keys: allKeys, bytes: 30, t0: 120, t1: 180 } });
+    const { links, els, urls } = linksFor(store, allKeys);
+
+    links.viewSelected();
+    links.viewCpuProfile();
+    links.viewTokioStats();
+    links.viewSpanExplorer();
+
+    expect(urls()).toHaveLength(4);
+    for (const url of urls()) {
+      expect(url.searchParams.getAll("host")).toEqual([]);
+      expect(url.searchParams.getAll("s_host")).toEqual([]);
+      expect(url.searchParams.get("service") ?? url.searchParams.get("s_svc")).toBe("api");
+    }
+    // Diff capture builds its side from the same scope.
+    const diffSide = selectionScope(store, els);
+    expect(diffSide?.get("service")).toBe("api");
+    expect(diffSide?.getAll("host")).toEqual([]);
+  });
+
+  it("keeps the host of a box over one row", () => {
+    const store = loadedStore();
+    store.update("browse", { selection: { keys: [allKeys[0]!], bytes: 10, t0: 110, t1: 120 } });
+    const { links, els, urls } = linksFor(store);
+
+    links.viewCpuProfile();
+
+    expect(urls()[0]!.searchParams.getAll("host")).toEqual(["host-a"]);
+    expect(selectionScope(store, els)?.getAll("host")).toEqual(["host-a"]);
+  });
+
+  it("keeps every host when the listing was truncated", () => {
+    const store = loadedStore();
+    store.update("browse", { listingTruncated: true });
+    const { links, urls } = linksFor(store);
+
+    links.viewCpuProfile();
+
+    expect(urls()[0]!.searchParams.getAll("host")).toEqual(["host-a", "host-b"]);
+  });
+
+  it("keeps every host selected in the Raw tab", () => {
+    const store = loadedStore();
+    store.update("ui", { tab: "raw" });
+    const { links, urls } = linksFor(store, allKeys);
+
+    links.viewSelected();
+
+    expect(urls()[0]!.searchParams.getAll("s_host")).toEqual(["host-a", "host-b"]);
   });
 });

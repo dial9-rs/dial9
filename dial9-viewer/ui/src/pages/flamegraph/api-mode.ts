@@ -43,9 +43,29 @@ import { buildApiUrl, buildBrowserQuery, seedFacetState, type ApiQueryState } fr
 import { createApiInspectSync } from "./view-state.js";
 
 /** One accumulated facet: display label + monotonically-unioned values. */
-interface AvailFacet {
+export interface AvailFacet {
   label: string;
   values: Set<string>;
+}
+
+/**
+ * Union one response's facets into `facets`. Host options also get `seedHosts`:
+ * the link's hosts plus every `scope.matched_hosts` seen so far.
+ */
+export function accumulateFacets(
+  facets: Record<string, AvailFacet>,
+  meta: Pick<FlamegraphMetadata, "facets" | "scope">,
+  seedHosts: Set<string>,
+): void {
+  for (const f of meta.facets || []) {
+    const acc = (facets[f.name] ??= { label: f.label, values: new Set() });
+    for (const v of f.values) acc.values.add(v);
+  }
+  for (const h of meta.scope.matched_hosts ?? []) seedHosts.add(h);
+  const hostFacet = facets["host"];
+  if (hostFacet) {
+    for (const h of seedHosts) hostFacet.values.add(h);
+  }
 }
 
 /**
@@ -199,16 +219,10 @@ export function runApiMode(params: URLSearchParams, els: PageEls): void {
   // you could never get back to "All"). Seeded with the original scope hosts so
   // the selector is correct before the first response.
   const availFacets: Record<string, AvailFacet> = {};
+  const seedHosts = new Set(originalHosts);
   let renderedFacetKey: string | null = null;
   function renderFacets(meta: FlamegraphMetadata): void {
-    for (const f of meta.facets || []) {
-      const acc = (availFacets[f.name] ??= { label: f.label, values: new Set() });
-      for (const v of f.values) acc.values.add(v);
-    }
-    const hostFacet = availFacets["host"];
-    if (hostFacet) {
-      for (const h of originalHosts) hostFacet.values.add(h);
-    }
+    accumulateFacets(availFacets, meta, seedHosts);
 
     const key = JSON.stringify(
       Object.fromEntries(

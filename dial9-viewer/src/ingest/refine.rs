@@ -16,7 +16,7 @@
 //! in-flight folds), and re-folding is safe by idempotency. See `CONTEXT.md` ("Refinement
 //! loop") for the vocabulary.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use dial9_core::rate_limited;
@@ -116,9 +116,9 @@ pub(crate) struct Resolved {
     pub files_matched: usize,
     /// Total bytes of the matched set (for the coverage block).
     pub total_bytes: u64,
-    /// Distinct hosts across the full matched set (the scope's fleet breadth, for
-    /// the coverage block's fleet-representativeness badge).
-    pub hosts_matched: usize,
+    /// Sorted distinct hosts across the full matched set, for the flamegraph's
+    /// host options. [`Resolved::hosts_matched`] is its length.
+    pub matched_hosts: Vec<String>,
 }
 
 impl Resolved {
@@ -153,6 +153,12 @@ impl Resolved {
     /// Number of files in the deterministic prefix eligible for new fold work.
     pub fn fold_work_cap(&self) -> usize {
         self.capped.len()
+    }
+
+    /// Distinct hosts across the full matched set (the scope's fleet breadth,
+    /// for the coverage block's fleet-representativeness badge).
+    pub fn hosts_matched(&self) -> usize {
+        self.matched_hosts.len()
     }
 
     /// How many matched files have been successfully merged into this stream.
@@ -206,7 +212,7 @@ impl Resolved {
             folded,
             files_matched,
             total_bytes: 0,
-            hosts_matched: 0,
+            matched_hosts: Vec::new(),
         }
     }
 }
@@ -341,15 +347,16 @@ pub(crate) async fn resolve(agg: &AggContext, scope: &Scope, opts: RefineOpts) -
     let files_matched = ordered.len();
     // Fleet breadth of the matched set: distinct hosts across every matched file
     // (not just the capped prefix), so coverage can report sample-vs-fleet spread.
-    let hosts_matched = ordered
+    let matched_hosts: Vec<String> = ordered
         .iter()
         .map(|(_, full)| aggregate::host_of(full))
-        .collect::<HashSet<_>>()
-        .len();
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     tracing::info!(
         total_listed,
         files_matched,
-        hosts_matched,
+        hosts_matched = matched_hosts.len(),
         sample_matched = ?ordered.iter().take(3).map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
         "resolve: scope filter result"
     );
@@ -384,7 +391,7 @@ pub(crate) async fn resolve(agg: &AggContext, scope: &Scope, opts: RefineOpts) -
         folded,
         files_matched,
         total_bytes,
-        hosts_matched,
+        matched_hosts,
     })
 }
 
@@ -787,7 +794,7 @@ mod tests {
             folded: folded.clone(),
             files_matched: 4,
             total_bytes: 0,
-            hosts_matched: 4,
+            matched_hosts: Vec::new(),
         };
 
         assert_eq!(

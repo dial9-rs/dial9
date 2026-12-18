@@ -200,6 +200,10 @@ pub struct ScopeEcho {
     pub service: Option<String>,
     /// The host filter the query was scoped to (empty = all hosts).
     pub hosts: Vec<String>,
+    /// Every host in the matched scope, for the host picker. Sent on a
+    /// stream's first tree event only.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub matched_hosts: Vec<String>,
     pub start_ns: Option<i64>,
     pub end_ns: Option<i64>,
     /// Active poll-duration band (nanoseconds, inclusive), echoed so the header
@@ -991,6 +995,7 @@ struct FlamegraphSink {
     ctx: StreamCtx,
     accum: FlamegraphAccum,
     partial_cadence: PartialTreeCadence,
+    matched_hosts_sent: Cell<bool>,
 }
 
 impl FlamegraphSink {
@@ -1014,9 +1019,12 @@ impl FlamegraphSink {
         )
     }
 
-    fn tree_event(&self, coverage: Coverage, kind: TreeEventKind) -> Event {
+    fn tree_event(&self, resolved: &Resolved, coverage: Coverage, kind: TreeEventKind) -> Event {
         let snap = self.accum.snapshot();
-        let resp = build_response(&self.ctx, &snap, coverage, kind);
+        let mut resp = build_response(&self.ctx, &snap, coverage, kind);
+        if !self.matched_hosts_sent.replace(true) {
+            resp.metadata.scope.matched_hosts = resolved.matched_hosts.clone();
+        }
         flamegraph_json_event(&resp)
     }
 }
@@ -1137,14 +1145,14 @@ impl fold_stream::FoldSink for FlamegraphSink {
                     .partial_cadence
                     .should_emit(files_folded, self.accum.total_samples()) =>
             {
-                self.tree_event(coverage, TreeEventKind::Partial)
+                self.tree_event(resolved, coverage, TreeEventKind::Partial)
             }
             WireFormat::FlatV1 => flamegraph_json_event(&FlamegraphCoverage {
                 kind: "coverage",
                 total_samples: self.accum.total_samples(),
                 coverage,
             }),
-            WireFormat::Legacy => self.tree_event(coverage, TreeEventKind::Final),
+            WireFormat::Legacy => self.tree_event(resolved, coverage, TreeEventKind::Final),
         }
     }
 
@@ -1166,7 +1174,7 @@ impl fold_stream::FoldSink for FlamegraphSink {
                 hosts_folded,
                 errors,
             );
-            self.tree_event(coverage, TreeEventKind::Final)
+            self.tree_event(resolved, coverage, TreeEventKind::Final)
         })
     }
 }
@@ -1213,6 +1221,7 @@ fn flamegraph_stream(
             ctx,
             accum,
             partial_cadence: PartialTreeCadence::new(),
+            matched_hosts_sent: Cell::new(false),
         },
     )
 }
@@ -1263,6 +1272,7 @@ fn build_response(
             scope: ScopeEcho {
                 service: ctx.service.clone(),
                 hosts: ctx.hosts.clone(),
+                matched_hosts: Vec::new(),
                 start_ns: ctx.start_ns,
                 end_ns: ctx.end_ns,
                 min_poll_ns: ctx.min_poll_ns,

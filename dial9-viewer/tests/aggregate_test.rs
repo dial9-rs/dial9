@@ -1430,6 +1430,41 @@ async fn multi_host_scope_matches_union() {
     assert_eq!(cov3.hosts_matched, 3, "3 hosts in the matched set");
 }
 
+/// `metadata.scope.matched_hosts` from a raw event body, by string search like
+/// the facet reader above.
+fn matched_hosts(body: &str) -> Option<Vec<String>> {
+    let start = body.find("\"matched_hosts\":")? + "\"matched_hosts\":".len();
+    let len = body[start..].find(']')? + 1;
+    Some(serde_json::from_str(&body[start..start + len]).unwrap())
+}
+
+/// The first tree event lists every matched host, sorted, so the Host picker is
+/// complete before files fold; later tree events omit it.
+#[tokio::test]
+async fn first_tree_event_lists_matched_hosts() {
+    let fs = tempfile::tempdir().unwrap();
+    std::fs::create_dir(fs.path().join("src-bucket")).unwrap();
+    std::fs::create_dir(fs.path().join("out-bucket")).unwrap();
+    let uploader = fake_s3_client(fs.path());
+    seed_fleet(&uploader, "src-bucket", &mini_trace_gz()).await; // host-a..d
+    let base = start_agg_server(fs.path(), "src-bucket", "out-bucket", 60).await;
+
+    let lists: Vec<_> = stream(&reqwest::Client::new(), &base, "service=shale")
+        .await
+        .iter()
+        .filter(|e| e.body.contains("\"metadata\":"))
+        .map(|e| matched_hosts(&e.body))
+        .collect();
+    let all = ["host-a", "host-b", "host-c", "host-d"]
+        .map(String::from)
+        .to_vec();
+    assert_eq!(lists.first(), Some(&Some(all)), "{lists:?}");
+    assert!(
+        lists.len() >= 2 && lists[1..].iter().all(Option::is_none),
+        "{lists:?}"
+    );
+}
+
 /// `/api/config` advertises `aggregation_enabled: true` when the server runs
 /// the refinement loop, so the client knows to drive the sampled path.
 #[tokio::test]
