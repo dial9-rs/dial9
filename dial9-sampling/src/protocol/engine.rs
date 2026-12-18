@@ -533,12 +533,17 @@ pub(crate) async fn prepare_using(
     // same position, whether every process stopped or the leader exited before
     // publishing an estimate: the first process to take the lease over profiles.
     let mut unconditional = false;
+    let mut abandoned_claim = None;
     let lapsed = observed.as_ref().filter(|o| {
         reason == DecisionReason::UnsettledRoster
             && claimable(o, &config, store.as_ref(), clock.now())
     });
     if reason == DecisionReason::MissingRoster || lapsed.is_some() {
-        match claim_roster(&config, store.as_ref(), clock.as_ref(), lapsed, deadline).await {
+        let claim = claim_roster(&config, store.as_ref(), clock.as_ref(), lapsed, deadline).await;
+        // An unconfirmed write may still commit. A process that is not recording
+        // hands such a lease back rather than lead a pool it does not profile.
+        abandoned_claim = claim.unconfirmed.filter(|_| !recording);
+        match claim.outcome {
             Ok(Some(Decoded::Roster(claimed))) => {
                 unconditional = true;
                 recording = true;
@@ -593,7 +598,7 @@ pub(crate) async fn prepare_using(
         signal,
         authoritative,
     ) {
-        Ok(worker) => worker,
+        Ok(worker) => worker.handing_back(abandoned_claim),
         Err(error) => {
             return PreparedSampling::disabled(
                 DecisionReason::store_failure(error.to_string()),
@@ -655,36 +660,59 @@ pub(crate) async fn prepare_using(
     }
 }
 
+/// A startup claim. `None` means another process won.
+struct Claim {
+    outcome: Result<Option<Decoded>, StoreError>,
+    /// The claimed roster's revision unless its write was confirmed, since an
+    /// unconfirmed write can still commit after startup stops waiting for it.
+    unconfirmed: Option<String>,
+}
+impl From<StoreError> for Claim {
+    fn from(error: StoreError) -> Self {
+        Self {
+            outcome: Err(error),
+            unconfirmed: None,
+        }
+    }
+}
+
 /// Within the startup deadline, creates a missing roster or takes over `lapsed`
-/// with one conditional write, as an election would. `None` means another
-/// process won.
+/// with one conditional write, as an election would.
 async fn claim_roster(
     config: &Config,
     store: &dyn SamplingStore,
     clock: &dyn Clock,
     lapsed: Option<&Observed>,
     deadline: Instant,
-) -> Result<Option<Decoded>, StoreError> {
+) -> Claim {
     let (mut roster, previous) = match lapsed {
-        None => (
-            Roster::created(config, &config.invocation_id, millis(clock.now())?),
-            None,
-        ),
+        None => match millis(clock.now()) {
+            Ok(now) => (Roster::created(config, &config.invocation_id, now), None),
+            Err(error) => return error.into(),
+        },
         Some(observed) => {
             let mut roster = observed.roster.clone();
             roster.released = false;
             (roster, Some(&observed.version))
         }
     };
-    roster.mutate(&config.invocation_id)?;
-    tokio::time::timeout_at(deadline, replace(config, store, clock, &roster, previous))
-        .await
-        .map_err(|_| {
-            StoreError::new(
-                StoreErrorKind::unavailable(),
-                "startup deadline expired while claiming the roster",
-            )
-        })?
+    if let Err(error) = roster.mutate(&config.invocation_id) {
+        return error.into();
+    }
+    let outcome =
+        tokio::time::timeout_at(deadline, replace(config, store, clock, &roster, previous))
+            .await
+            .unwrap_or_else(|_| {
+                Err(StoreError::new(
+                    StoreErrorKind::unavailable(),
+                    "startup deadline expired while claiming the roster",
+                ))
+            });
+    let confirmed = matches!(outcome, Ok(Some(Decoded::Roster(_))));
+    Claim {
+        outcome,
+        unconfirmed: (!confirmed).then_some(roster.revision),
+    }
 }
 
 // Catch a maintenance panic while retaining the driver so its report jobs can
@@ -762,6 +790,9 @@ struct Worker {
     cache: watch::Sender<Cache>,
     next_pass_ms: u64,
     election_needed: bool,
+    // The revision of an unconfirmed startup claim by this process, which fell
+    // back to not recording. If that write commits anyway, the lease goes back.
+    abandoned_claim: Option<String>,
 }
 impl Worker {
     fn new(
@@ -804,10 +835,25 @@ impl Worker {
             cache,
             next_pass_ms: born_ms,
             election_needed,
+            abandoned_claim: None,
         })
+    }
+    fn handing_back(mut self, abandoned_claim: Option<String>) -> Self {
+        self.abandoned_claim = abandoned_claim;
+        self
     }
     fn now(&self) -> Result<u64, StoreError> {
         millis(self.clock.now())
+    }
+    fn abandoned(&self, observed: &Observed) -> bool {
+        self.abandoned_claim.as_ref() == Some(&observed.roster.revision)
+    }
+    /// Whether this process should try to take `observed` over. It leaves a lease
+    /// it handed back, or has yet to, for a starting process to claim.
+    fn electable(&self, observed: &Observed, now: SystemTime) -> bool {
+        claimable(observed, &self.config, self.store.as_ref(), now)
+            && !self.abandoned(observed)
+            && !(observed.roster.released && observed.roster.holder == self.config.invocation_id)
     }
     fn learn(&mut self, incoming: Option<Decoded>) {
         publish_cache(&self.cache, incoming);
@@ -839,12 +885,13 @@ impl Worker {
             && let Some(current) = &observed
             && current.roster.holder == self.config.invocation_id
             && !claimable(current, &self.config, self.store.as_ref(), self.clock.now())
+            && !self.abandoned(current)
         {
             self.leader = Some(current.clone());
         }
         self.election_needed = observed
             .as_ref()
-            .is_none_or(|o| claimable(o, &self.config, self.store.as_ref(), self.clock.now()));
+            .is_none_or(|o| self.electable(o, self.clock.now()));
         self.observed = observed;
     }
     async fn read_roster(&self) -> Result<Option<Decoded>, StoreError> {
@@ -878,21 +925,42 @@ impl Worker {
             None => Ok(None),
         }
     }
+    /// Writes `leader`'s roster back with its lease released.
+    async fn write_release(&self, leader: &Observed) -> Result<Option<Observed>, StoreError> {
+        let mut roster = leader.roster.clone();
+        roster.released = true;
+        roster.mutate(&self.config.invocation_id)?;
+        self.replace(&roster, Some(&leader.version)).await
+    }
     /// Gives up a held lease on clean exit so a successor need not wait for expiry.
     async fn release(&mut self) {
         let Some(leader) = self.leader.take() else {
             return;
         };
-        let mut roster = leader.roster.clone();
-        roster.released = true;
-        if let Err(error) = roster.mutate(&self.config.invocation_id) {
-            tracing::warn!(%error, "could not release sampling roster lease");
-            return;
-        }
-        match self.replace(&roster, Some(&leader.version)).await {
+        match self.write_release(&leader).await {
             Ok(Some(_)) => tracing::debug!("released sampling roster lease"),
             Ok(None) => tracing::debug!("sampling roster lease was already superseded"),
             Err(error) => tracing::warn!(%error, "could not release sampling roster lease"),
+        }
+    }
+    /// Releases the lease of an abandoned startup claim that committed after all,
+    /// so the next process to start can claim it and profile. A failed release
+    /// is retried on a later wake; the claim's lease is never renewed, so at
+    /// worst it lapses.
+    async fn hand_back(&mut self, claim: &Observed) {
+        match self.write_release(claim).await {
+            Ok(Some(released)) => {
+                tracing::debug!(
+                    "handed back a sampling roster lease claimed after startup gave up"
+                );
+                self.learn(Some(Decoded::Roster(released)));
+            }
+            Ok(None) => tracing::debug!("abandoned sampling roster claim was already superseded"),
+            Err(error) => {
+                rate_limited!(Duration::from_secs(60), {
+                    tracing::warn!(%error, "could not hand back sampling roster lease");
+                });
+            }
         }
     }
     async fn election(&mut self) -> Result<(), StoreError> {
@@ -906,7 +974,7 @@ impl Worker {
         // One authoritative re-read after backoff, then one CAS. No immediate retry loop.
         let now = self.clock.now();
         let (mut roster, previous) = match self.read_roster().await? {
-            Some(Decoded::Roster(o)) if !claimable(&o, &self.config, self.store.as_ref(), now) => {
+            Some(Decoded::Roster(o)) if !self.electable(&o, now) => {
                 self.learn(Some(Decoded::Roster(o)));
                 return Ok(());
             }
@@ -1033,6 +1101,17 @@ impl Worker {
                 rate_limited!(Duration::from_secs(60), {
                     tracing::warn!(%error, "sampling election failed");
                 });
+            }
+            if let Some(claim) = self
+                .observed
+                .as_ref()
+                .filter(|o| {
+                    self.abandoned(o)
+                        && !claimable(o, &self.config, self.store.as_ref(), self.clock.now())
+                })
+                .cloned()
+            {
+                self.hand_back(&claim).await;
             }
             if self.leader.is_some() && self.now()? >= self.next_pass_ms {
                 if let Err(error) = self.leader_pass().await {
