@@ -493,7 +493,7 @@ fn snapshot_event(
             // tokio-stats counts folded files, not samples, as its "folded" unit.
             samples_folded: files_folded,
             total_bytes: ctx.resolved.total_bytes,
-            hosts_matched: ctx.resolved.hosts_matched,
+            hosts_matched: ctx.resolved.hosts_matched(),
             hosts_folded: ctx.resolved.capped_folded_hosts(folded),
             fold_errors: errors.count,
             fold_error_sample: errors.sample.clone(),

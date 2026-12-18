@@ -149,7 +149,7 @@ pub(crate) fn coverage_from(
         fold_work_cap: resolved.fold_work_cap(),
         samples_folded,
         total_bytes: resolved.total_bytes,
-        hosts_matched: resolved.hosts_matched,
+        hosts_matched: resolved.hosts_matched(),
         hosts_folded,
         fold_errors: errors.count,
         fold_error_sample: errors.sample.clone(),

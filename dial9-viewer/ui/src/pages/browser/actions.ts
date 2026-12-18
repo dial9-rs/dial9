@@ -429,6 +429,7 @@ export function createActions(store: BrowserStore, els: BrowserEls): BrowserActi
       store.update("browse", {
         serviceMetadata,
         segments,
+        listingTruncated: Boolean(result.truncated),
         allRows,
         rows: filterHostRows(allRows, store.getState().browse.hostFilter),
         unfocusedRows: null,

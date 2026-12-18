@@ -197,7 +197,7 @@ Apply/facet change, so Back walks the filter history:
 | `bucket` | string | S3 scope bucket. |
 | `prefix` | string | S3 scope key prefix. |
 | `service` | string | Scope service name. |
-| `host` | string, **repeatable** | Scope host filter. |
+| `host` | string, **repeatable** | Scope host filter. Absent means every host the server finds in the window when the link opens. |
 | `start_ns` | epoch ns | Scope window start (seeds the UTC picker). |
 | `end_ns` | epoch ns | Scope window end. |
 | `source` | `cpu` (default) etc. | Facet filter: sample source. |
@@ -248,7 +248,7 @@ values are ignored. Temporary hover, pinned details and dialogs are not shared.
 | `credential_mode` | `ambient` \| `role` \| `literal` | Credential identity mode. Literal secret values remain tab-scoped and are never serialized. |
 | `prefix` | string | Source key prefix. |
 | `service` | string | Source service filter. |
-| `host` | string, **repeatable** | Exact source host filters. |
+| `host` | string, **repeatable** | Exact source host filters. Absent means every host the server finds in the window when the link opens. |
 | `start_ns` | epoch ns | Occurrence-window start. |
 | `end_ns` | epoch ns | Occurrence-window end. |
 | `span_type_uid` | exact span-type ID | Selected callsite. |

@@ -150,6 +150,8 @@ export interface BrowseSlice {
   /** Truncation warning banner text; null = hidden. */
   warning: string | null;
   segments: readonly HeatmapSegment[];
+  /** The listing behind `segments` hit the server's cap, so hosts may be missing. */
+  listingTruncated: boolean;
   /** Complete host rows before the local host filter or focus is applied. */
   allRows: readonly HeatmapRow[];
   hostFilter: string;
@@ -265,6 +267,7 @@ export function initialBrowserState(): BrowserState {
       },
       warning: null,
       segments: [],
+      listingTruncated: false,
       allRows: [],
       hostFilter: "",
       rows: [],

@@ -235,7 +235,8 @@ the UI renders the toolbar from that array.
 ```
 
 `files_folded` climbs monotonically across events until it reaches the cap, at
-which point the server closes the stream.
+which point the server closes the stream. The first tree event's `scope` also
+lists every matched host as `matched_hosts`.
 
 ### `GET /api/tokio-stats`
 

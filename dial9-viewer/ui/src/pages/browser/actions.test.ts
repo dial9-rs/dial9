@@ -349,6 +349,23 @@ describe("URL service loading", () => {
     ]);
   });
 
+  it("records a truncated browse listing", async () => {
+    vi.stubGlobal("history", { replaceState: vi.fn(), pushState: vi.fn() });
+    vi.stubGlobal("window", {
+      location: { pathname: "/browser.html" },
+      Dial9Creds: undefined,
+      Dial9UrlState: { serialize: () => "" },
+    });
+    vi.stubGlobal("alert", vi.fn());
+    const body = JSON.stringify({ objects: [{ key: "opaque", size: 1 }], truncated: true });
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(body, { status: 200 })));
+
+    const store = createBrowserStore();
+    await createActions(store, browserEls("checkout-api")).discoverServices();
+
+    expect(store.getState().browse.listingTruncated).toBe(true);
+  });
+
   it("skips discovery, preserves the service, and reloads an unlisted history service", async () => {
     const replaceState = vi.fn();
     vi.stubGlobal("history", { replaceState, pushState: vi.fn() });
