@@ -20,12 +20,14 @@ import {
   symbolizeChain,
   deduplicateSamples,
   deriveBlockInPlaceGaps,
+  deriveCompleteWindow,
 } from "../../trace_parser.js";
 import type {
   ParsedTrace,
   TraceEvent,
   CpuSample,
   BlockInPlaceGap,
+  CompleteWindow,
   SymbolFrame,
 } from "../../trace_parser.js";
 import {
@@ -187,6 +189,10 @@ export async function probeParser(list: string[]): Promise<ParsedTrace> {
     trace.cpuSamples
   );
   void rederived;
+  const window: CompleteWindow | null | undefined = trace.completeWindow;
+  if (window != null) void (window.start + window.end);
+  const rewindowed: CompleteWindow | null = deriveCompleteWindow(trace.events, true);
+  void rewindowed;
   for (const e of trace.events) {
     if (e.eventType === EVENT_TYPES.WorkerPark && e.tid !== undefined) {
       const tid: number = e.tid; // optional -> narrowed
@@ -271,7 +277,9 @@ export function probeAnalysis(trace: ParsedTrace): void {
   const firstSample = activeTasks[0];
   if (firstSample !== undefined) void (firstSample.t + firstSample.count);
 
-  const schedDelays = computeSchedulingDelays(workerSpans, workerIds, spanResult.wakesByTask);
+  const schedDelays = computeSchedulingDelays(workerSpans, workerIds, spanResult.wakesByTask, {
+    completeWindow: trace.completeWindow ?? null,
+  });
   const pointsOfInterest = filterPointsOfInterest("long-poll", workerSpans, workerIds, schedDelays, {
     hasSchedWait: trace.hasSchedWait,
     sortByWorst: true,

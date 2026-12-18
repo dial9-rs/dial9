@@ -25,6 +25,8 @@ declare module "*/trace_parser.js" {
    * Samples falling inside a block-in-place gap are rewritten to this value.
    */
   export const OFF_WORKER_WORKER_ID: number;
+  /** Version of the `.d9-cache` format; older cache files are re-parsed. */
+  export const TRACE_CACHE_VERSION: number;
 
   /**
    * A normalized runtime event. The parser materializes every field with a
@@ -247,6 +249,15 @@ declare module "*/trace_parser.js" {
     count: number;
   }
 
+  /** The span (ns) in which every worker's event stream is present. */
+  export interface CompleteWindow {
+    start: number;
+    end: number;
+    /** Sorted ends of polls whose start is not loaded (a worker's leading
+     *  PollEnd). Readiness at or before one cannot explain a poll after it. */
+    cutPollEnds?: number[];
+  }
+
   /**
    * A detected block-in-place handoff interval. Worker attribution inside
    * [startNs, endNs) is unknowable: samples in the gap have workerId
@@ -275,6 +286,18 @@ declare module "*/trace_parser.js" {
     displayMinTs?: number | null;
     displayMaxTs?: number | null;
     truncated: boolean;
+    /**
+     * The span (ns) in which every worker's event stream is present. Set when
+     * an edge of the load is ragged (the first or last file was sealed
+     * incomplete, the parse was capped, the bytes were cut mid-frame, or a
+     * `startTime` filter), so some workers' events there may be missing, or
+     * when a worker's first event is a PollEnd (a poll whose start is not
+     * loaded, listed in `cutPollEnds`); null (or absent, in older parsed
+     * caches) otherwise. An unbounded edge is `-Number.MAX_VALUE` /
+     * `Number.MAX_VALUE`. `start >= end` when no instant has every worker in
+     * view. Readiness-to-poll pairings outside it are not inferred.
+     */
+    completeWindow?: CompleteWindow | null;
     timeFiltered: boolean;
     /** Time-range filter bounds (ns); null when unfiltered. */
     filterStartTime: number | null;
@@ -586,4 +609,31 @@ declare module "*/trace_parser.js" {
     events: readonly TraceEvent[],
     cpuSamples: CpuSample[]
   ): BlockInPlaceGap[];
+
+  /**
+   * The span in which every worker's event stream is present, or null when
+   * nothing bounds it. `ragged: true` means both edges; `openTs` (the first
+   * file's first ClockSync) can only widen a ragged head. On any load, a
+   * worker whose first event is a PollEnd (a poll whose start is not here)
+   * adds that time to `cutPollEnds`. A listed runtime (`runtimeWorkers`, the
+   * writer's `runtime.<name>` lists) with some but not all workers here
+   * closes a ragged tail and moves a ragged head to `openTs` (or past every
+   * event without it).
+   */
+  export function deriveCompleteWindow(
+    events:
+      | readonly Pick<TraceEvent, "eventType" | "timestamp" | "workerId">[]
+      | {
+          readonly eventType: ArrayLike<number>;
+          readonly ts: ArrayLike<number>;
+          readonly workerId: ArrayLike<number>;
+          readonly length: number;
+        },
+    ragged: boolean | { head: boolean; tail: boolean },
+    openTs?: number | null,
+    runtimeWorkers?: Iterable<ArrayLike<number>> | null,
+    /** Each worker's [first, last] event before a time filter: the edges and
+     *  the runtime check use it; cut polls still come from `events`. */
+    workerStreams?: ReadonlyMap<number, readonly [number, number]> | null
+  ): CompleteWindow | null;
 }

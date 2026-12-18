@@ -36,12 +36,13 @@ interface DirParseOpts {
   onParseProgress?: (p: unknown) => void;
 }
 
-const { parseTrace, EVENT_TYPES } = require("../../trace_parser.js") as {
+const { parseTrace, EVENT_TYPES, TRACE_CACHE_VERSION } = require("../../trace_parser.js") as {
   parseTrace: (
     input: string | Buffer,
     opts?: DirParseOpts,
   ) => AsyncIterable<ParsedTraceLoose> & Promise<ParsedTraceLoose>;
   EVENT_TYPES: Record<string, number>;
+  TRACE_CACHE_VERSION: number;
 };
 
 const { buildWorkerSpans, attachCpuSamples, computeSchedulingDelays } =
@@ -234,6 +235,34 @@ describe("directory parsing", { timeout: 120_000 }, () => {
       for (const k of caps) {
         expect(legacy[k], `backfill: ${k} re-derived`).toBe(cold[k]);
       }
+    } finally {
+      cleanup(dir);
+    }
+  });
+
+  // ── The complete window survives the cache; older cache formats re-parse ──
+  it("cached complete window", async () => {
+    const dir = setupDir(1);
+    try {
+      const cold = await first(demoPath);
+      const warm = await first(dir);
+      expect(warm.completeWindow, "cache: completeWindow preserved").toEqual(cold.completeWindow);
+
+      // A cache file written before the format version: no `v`, no window.
+      const cacheDir = path.join(dir, ".d9-cache");
+      const cp = path.join(cacheDir, fs.readdirSync(cacheDir)[0]!);
+      const lines = fs.readFileSync(cp, "utf8").split("\n");
+      const meta = JSON.parse(lines[0]!) as { t: string; v?: number; d: Record<string, unknown> };
+      delete meta.d.completeWindow;
+      lines[0] = JSON.stringify({ t: meta.t, d: meta.d });
+      fs.writeFileSync(cp, lines.join("\n"));
+
+      const reparsed = await first(dir);
+      expect(reparsed.completeWindow, "old cache: re-parsed").toEqual(cold.completeWindow);
+      expect(
+        fs.readFileSync(cp, "utf8").startsWith(`{"t":"m","v":${TRACE_CACHE_VERSION},`),
+        "old cache: rewritten in the current format",
+      ).toBe(true);
     } finally {
       cleanup(dir);
     }

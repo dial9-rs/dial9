@@ -154,11 +154,12 @@ export function sharedDetectorInputs(trace: ParsedTrace): DetectorInputs {
   const lanes = laneSource(columnarWorkerStoreFor(trace), spanResult.workerSpans);
   const schedDelays = measureSpan("schedDelays", () =>
     lanes.columnar
-      ? lanes.store.schedulingDelays(workerIds, spanResult.wakeIndex)
+      ? lanes.store.schedulingDelays(workerIds, spanResult.wakeIndex, trace.completeWindow ?? null)
       : computeSchedulingDelays(
           lanes.workerSpans,
           workerIds,
           spanResult.wakesByTask ?? {},
+          { completeWindow: trace.completeWindow ?? null },
         ),
   );
 
@@ -239,7 +240,9 @@ export async function warmDerived(
   workerSpansCache.set(trace, spanResult);
 
   const workerIds = lifecycleWorkerIds(trace);
-  const delays = result.store.schedulingDelaysChunked(workerIds, result.wakeIndex);
+  const delays = result.store.schedulingDelaysChunked(
+    workerIds, result.wakeIndex, trace.completeWindow ?? null,
+  );
   let d = delays.next();
   while (!d.done) {
     onProgress(RECONSTRUCT_SHARE + d.value * (1 - RECONSTRUCT_SHARE));
