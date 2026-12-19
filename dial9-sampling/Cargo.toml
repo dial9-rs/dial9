@@ -43,6 +43,7 @@ dial9-core = { workspace = true, features = ["_shuttle"] }
 tokio = { version = "1", features = ["macros", "test-util", "rt-multi-thread"] }
 rstest = "0.26"
 shuttle = { workspace = true }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 
 [lints.rust]
 unsafe_code = "forbid"
