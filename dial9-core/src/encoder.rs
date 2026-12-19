@@ -12,6 +12,7 @@ use crate::primitives::sync::{Arc, Mutex, Weak};
 use ahash::AHashMap;
 use dial9_trace_format::encoder::Encoder;
 use dial9_trace_format::{InternedStackFrames, InternedString};
+use std::cell::Cell;
 use std::panic::Location;
 use std::time::Duration;
 
@@ -175,6 +176,8 @@ pub trait Encodable {
     /// Each `encode` call is counted as one event for buffer flush decisions;
     /// calling `encode` multiple times will produce multiple wire events but
     /// only one event will be counted.
+    ///
+    /// Events recorded on the same thread while `encode` runs are dropped.
     fn encode(&self, encoder: &mut ThreadLocalEncoder<'_>);
 }
 
@@ -345,15 +348,34 @@ pub(crate) struct TlBufferHandle {
     pub(crate) flush_epoch: FlushEpoch,
 }
 
+/// The current thread's buffer.
+struct TlBuffer {
+    buffer: Arc<Mutex<ThreadLocalBuffer>>,
+    /// Set while this thread holds `buffer`'s lock in [`with_encoder`].
+    locked: Cell<bool>,
+}
+
+/// Clears [`TlBuffer::locked`] when dropped, including on unwind.
+struct UnlockOnDrop<'a>(&'a Cell<bool>);
+
+impl Drop for UnlockOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
 crate::primitives::thread_local! {
-    static BUFFER: Arc<Mutex<ThreadLocalBuffer>> = Arc::new(Mutex::new(ThreadLocalBuffer::new()));
+    static BUFFER: TlBuffer = TlBuffer {
+        buffer: Arc::new(Mutex::new(ThreadLocalBuffer::new())),
+        locked: Cell::new(false),
+    };
 }
 
 /// Drain the current thread's buffer into `collector`, even if not full.
 /// Used at shutdown and before flush cycles to avoid losing events.
 pub(crate) fn drain_to_collector(collector: &CentralCollector) {
-    let drained = BUFFER.try_with(|buf| {
-        let mut buf = match buf.lock() {
+    let drained = BUFFER.try_with(|tl| {
+        let mut buf = match tl.buffer.lock() {
             Ok(guard) => guard,
             Err(_) => {
                 crate::rate_limit::rate_limited!(Duration::from_secs(60), {
@@ -390,8 +412,20 @@ pub(crate) fn with_encoder(
     // `try_with`: a TLS destructor that runs after `BUFFER`'s
     // can still record. `with` would panic, and a panic
     // escaping a TLS destructor aborts the process.
-    let result = BUFFER.try_with(|arc| {
-        let mut buf = match arc.lock() {
+    let result = BUFFER.try_with(|tl| {
+        // `f` can record on this thread again (an `encode` that records, or
+        // an instrumented call the tracing layer sees). Locking again would
+        // deadlock.
+        if tl.locked.replace(true) {
+            crate::rate_limit::rate_limited!(Duration::from_secs(60), {
+                tracing::warn!(
+                    "dial9: event recorded while this thread was encoding another event; dropping it"
+                );
+            });
+            return None;
+        }
+        let _unlock = UnlockOnDrop(&tl.locked);
+        let mut buf = match tl.buffer.lock() {
             Ok(guard) => guard,
             Err(_) => {
                 crate::rate_limit::rate_limited!(Duration::from_secs(60), {
@@ -409,7 +443,7 @@ pub(crate) fn with_encoder(
         }
         if first_call {
             Some(TlBufferHandle {
-                buffer: Arc::downgrade(arc),
+                buffer: Arc::downgrade(&tl.buffer),
                 flush_epoch: buf.flush_epoch.clone(),
             })
         } else {
@@ -588,6 +622,77 @@ mod tests {
         let batch = collector.next().expect("setup event flushed on teardown");
         assert_eq!(batch.event_count(), 1);
         assert!(collector.next().is_none());
+    }
+
+    /// A record made while this thread's buffer is locked (from inside an
+    /// `encode` or a `with_encoder` closure) is dropped instead of
+    /// deadlocking, and the thread keeps recording afterwards.
+    #[cfg(not(shuttle))]
+    #[test]
+    fn record_while_encoding_is_dropped() {
+        /// Records through both entry points while it is being encoded, then
+        /// writes its own event.
+        struct RecordsWhileEncoding {
+            collector: Arc<CentralCollector>,
+            drain_epoch: Arc<AtomicU64>,
+        }
+
+        impl Encodable for RecordsWhileEncoding {
+            fn encode(&self, enc: &mut ThreadLocalEncoder<'_>) {
+                let (collector, epoch) = (&self.collector, &self.drain_epoch);
+                record_encodable_event(&sample_event(), collector, epoch);
+                record_encodable_event(&sample_event(), collector, epoch);
+                with_encoder(
+                    |enc| {
+                        enc.encode(&BorrowedEvent {
+                            timestamp_ns: 1000,
+                            value: "nested",
+                        })
+                    },
+                    collector,
+                    epoch,
+                );
+                enc.encode(&BorrowedEvent {
+                    timestamp_ns: 1000,
+                    value: "outer",
+                });
+            }
+        }
+
+        let collector = Arc::new(CentralCollector::new());
+        let drain_epoch = Arc::new(AtomicU64::new(0));
+        let (c, e) = (collector.clone(), drain_epoch.clone());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let outer = RecordsWhileEncoding {
+                collector: c.clone(),
+                drain_epoch: e.clone(),
+            };
+            record_encodable_event(&outer, &c, &e);
+            with_encoder(
+                |enc| {
+                    outer.encode(enc);
+                    enc.encode(&sample_event());
+                },
+                &c,
+                &e,
+            );
+            record_encodable_event(&sample_event(), &c, &e);
+            drain_to_collector(&c);
+            tx.send(()).unwrap();
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "recording from inside an encode deadlocked the thread"
+        );
+        thread.join().unwrap();
+
+        let mut events = 0;
+        while let Some(batch) = collector.next() {
+            events += batch.event_count();
+        }
+        // Both `outer` events and both `sample_event`s; none of the nested records.
+        assert_eq!(events, 4);
     }
 
     #[test]
