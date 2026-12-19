@@ -149,11 +149,23 @@ impl Config {
     }
 }
 
+/// UTF-8 made only of whitespace, control or zero-width characters (including
+/// a byte-order mark); bytes that are not UTF-8 are never blank.
+pub(crate) fn is_blank(source: &[u8]) -> bool {
+    std::str::from_utf8(source).is_ok_and(|text| {
+        text.chars().all(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || matches!(c, '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}')
+        })
+    })
+}
+
 /// Rejects blank or repeated dimension names and blank values.
 pub(crate) fn validate_dimensions(dimensions: &[(String, String)]) -> Result<(), String> {
     let mut names = std::collections::HashSet::new();
     for (name, value) in dimensions {
-        if name.trim().is_empty() || value.trim().is_empty() || !names.insert(name) {
+        if is_blank(name.as_bytes()) || is_blank(value.as_bytes()) || !names.insert(name) {
             return Err("dimensions must have unique, nonblank names and values".into());
         }
     }

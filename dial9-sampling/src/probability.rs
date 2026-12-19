@@ -58,7 +58,7 @@ impl ProbabilitySampling {
         let source = source.as_ref();
         ProbabilityStartup {
             sampling: self.clone(),
-            draw: (!is_blank(source)).then(|| draw(&self.dimensions, source)),
+            draw: (!protocol::is_blank(source)).then(|| draw(&self.dimensions, source)),
         }
     }
 
@@ -198,18 +198,6 @@ impl ProbabilityStartup {
         };
         application(status)
     }
-}
-
-/// UTF-8 made only of whitespace, control or zero-width characters (including
-/// a byte-order mark); bytes that are not UTF-8 are never blank.
-fn is_blank(source: &[u8]) -> bool {
-    std::str::from_utf8(source).is_ok_and(|text| {
-        text.chars().all(|c| {
-            c.is_whitespace()
-                || c.is_control()
-                || matches!(c, '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}')
-        })
-    })
 }
 
 /// First 8 bytes (big-endian) of SHA-256 over a length-prefixed encoding of the
@@ -511,6 +499,8 @@ mod tests {
     #[rstest::rstest]
     #[case::blank_value(&[("service", " ")])]
     #[case::blank_name(&[(" ", "checkout")])]
+    #[case::zero_width_value(&[("service", "\u{200b}")])]
+    #[case::control_name(&[("\0", "checkout")])]
     #[case::duplicate_name(&[("service", "a"), ("service", "b")])]
     fn invalid_dimensions_are_invalid_even_at_zero(#[case] pairs: &[(&str, &str)]) {
         for probability in [0.0, 1.0] {

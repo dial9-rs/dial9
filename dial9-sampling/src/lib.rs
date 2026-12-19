@@ -129,7 +129,8 @@ where
     /// A probability of zero disables profiling. A probability outside `0..=1`,
     /// NaN, a nonzero probability below `2^-64`, a blank source (unless the
     /// probability is 0 or 1), and a blank or repeated
-    /// dimension name or a blank value are invalid configuration: profiling is
+    /// dimension name or a blank value (empty, or only whitespace, control or
+    /// zero-width characters) are invalid configuration: profiling is
     /// disabled and a warning is logged.
     ///
     /// ```rust

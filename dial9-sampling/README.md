@@ -142,8 +142,8 @@ fn instance_id() -> String {
 - Probabilities below `2^-12` are rounded down to a multiple of `2^-64`, and the weight is the inverse of the rounded
   probability.
 - Neither `0` (off) nor `1` (everyone) needs a source; dimensions are still validated. A probability outside `0..=1`,
-  NaN, a nonzero probability below `2^-64`, a blank source (empty, or only whitespace, control or zero-width
-  characters), or a blank or repeated dimension is invalid configuration: profiling is disabled and a warning is logged.
+  NaN, a nonzero probability below `2^-64`, a blank source or dimension (empty, or only whitespace, control or
+  zero-width characters), or a repeated dimension is invalid configuration: profiling is disabled and a warning is logged.
 
 [`startup_probability`]: https://docs.rs/dial9-sampling/latest/dial9_sampling/struct.SamplingBuilder.html#method.startup_probability
 [`SamplingStatus`]: https://docs.rs/dial9-sampling/latest/dial9_sampling/struct.SamplingStatus.html

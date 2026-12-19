@@ -389,51 +389,51 @@ fn fallback_recorder_controls_and_cleanup(#[case] failure: StartupFailure, #[cas
     assert!(recorder.handle().is_enabled());
 }
 
-#[rstest::rstest]
-#[case(false, "1")]
-#[case(true, "0")]
-fn registered_recorder_emits_evaluated_weight_and_existing_trace_metadata(
-    #[case] after_cleanup: bool,
-    #[case] expected_weight: &str,
-) {
-    #[derive(dial9::format::TraceEvent)]
-    struct SamplingMarker {
-        #[traceevent(timestamp)]
-        timestamp_ns: u64,
+/// The two admission paths, configured so that this process is selected.
+#[derive(Clone, Copy, Debug)]
+enum Startup {
+    Coordinated,
+    Probability,
+}
+
+impl Startup {
+    /// `dial9.sampling.weight` while the invocation is live.
+    fn live_weight(self) -> &'static str {
+        match self {
+            // Assumed population 1, target 1.
+            Self::Coordinated => "1",
+            // Probability 0.25.
+            Self::Probability => "4",
+        }
     }
 
-    let path = std::env::temp_dir().join(format!("sampling-public-{}.bin", ulid::Ulid::new()));
-    let sealed = path.with_extension("0.bin");
-    let recorder = Sampling::builder()
-        .add_dimension("environment", "customer/prod")
-        .num_target_profilers(1)
-        .startup_timeout(Duration::ZERO)
-        .if_failed(StartupFailure::assume_population(1))
-        .build()
-        .with_storage(async { Ok(MemoryStore::new()) })
-        .start_application(|status| {
-            let recorder = dial9_core::recorder::recorder(
-                dial9_core::buffer::DiskBuffer::single_file(&path).unwrap(),
-            )
-            .segment_metadata([("boot_id".into(), "existing-boot-id".into())])
-            .build();
-            status.register_recorder(&recorder);
-            status.register_recorder(&recorder);
-            assert!(recorder.handle().is_enabled(), "registration is idempotent");
-            recorder.handle().record_event(SamplingMarker {
-                timestamp_ns: dial9_core::clock::clock_monotonic_ns(),
-            });
-            if after_cleanup {
-                Some(recorder)
-            } else {
-                recorder.graceful_shutdown(Duration::ZERO);
-                None
+    fn start_application<R>(self, application: impl FnOnce(SamplingStatus) -> R) -> R {
+        match self {
+            Self::Coordinated => Sampling::builder()
+                .add_dimension("environment", "customer/prod")
+                .num_target_profilers(1)
+                .startup_timeout(Duration::ZERO)
+                .if_failed(StartupFailure::assume_population(1))
+                .build()
+                .with_storage(async { Ok(MemoryStore::new()) })
+                .start_application(application),
+            Self::Probability => {
+                let sampling = probability_policy(0.25);
+                let source = selected_source(&sampling);
+                sampling
+                    .with_random_source(source)
+                    .start_application(application)
             }
-        });
-    if let Some(recorder) = recorder {
-        recorder.graceful_shutdown(Duration::ZERO);
+        }
     }
-    let bytes = std::fs::read(&sealed).unwrap();
+}
+
+/// Reads and deletes a sealed segment, returning its merged segment metadata
+/// and the number of clock-sync events.
+fn take_sealed_segment(
+    sealed: &std::path::Path,
+) -> (std::collections::HashMap<String, String>, usize) {
+    let bytes = std::fs::read(sealed).unwrap();
     std::fs::remove_file(sealed).unwrap();
     let mut metadata = std::collections::HashMap::new();
     let mut clock_syncs = 0;
@@ -454,6 +454,55 @@ fn registered_recorder_emits_evaluated_weight_and_existing_trace_metadata(
             }
         })
         .unwrap();
+    (metadata, clock_syncs)
+}
+
+/// Both admission paths write the same metadata keys next to the recorder's
+/// own metadata, and the weight drops to zero once the invocation ends.
+#[rstest::rstest]
+fn registered_recorder_emits_evaluated_weight_and_existing_trace_metadata(
+    #[values(Startup::Coordinated, Startup::Probability)] startup: Startup,
+    #[values(false, true)] after_cleanup: bool,
+) {
+    #[derive(dial9::format::TraceEvent)]
+    struct SamplingMarker {
+        #[traceevent(timestamp)]
+        timestamp_ns: u64,
+    }
+
+    let path = std::env::temp_dir().join(format!("sampling-public-{}.bin", ulid::Ulid::new()));
+    let sealed = path.with_extension("0.bin");
+    let recorder = startup.start_application(|status| {
+        assert!(status.enabled);
+        let recorder = dial9_core::recorder::recorder(
+            dial9_core::buffer::DiskBuffer::single_file(&path).unwrap(),
+        )
+        .segment_metadata([("boot_id".into(), "existing-boot-id".into())])
+        .build();
+        status.register_recorder(&recorder);
+        status.register_recorder(&recorder);
+        assert!(recorder.handle().is_enabled(), "registration is idempotent");
+        recorder.handle().record_event(SamplingMarker {
+            timestamp_ns: dial9_core::clock::clock_monotonic_ns(),
+        });
+        if after_cleanup {
+            Some(recorder)
+        } else {
+            recorder.graceful_shutdown(Duration::ZERO);
+            None
+        }
+    });
+    if let Some(recorder) = recorder {
+        assert!(!recorder.handle().is_enabled(), "cleanup disables");
+        recorder.graceful_shutdown(Duration::ZERO);
+    }
+
+    let (metadata, clock_syncs) = take_sealed_segment(&sealed);
+    let expected_weight = if after_cleanup {
+        "0"
+    } else {
+        startup.live_weight()
+    };
     assert_eq!(metadata["dial9.sampling.weight"], expected_weight);
     assert_eq!(
         metadata["dial9.sampling.pool"],
@@ -465,7 +514,8 @@ fn registered_recorder_emits_evaluated_weight_and_existing_trace_metadata(
             .keys()
             .filter(|key| key.starts_with("dial9.sampling."))
             .count(),
-        2
+        2,
+        "both paths write only the pool and weight keys"
     );
     assert!(clock_syncs > 0);
 }
@@ -664,83 +714,6 @@ fn probability_decision_is_deterministic_per_source() {
     assert_eq!(first, decisions(&sampling.clone()));
     assert_eq!(first, decisions(&probability_policy(0.5)));
     assert!(first.contains(&true) && first.contains(&false));
-}
-
-#[rstest::rstest]
-#[case(false, "4")]
-#[case(true, "0")]
-fn probability_weight_reaches_segment_metadata(
-    #[case] after_cleanup: bool,
-    #[case] expected_weight: &str,
-) {
-    #[derive(dial9::format::TraceEvent)]
-    struct SamplingMarker {
-        #[traceevent(timestamp)]
-        timestamp_ns: u64,
-    }
-
-    let sampling = probability_policy(0.25);
-    let source = selected_source(&sampling);
-    let path = std::env::temp_dir().join(format!("sampling-probability-{}.bin", ulid::Ulid::new()));
-    let sealed = path.with_extension("0.bin");
-    let recorder = sampling
-        .with_random_source(&source)
-        .start_application(|status| {
-            assert!(status.enabled);
-            let recorder = dial9_core::recorder::recorder(
-                dial9_core::buffer::DiskBuffer::single_file(&path).unwrap(),
-            )
-            .segment_metadata([("boot_id".into(), "existing-boot-id".into())])
-            .build();
-            status.register_recorder(&recorder);
-            status.register_recorder(&recorder);
-            assert!(recorder.handle().is_enabled(), "registration is idempotent");
-            recorder.handle().record_event(SamplingMarker {
-                timestamp_ns: dial9_core::clock::clock_monotonic_ns(),
-            });
-            if after_cleanup {
-                Some(recorder)
-            } else {
-                recorder.graceful_shutdown(Duration::ZERO);
-                None
-            }
-        });
-    if let Some(recorder) = recorder {
-        assert!(!recorder.handle().is_enabled(), "cleanup disables");
-        recorder.graceful_shutdown(Duration::ZERO);
-    }
-    let bytes = std::fs::read(&sealed).unwrap();
-    std::fs::remove_file(sealed).unwrap();
-    let mut metadata = std::collections::HashMap::new();
-    dial9::format::Decoder::new(&bytes)
-        .unwrap()
-        .for_each_event(|event| {
-            if event.name == "SegmentMetadataEvent"
-                && let Some(dial9::format::types::FieldValueRef::StringMap(entries)) =
-                    event.fields.first()
-            {
-                metadata.extend(
-                    entries
-                        .iter()
-                        .map(|(key, value)| (key.to_owned(), value.to_owned())),
-                );
-            }
-        })
-        .unwrap();
-    assert_eq!(metadata["dial9.sampling.weight"], expected_weight);
-    assert_eq!(
-        metadata["dial9.sampling.pool"],
-        "environment=customer%2Fprod/"
-    );
-    assert_eq!(metadata["boot_id"], "existing-boot-id");
-    assert_eq!(
-        metadata
-            .keys()
-            .filter(|key| key.starts_with("dial9.sampling."))
-            .count(),
-        2,
-        "the metadata keys are the coordinated path's"
-    );
 }
 
 #[rstest::rstest]
