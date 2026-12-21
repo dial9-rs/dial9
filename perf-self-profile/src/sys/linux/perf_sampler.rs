@@ -414,6 +414,7 @@ impl PerfSamplerImpl {
                 if excludes_kernel(config) {
                     attr.set_exclude_kernel(1);
                     attr.set_exclude_hv(1);
+                    attr.set_exclude_callchain_kernel(1);
                 }
             }
         }
@@ -901,6 +902,9 @@ mod user_pc_tests {
 mod tests {
     use super::*;
 
+    use crate::SamplingMode;
+    use rstest::rstest;
+
     #[test]
     fn filter_callchain_removes_zeros_and_context_markers() {
         let raw = [PERF_CONTEXT_USER, 0x1000, 0, 0x2001, 0];
@@ -954,6 +958,35 @@ mod tests {
         let attr = PerfSamplerImpl::build_attr(&config).expect("build attr");
         assert_eq!(attr.sample_period, 1);
         assert_eq!(attr.wakeup_events, 0);
+    }
+
+    /// User-only events must also exclude kernel callchains. Since Linux a4573a3838ae,
+    /// `perf_event_open` checks kernel profiling privilege for a kernel callchain even with
+    /// `exclude_kernel` set, so these events would fail under `perf_event_paranoid` 2.
+    #[rstest]
+    #[case::cpu_clock(EventSource::SwCpuClock, SamplingMode::FrequencyHz(99), false, true)]
+    #[case::task_clock(EventSource::SwTaskClock, SamplingMode::FrequencyHz(99), false, true)]
+    #[case::hw_cycles(EventSource::HwCpuCycles, SamplingMode::FrequencyHz(99), false, true)]
+    #[case::cpu_kernel(EventSource::SwCpuClock, SamplingMode::FrequencyHz(99), true, false)]
+    #[case::ctxsw(EventSource::SwContextSwitches, SamplingMode::Period(1), false, false)]
+    #[case::tracepoint(EventSource::Tracepoint(0), SamplingMode::Period(1), false, false)]
+    fn user_only_events_exclude_kernel_callchains(
+        #[case] source: EventSource,
+        #[case] sampling: SamplingMode,
+        #[case] include_kernel: bool,
+        #[case] user_only: bool,
+    ) {
+        let config = SamplerConfig::default()
+            .event_source(source)
+            .sampling(sampling)
+            .include_kernel(include_kernel);
+        assert_eq!(excludes_kernel(&config), user_only);
+        let attr = PerfSamplerImpl::build_attr(&config).expect("build attr");
+        assert_ne!(attr.sample_type & PERF_SAMPLE_CALLCHAIN as u64, 0);
+        let user_only = u64::from(user_only);
+        assert_eq!(attr.exclude_kernel(), user_only);
+        assert_eq!(attr.exclude_hv(), user_only);
+        assert_eq!(attr.exclude_callchain_kernel(), user_only);
     }
 
     #[test]
