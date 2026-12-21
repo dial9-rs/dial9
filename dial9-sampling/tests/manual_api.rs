@@ -389,51 +389,51 @@ fn fallback_recorder_controls_and_cleanup(#[case] failure: StartupFailure, #[cas
     assert!(recorder.handle().is_enabled());
 }
 
-#[rstest::rstest]
-#[case(false, "1")]
-#[case(true, "0")]
-fn registered_recorder_emits_evaluated_weight_and_existing_trace_metadata(
-    #[case] after_cleanup: bool,
-    #[case] expected_weight: &str,
-) {
-    #[derive(dial9::format::TraceEvent)]
-    struct SamplingMarker {
-        #[traceevent(timestamp)]
-        timestamp_ns: u64,
+/// The two admission paths, configured so that this process is selected.
+#[derive(Clone, Copy, Debug)]
+enum Startup {
+    Coordinated,
+    Probability,
+}
+
+impl Startup {
+    /// `dial9.sampling.weight` while the invocation is live.
+    fn live_weight(self) -> &'static str {
+        match self {
+            // Assumed population 1, target 1.
+            Self::Coordinated => "1",
+            // Probability 0.25.
+            Self::Probability => "4",
+        }
     }
 
-    let path = std::env::temp_dir().join(format!("sampling-public-{}.bin", ulid::Ulid::new()));
-    let sealed = path.with_extension("0.bin");
-    let recorder = Sampling::builder()
-        .add_dimension("environment", "customer/prod")
-        .num_target_profilers(1)
-        .startup_timeout(Duration::ZERO)
-        .if_failed(StartupFailure::assume_population(1))
-        .build()
-        .with_storage(async { Ok(MemoryStore::new()) })
-        .start_application(|status| {
-            let recorder = dial9_core::recorder::recorder(
-                dial9_core::buffer::DiskBuffer::single_file(&path).unwrap(),
-            )
-            .segment_metadata([("boot_id".into(), "existing-boot-id".into())])
-            .build();
-            status.register_recorder(&recorder);
-            status.register_recorder(&recorder);
-            assert!(recorder.handle().is_enabled(), "registration is idempotent");
-            recorder.handle().record_event(SamplingMarker {
-                timestamp_ns: dial9_core::clock::clock_monotonic_ns(),
-            });
-            if after_cleanup {
-                Some(recorder)
-            } else {
-                recorder.graceful_shutdown(Duration::ZERO);
-                None
+    fn start_application<R>(self, application: impl FnOnce(SamplingStatus) -> R) -> R {
+        match self {
+            Self::Coordinated => Sampling::builder()
+                .add_dimension("environment", "customer/prod")
+                .num_target_profilers(1)
+                .startup_timeout(Duration::ZERO)
+                .if_failed(StartupFailure::assume_population(1))
+                .build()
+                .with_storage(async { Ok(MemoryStore::new()) })
+                .start_application(application),
+            Self::Probability => {
+                let sampling = probability_policy(0.25);
+                let source = selected_source(&sampling);
+                sampling
+                    .with_random_source(source)
+                    .start_application(application)
             }
-        });
-    if let Some(recorder) = recorder {
-        recorder.graceful_shutdown(Duration::ZERO);
+        }
     }
-    let bytes = std::fs::read(&sealed).unwrap();
+}
+
+/// Reads and deletes a sealed segment, returning its merged segment metadata
+/// and the number of clock-sync events.
+fn take_sealed_segment(
+    sealed: &std::path::Path,
+) -> (std::collections::HashMap<String, String>, usize) {
+    let bytes = std::fs::read(sealed).unwrap();
     std::fs::remove_file(sealed).unwrap();
     let mut metadata = std::collections::HashMap::new();
     let mut clock_syncs = 0;
@@ -454,6 +454,55 @@ fn registered_recorder_emits_evaluated_weight_and_existing_trace_metadata(
             }
         })
         .unwrap();
+    (metadata, clock_syncs)
+}
+
+/// Both admission paths write the same metadata keys next to the recorder's
+/// own metadata, and the weight drops to zero once the invocation ends.
+#[rstest::rstest]
+fn registered_recorder_emits_evaluated_weight_and_existing_trace_metadata(
+    #[values(Startup::Coordinated, Startup::Probability)] startup: Startup,
+    #[values(false, true)] after_cleanup: bool,
+) {
+    #[derive(dial9::format::TraceEvent)]
+    struct SamplingMarker {
+        #[traceevent(timestamp)]
+        timestamp_ns: u64,
+    }
+
+    let path = std::env::temp_dir().join(format!("sampling-public-{}.bin", ulid::Ulid::new()));
+    let sealed = path.with_extension("0.bin");
+    let recorder = startup.start_application(|status| {
+        assert!(status.enabled);
+        let recorder = dial9_core::recorder::recorder(
+            dial9_core::buffer::DiskBuffer::single_file(&path).unwrap(),
+        )
+        .segment_metadata([("boot_id".into(), "existing-boot-id".into())])
+        .build();
+        status.register_recorder(&recorder);
+        status.register_recorder(&recorder);
+        assert!(recorder.handle().is_enabled(), "registration is idempotent");
+        recorder.handle().record_event(SamplingMarker {
+            timestamp_ns: dial9_core::clock::clock_monotonic_ns(),
+        });
+        if after_cleanup {
+            Some(recorder)
+        } else {
+            recorder.graceful_shutdown(Duration::ZERO);
+            None
+        }
+    });
+    if let Some(recorder) = recorder {
+        assert!(!recorder.handle().is_enabled(), "cleanup disables");
+        recorder.graceful_shutdown(Duration::ZERO);
+    }
+
+    let (metadata, clock_syncs) = take_sealed_segment(&sealed);
+    let expected_weight = if after_cleanup {
+        "0"
+    } else {
+        startup.live_weight()
+    };
     assert_eq!(metadata["dial9.sampling.weight"], expected_weight);
     assert_eq!(
         metadata["dial9.sampling.pool"],
@@ -465,7 +514,8 @@ fn registered_recorder_emits_evaluated_weight_and_existing_trace_metadata(
             .keys()
             .filter(|key| key.starts_with("dial9.sampling."))
             .count(),
-        2
+        2,
+        "both paths write only the pool and weight keys"
     );
     assert!(clock_syncs > 0);
 }
@@ -651,4 +701,182 @@ fn maintenance_termination_disables_registered_recorder_after_status_drop() {
         !recorder.handle().is_enabled(),
         "application cleanup still disables"
     );
+}
+
+fn probability_policy(probability: f64) -> dial9_sampling::ProbabilitySampling {
+    Sampling::builder()
+        .add_dimension("environment", "customer/prod")
+        .startup_probability(probability)
+}
+
+fn memory_recorder() -> dial9_core::recording::Recorder {
+    dial9_core::recorder::recorder(dial9_core::buffer::MemoryBuffer::new(1 << 20).unwrap()).build()
+}
+
+/// The first of a fixed sequence of instance ids that `sampling` selects.
+fn selected_source(sampling: &dial9_sampling::ProbabilitySampling) -> String {
+    (0u64..)
+        .map(|index| format!("i-{index:017x}"))
+        .find(|source| {
+            sampling
+                .with_random_source(source)
+                .start_application(|SamplingStatus { enabled, .. }| enabled)
+        })
+        .unwrap()
+}
+
+#[test]
+fn probability_decision_is_deterministic_per_source() {
+    let sampling = probability_policy(0.5);
+    let decisions = |sampling: &dial9_sampling::ProbabilitySampling| {
+        (0u64..200)
+            .map(|index| {
+                sampling
+                    .with_random_source(format!("i-{index:017x}"))
+                    .start_application(|SamplingStatus { enabled, .. }| enabled)
+            })
+            .collect::<Vec<_>>()
+    };
+    let first = decisions(&sampling);
+    assert_eq!(first, decisions(&sampling.clone()));
+    assert_eq!(first, decisions(&probability_policy(0.5)));
+    assert!(first.contains(&true) && first.contains(&false));
+}
+
+#[rstest::rstest]
+#[case::zero(0.0, "i-1")]
+#[case::nan(f64::NAN, "i-1")]
+#[case::negative(-0.5, "i-1")]
+#[case::above_one(1.5, "i-1")]
+#[case::infinite(f64::INFINITY, "i-1")]
+#[case::vanishing(1e-20, "i-1")]
+#[case::empty_source(0.5, "")]
+#[case::blank_source(0.5, "\u{a0}")]
+fn probability_zero_or_invalid_disables_registered_recorder(
+    #[case] probability: f64,
+    #[case] source: &str,
+) {
+    let recorder = memory_recorder();
+    let enabled = probability_policy(probability)
+        .with_random_source(source)
+        .start_application(|status| {
+            status.register_recorder(&recorder);
+            // Before cleanup, which disables every registered recorder anyway.
+            assert!(!recorder.handle().is_enabled());
+            status.enabled
+        });
+    assert!(!enabled);
+}
+
+#[rstest::rstest]
+#[case::empty("")]
+#[case::blank(" \n")]
+fn probability_one_runs_without_a_source(#[case] source: &str) {
+    let recorder = memory_recorder();
+    probability_policy(1.0)
+        .with_random_source(source)
+        .start_application(|status| {
+            assert!(status.enabled);
+            status.register_recorder(&recorder);
+            assert!(recorder.handle().is_enabled());
+        });
+}
+
+#[test]
+fn probability_one_selects_every_source() {
+    let sampling = probability_policy(1.0);
+    for index in 0u64..200 {
+        assert!(
+            sampling
+                .with_random_source(index.to_be_bytes())
+                .start_application(|SamplingStatus { enabled, .. }| enabled)
+        );
+    }
+}
+
+#[test]
+fn probability_registration_disables_returned_recorder() {
+    let recorder = probability_policy(1.0)
+        .with_random_source("i-1")
+        .start_application(|status| {
+            assert!(status.enabled);
+            let recorder = memory_recorder();
+            status.register_recorder(&recorder);
+            drop(status);
+            assert!(recorder.handle().is_enabled());
+            recorder
+        });
+    assert!(!recorder.handle().is_enabled());
+    recorder.graceful_shutdown(Duration::ZERO);
+}
+
+#[rstest::rstest]
+#[case(Exit::Success)]
+#[case(Exit::Error)]
+#[case(Exit::Panic)]
+fn probability_cleanup_disables_recorder_on_return_error_and_unwind(#[case] exit: Exit) {
+    let recorder = memory_recorder();
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        probability_policy(1.0)
+            .with_random_source("i-1")
+            .start_application(|status| {
+                assert!(status.enabled);
+                status.register_recorder(&recorder);
+                assert!(recorder.handle().is_enabled());
+                match exit {
+                    Exit::Success => Ok(()),
+                    Exit::Error => Err(()),
+                    Exit::Panic => panic!("application panic"),
+                }
+            })
+    }));
+    match exit {
+        Exit::Success => outcome.unwrap().unwrap(),
+        Exit::Error => outcome.unwrap().unwrap_err(),
+        Exit::Panic => assert!(outcome.is_err()),
+    }
+    assert!(!recorder.handle().is_enabled());
+}
+
+#[test]
+fn probability_status_outliving_its_invocation_disables_late_registration() {
+    let status = probability_policy(1.0)
+        .with_random_source("i-1")
+        .start_application(|status| status);
+    assert!(status.enabled, "the startup choice is frozen");
+    let recorder = memory_recorder();
+    status.register_recorder(&recorder);
+    assert!(!recorder.handle().is_enabled());
+}
+
+#[tokio::test]
+async fn probability_entered_runtime_is_rejected_before_application() {
+    let application_called = Cell::new(false);
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        probability_policy(1.0)
+            .with_random_source("i-1")
+            .start_application(|_| application_called.set(true))
+    }));
+    assert!(outcome.is_err());
+    assert!(!application_called.get());
+}
+
+#[test]
+fn probability_recorder_cannot_join_a_live_coordinated_invocation() {
+    policy()
+        .with_storage(async { Ok(MemoryStore::new()) })
+        .start_application(|coordinated| {
+            let recorder = memory_recorder();
+            coordinated.register_recorder(&recorder);
+            assert!(recorder.handle().is_enabled());
+            probability_policy(1.0)
+                .with_random_source("i-1")
+                .start_application(|probability| {
+                    probability.register_recorder(&recorder);
+                    assert!(
+                        !recorder.handle().is_enabled(),
+                        "a second weight source is refused"
+                    );
+                });
+        });
 }
