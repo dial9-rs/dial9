@@ -428,6 +428,13 @@ describe("computeSegmentEdgePolls", () => {
     expect(edges.closeAtStart).toEqual([]);
   });
 
+  it("a poll left open at an unpark is NOT open at end (the core keeps it zero-length)", () => {
+    const edges = computeSegmentEdgePolls({
+      events: [pollStart(10, 1, 7), unpark(20, 1)],
+    });
+    expect(edges.openAtEnd).toEqual([]);
+  });
+
   it("a park-closed poll is NOT open at end (block_in_place is an in-segment openEnded case)", () => {
     const edges = computeSegmentEdgePolls({
       events: [pollStart(10, 1, 7), park(20, 1)],

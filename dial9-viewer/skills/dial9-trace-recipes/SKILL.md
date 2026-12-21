@@ -35,7 +35,9 @@ for await (const trace of parseTrace('/path/to/traces/')) {
   const minTs = trace.minTs;
   const spans = buildWorkerSpans(trace.events, workerIds, maxTs);
   attachCpuSamples(trace.cpuSamples, spans.workerSpans);
-  const schedDelays = computeSchedulingDelays(spans.workerSpans, workerIds, spans.wakesByTask);
+  const schedDelays = computeSchedulingDelays(spans.workerSpans, workerIds, spans.wakesByTask, {
+    completeWindow: trace.completeWindow,
+  });
 }
 ```
 

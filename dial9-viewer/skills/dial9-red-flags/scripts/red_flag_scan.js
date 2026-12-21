@@ -174,7 +174,7 @@ async function redFlagScan(tracePath) {
     attachCpuSamples(trace.cpuSamples, spans.workerSpans);
     const taskTimeline = buildActiveTaskTimeline(trace.taskSpawnTimes, trace.taskTerminateTimes);
     const activeTaskSamples = activeTaskSeries(trace, taskTimeline);
-    const schedDelays = computeSchedulingDelays(spans.workerSpans, workerIds, spans.wakesByTask);
+    const schedDelays = computeSchedulingDelays(spans.workerSpans, workerIds, spans.wakesByTask, { completeWindow: trace.completeWindow ?? null });
 
     const findings = [];
 
