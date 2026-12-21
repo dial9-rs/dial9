@@ -52,6 +52,7 @@ describe("segment metadata copy controls", () => {
     store.update("trace", { trace: { ...trace, segmentMetadata: new Map(entries) } });
     const toolbar = createToolbar(store, {
       onOpenFieldCharts() {}, onOpenAnalysis() {}, onSetRange() {}, onClearRange() {},
+      onShowInRail() {}, onJumpToOccurrence() {},
     });
     return metadataRows(toolbar.analysisTemplate(store.getState(), "demo-trace.bin"));
   };
@@ -115,6 +116,12 @@ describe("file-info stats line", () => {
     expect(text).toMatch(/workers/);
     // Duration segment is present (a human duration unit).
     expect(text.split(" · ").length).toBeGreaterThanOrEqual(3);
+  });
+
+  it("puts the truncation and range notes first, where a shortened line keeps them", () => {
+    const text = fileMetaText({ ...trace, truncated: true, timeFiltered: true });
+    expect(text.startsWith("truncated · range-filtered · ")).toBe(true);
+    expect(text).toMatch(/events/);
   });
 
   it("shows the display duration without outlying task dumps", () => {
