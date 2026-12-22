@@ -139,6 +139,7 @@ enum S3ClientSource {
 #[derive(Default)]
 struct CodeInputs {
     writer: Option<EnvWriter>,
+    segment_metadata: Vec<(String, String)>,
     #[cfg(feature = "worker-s3")]
     s3_client: Option<S3ClientSource>,
 }
@@ -272,6 +273,7 @@ struct RuntimeEnvConfig {
 /// Everything besides the writer that goes into the enabled recorder.
 struct EnvRecorderSettings<'a> {
     runtime: &'a RuntimeEnvConfig,
+    segment_metadata: Vec<(String, String)>,
     s3: Option<ResolvedS3Config>,
     #[cfg(feature = "worker-s3")]
     s3_client: Option<S3ClientSource>,
@@ -668,6 +670,8 @@ pub fn recorder_from_env_with(
 ///   this lookup instead of the process environment.
 /// - [`configure_runtime`](RecorderFromEnvBuilder::configure_runtime): adjust
 ///   the Tokio runtime builder, as [`recorder_from_env_with`] does.
+/// - [`segment_metadata`](RecorderFromEnvBuilder::segment_metadata): stamp
+///   entries such as the build version into every segment.
 /// - `s3_client`, `s3_client_future` or `try_s3_async` (`worker-s3` feature):
 ///   upload through this S3 client, or one built asynchronously on the pipeline
 ///   worker, instead of one built from the default AWS credential chain. The
@@ -713,6 +717,12 @@ fn recorder_from_env_options(
     /// worker counts, thread names, and flavor.
     #[builder(setters(vis = "pub", option_fn(vis = "")), with = |configure: impl FnOnce(&mut tokio::runtime::Builder) + 'static| Box::new(configure) as ConfigureRuntime)]
     configure_runtime: Option<ConfigureRuntime>,
+    /// Stamp these entries into every segment header, for example the build
+    /// version or deployment, so each trace file says what produced it. Applies
+    /// to the default disk writer and to a supplied one; entries also set on a
+    /// supplied writer merge, and the last value for a key wins.
+    #[builder(setters(vis = "pub", option_fn(vis = "")), with = |entries: impl IntoIterator<Item = (String, String)>| entries.into_iter().collect())]
+    segment_metadata: Option<Vec<(String, String)>>,
     /// The S3 client to upload through, set by `s3_client`, `s3_client_future`
     /// or `try_s3_async`.
     #[cfg(feature = "worker-s3")]
@@ -722,6 +732,7 @@ fn recorder_from_env_options(
     let configure = configure_runtime.unwrap_or_else(|| Box::new(|_| {}));
     let inputs = CodeInputs {
         writer,
+        segment_metadata: segment_metadata.unwrap_or_default(),
         #[cfg(feature = "worker-s3")]
         s3_client,
     };
@@ -924,6 +935,7 @@ fn env_recorder(
 
     let settings = EnvRecorderSettings {
         runtime: &runtime_config,
+        segment_metadata: inputs.segment_metadata,
         s3,
         #[cfg(feature = "worker-s3")]
         s3_client: inputs.s3_client,
@@ -960,8 +972,9 @@ fn build_env_recorder<M: BufferMode>(
     writer: SegmentWriter<M>,
     settings: EnvRecorderSettings<'_>,
 ) -> Recorder {
+    let core = dial9_core::recorder::recorder(writer).segment_metadata(settings.segment_metadata);
     #[allow(unused_mut)]
-    let mut core = apply_core_sources(dial9_core::recorder::recorder(writer), settings.runtime);
+    let mut core = apply_core_sources(core, settings.runtime);
 
     #[cfg(feature = "memory-profiling")]
     if let Some(config) = settings.memory_profiling {
@@ -1172,6 +1185,16 @@ mod tests {
 
     /// Runtime metadata keys that reached the sealed trace under `root`.
     fn runtime_metadata_keys(root: &std::path::Path) -> Vec<String> {
+        let mut keys: Vec<String> = segment_metadata_entries(root)
+            .into_keys()
+            .filter(|k| k.starts_with("runtime."))
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    /// Segment metadata entries that reached the sealed trace under `root`.
+    fn segment_metadata_entries(root: &std::path::Path) -> HashMap<String, String> {
         #[derive(serde::Deserialize)]
         #[serde(tag = "event")]
         enum DecodedEvent {
@@ -1184,7 +1207,7 @@ mod tests {
             entries: HashMap<String, String>,
         }
 
-        let mut keys = Vec::new();
+        let mut found = HashMap::new();
         let mut dirs = vec![root.to_path_buf()];
         while let Some(dir) = dirs.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -1219,19 +1242,12 @@ mod tests {
                 };
                 let _ = decoder.for_each_event(|raw| {
                     if let Ok(DecodedEvent::SegmentMetadataEvent(meta)) = raw.deserialize() {
-                        keys.extend(
-                            meta.entries
-                                .keys()
-                                .filter(|k| k.starts_with("runtime."))
-                                .cloned(),
-                        );
+                        found.extend(meta.entries);
                     }
                 });
             }
         }
-        keys.sort();
-        keys.dedup();
-        keys
+        found
     }
 
     #[derive(Default)]
@@ -1819,6 +1835,32 @@ mod tests {
             .expect("build runtime from env");
 
         assert_eq!(rec.handle().is_enabled(), want_enabled);
+    }
+
+    #[test]
+    fn builder_stamps_segment_metadata_with_the_default_writer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let trace_dir = dir.path().to_str().expect("utf8 tempdir").to_string();
+
+        let (rec, rt) = recorder_from_env_builder()
+            .env(lookup(&[
+                (ENV_DIAL9_ENABLED, "true"),
+                (ENV_DIAL9_TRACE_DIR, &trace_dir),
+            ]))
+            .segment_metadata([("build.version".to_string(), "1.2.3".to_string())])
+            .build()
+            .expect("build runtime from env");
+        rt.block_on(async { tokio::spawn(async {}).await.expect("spawned task") });
+        drop(rt);
+        rec.graceful_shutdown(Duration::from_secs(5));
+
+        assert_eq!(
+            segment_metadata_entries(dir.path())
+                .get("build.version")
+                .map(String::as_str),
+            Some("1.2.3"),
+            "segment_metadata should reach the sealed segment"
+        );
     }
 
     #[test]
