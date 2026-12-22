@@ -1,7 +1,6 @@
 //! `MemoryProfiler::install()` — the install-once entry point.
 
 use crate::memory_profiling::config::MemoryProfilingConfig;
-use crate::memory_profiling::liveset::Liveset;
 use crate::memory_profiling::ring::RingBuffers;
 #[cfg(feature = "test-util")]
 use crate::memory_profiling::ring::{DEFAULT_MAX_FRAMES, RawAlloc};
@@ -10,6 +9,13 @@ use crate::memory_profiling::source::MemoryProfileSource;
 use crate::unwinder::Unwinder;
 use dial9_core::handle::Dial9Handle;
 use std::sync::{Arc, OnceLock};
+
+/// Producer-side liveset: maps allocation address → `(size, timestamp_ns)`.
+///
+/// See [`MemoryProfilerInner::liveset`] for the rationale on `Arc<...>` and
+/// `FxBuildHasher`.
+pub(crate) type Liveset =
+    scc::HashIndex<u64, (u64, u64), dial9_trace_format::encoder::FxBuildHasher>;
 
 /// Process-global state for the active memory profiler.
 ///
@@ -27,7 +33,7 @@ pub(crate) struct MemoryProfilerInner {
     /// Whether liveset tracking is on is determined by `liveset.is_some()`
     /// — there is no separate boolean flag.
     ///
-    /// **Why `Arc<Liveset>`?** `scc::HashIndex` *is* `Clone`, but the impl
+    /// **Why `Arc<HashIndex>`?** `scc::HashIndex` *is* `Clone`, but the impl
     /// is a *deep clone*: it iterates every entry and reinserts into a brand
     /// new index with independent state (see `scc-2.x` `impl Clone for
     /// HashIndex`). To share one map across all producer threads we need
@@ -38,17 +44,15 @@ pub(crate) struct MemoryProfilerInner {
     /// (no internal hash caching — see `scc::hash_table::HashTable::hash`).
     /// For a `u64` pointer key the default `RandomState`/SipHash-1-3 is
     /// ~10–25 ns; `FxHash`'s multiply-shift is ~1–2 ns, and that cost
-    /// applies to every map lookup (`peek_with` always hashes regardless of
-    /// hit/miss). Pointer alignment-bit skew is not a concern at scc's bucket
-    /// granularity for the hit rates we see here. Most frees never reach the
-    /// map: [`Liveset::may_contain`] filters them first.
+    /// applies to **every** dealloc when liveset is on (`peek_with` always
+    /// hashes regardless of hit/miss). Pointer alignment-bit skew is not a
+    /// concern at scc's bucket granularity for the hit rates we see here.
     ///
     /// **Known limitation:** the map is currently unbounded. A service that
     /// leaks sampled allocations indefinitely will grow this map without
     /// limit. The size is bounded in practice by the live sampled allocation
     /// count: at the default 512 KiB sample rate and a 10 GiB live heap,
-    /// expect ~20K entries (≈1.3 MiB including scc overhead), plus the
-    /// filter's fixed 64 KiB. Adding a
+    /// expect ~20K entries (≈1.3 MiB including scc overhead). Adding a
     /// `max_liveset_entries` cap is tracked as a follow-up; see
     /// `docs/design/memory-profiling.md` §7.
     pub(crate) liveset: Option<Arc<Liveset>>,
@@ -241,7 +245,10 @@ impl MemoryProfiler {
         ));
 
         let liveset = if self.config.track_liveset() {
-            Some(Arc::new(Liveset::new()))
+            Some(Arc::new(scc::HashIndex::with_capacity_and_hasher(
+                0,
+                dial9_trace_format::encoder::FxBuildHasher::default(),
+            )))
         } else {
             None
         };
