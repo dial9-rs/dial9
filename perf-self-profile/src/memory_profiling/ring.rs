@@ -56,7 +56,7 @@ impl RawAlloc {
 ///
 /// **Shutdown drain.** When `on_dealloc` fires on a thread that is in TLS
 /// teardown, the OPT_OUT sentinel forbids the producer from touching the
-/// `scc::HashIndex` (`sdd`'s TLS may be destroyed). In that case the
+/// liveset map (`sdd`'s TLS may be destroyed). In that case the
 /// producer pushes a `RawFree { shutdown: true, .. }` carrying only `addr`
 /// (size and alloc_ts_ns are zero — placeholders). The consolidator does
 /// the liveset peek/remove on its own healthy thread; see

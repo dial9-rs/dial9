@@ -108,13 +108,25 @@ impl MemoryProfileSource {
         //   *later* allocation. Leave it; the new alloc's eventual
         //   non-shutdown free will emit the correct event.
         let (size, alloc_ts_ns) = if f.shutdown {
-            let Some((size, alloc_ts_ns)) = liveset.peek(f.addr) else {
+            // The map can allocate while it holds a bucket lock (a rehash
+            // step); sampling that allocation would insert into the map on
+            // this thread and could wait on that same lock. Suppress
+            // sampling across the lookup, as the hooks do.
+            let mut found = None;
+            super::hook::with_sampling_disabled(|| {
+                found = liveset.peek(f.addr);
+                if let Some((_, alloc_ts_ns)) = found
+                    && alloc_ts_ns < f.ts_ns
+                {
+                    liveset.remove(f.addr);
+                }
+            });
+            let Some((size, alloc_ts_ns)) = found else {
                 return; // already cleaned, or never sampled
             };
             if alloc_ts_ns >= f.ts_ns {
                 return; // address-reuse race or timestamp tie — see comment above
             }
-            liveset.remove(f.addr);
             (size, alloc_ts_ns)
         } else {
             (f.size, f.alloc_ts_ns)
@@ -468,7 +480,7 @@ mod tests {
     }
 
     /// With the producer-side liveset, address reuse is handled atomically
-    /// by the scc::HashIndex (insert/remove are serialized per-key). The
+    /// by the liveset map (insert/remove are serialized per-key). The
     /// consolidator simply emits every RawFree it receives. This test verifies
     /// that two allocs and one free at the same address produce the expected
     /// events when processed by the source.

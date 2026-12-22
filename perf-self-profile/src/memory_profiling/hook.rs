@@ -228,10 +228,9 @@ fn record_sample(
     inner.rings.push_alloc(sample);
 
     // Insert into the producer-side liveset while the RefCell borrow is held.
-    // The caller still holds the sampling borrow;
-    // scc::HashIndex::insert_sync is allocation-free on the hot path (it uses
-    // epoch-based reclamation internally with no heap allocation per insert
-    // on the common path). `Liveset::insert` overwrites a stale entry for a
+    // The caller still holds the sampling borrow, so the map's own
+    // allocations (a bucket overflow link or a resize; none on the common
+    // path) skip sampling. `Liveset::insert` overwrites a stale entry for a
     // reused address; see its docs.
     //
     // **OPT_OUT init ordering invariant.** `check_shutdown()` MUST be
@@ -268,11 +267,11 @@ fn record_sample(
 ///
 /// **Re-entrancy guard.** The non-shutdown branch takes the
 /// `SAMPLE_STATE` `RefCell` borrow as a per-thread re-entrancy guard,
-/// symmetric with `on_alloc`. `liveset.entry_sync` acquires a per-bucket
-/// write lock, and `scc`'s epoch-based reclamation (via `sdd`) can free
+/// symmetric with `on_alloc`. Liveset operations take a per-bucket
+/// lock, and `scc`'s epoch-based reclamation (via `sdd`) can free
 /// retired buckets when an epoch guard drops — so a re-entrant
 /// `on_dealloc` from inside `scc` internals could in theory hit the
-/// same bucket the outer `entry` already holds locked and deadlock
+/// same bucket the outer operation already holds locked and deadlock
 /// against itself. The guard makes that impossible by short-circuiting
 /// the inner call. The shutdown branch sits *outside* the guard because
 /// (a) it never touches `scc`/`sdd` (just a queue-CAS push) and (b)
@@ -303,7 +302,7 @@ pub(crate) fn on_dealloc(inner: &MemoryProfilerInner, ptr: *mut u8, _size: usize
     // Non-shutdown branch: take the SAMPLE_STATE borrow as a re-entrancy
     // guard. If a prior `on_alloc`/`on_dealloc` frame on this thread is
     // still on the stack and holds the borrow, skip — otherwise the
-    // re-entrant `liveset.entry_sync` could deadlock against the outer one on
+    // re-entrant liveset operation could deadlock against the outer one on
     // a shared bucket lock, and any allocation triggered inside `scc`
     // would otherwise be unguarded.
     let _ = SAMPLE_STATE.try_with(|cell| {
@@ -322,7 +321,7 @@ fn record_shutdown_free(inner: &MemoryProfilerInner, addr: u64) {
     // Shutdown drain: producer can't touch scc here. Push a flagged
     // RawFree and let the consolidator do the lookup. `size` and
     // `alloc_ts_ns` are placeholders (0); the consolidator fills them
-    // in from its own peek_with. This is allocation-free and only
+    // in from its own liveset lookup. This is allocation-free and only
     // touches the queue. Intentionally outside the SAMPLE_STATE
     // borrow guard — see the function doc.
     inner.rings.push_free(RawFree {
@@ -922,10 +921,8 @@ mod tests {
             // dealloc never reaches `on_dealloc`. The (100, ts1) entry is
             // now stale.
 
-            // Second sampled allocation at the same address: size 200. With
-            // the fix, on_alloc detects the duplicate-key Err from
-            // `scc::HashIndex::insert_sync` and overwrites the entry with
-            // (200, ts2).
+            // Second sampled allocation at the same address: size 200.
+            // `Liveset::insert` overwrites the stale entry with (200, ts2).
             on_alloc(&inner_for_thread, addr, 200);
 
             // Now dealloc: must observe size = 200, NOT the stale 100.
@@ -1186,11 +1183,9 @@ mod tests {
     }
 
     /// A never-sampled address whose filter slot is set by a sampled one gets
-    /// past the filter, so `Liveset::take` returns on the lock-free
-    /// `peek_with` without reaching `entry()`. It must push no `RawFree` and
-    /// leave the sampled entry alone — if the peek ever reported a false hit,
-    /// the `entry()` below it would emit a free carrying another allocation's
-    /// metadata.
+    /// past the filter, so `Liveset::take` looks it up in the map and finds
+    /// nothing. It must push no `RawFree` and leave the sampled entry alone;
+    /// a false hit would emit a free carrying another allocation's metadata.
     #[test]
     fn on_dealloc_filter_false_positive_leaves_the_sampled_entry() {
         let inner = Arc::new(make_inner_with_liveset(1, 64));

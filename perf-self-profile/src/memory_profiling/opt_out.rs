@@ -2,7 +2,7 @@
 //! OPT_OUT TLS sentinel — prevents TLS-teardown panics from `scc`/`sdd`.
 //!
 //! When a thread is being torn down, `sdd`'s TLS slots may already be
-//! destroyed. Accessing the `scc::HashIndex` after that point would panic
+//! destroyed. Accessing the liveset map after that point would panic
 //! inside `sdd::Collector::current()`. This module provides a lightweight
 //! guard that detects shutdown and short-circuits the hook.
 //!

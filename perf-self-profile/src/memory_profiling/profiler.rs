@@ -27,18 +27,18 @@ pub(crate) struct MemoryProfilerInner {
     /// Whether liveset tracking is on is determined by `liveset.is_some()`
     /// — there is no separate boolean flag.
     ///
-    /// **Why `Arc<Liveset>`?** `scc::HashIndex` *is* `Clone`, but the impl
+    /// **Why `Arc<Liveset>`?** `scc::HashMap` *is* `Clone`, but the impl
     /// is a *deep clone*: it iterates every entry and reinserts into a brand
-    /// new index with independent state (see `scc-2.x` `impl Clone for
-    /// HashIndex`). To share one map across all producer threads we need
-    /// reference-counted shared ownership, hence the `Arc`. This is unlike
+    /// new map with independent state (see `impl Clone for HashMap`). To
+    /// share one map across all producer threads we need reference-counted
+    /// shared ownership, hence the `Arc`. This is unlike
     /// e.g. `dashmap::DashMap` whose `Clone` is a shallow `Arc::clone`.
     ///
     /// **Why `FxBuildHasher`?** `scc` calls the `BuildHasher` per operation
     /// (no internal hash caching — see `scc::hash_table::HashTable::hash`).
     /// For a `u64` pointer key the default `RandomState`/SipHash-1-3 is
     /// ~10–25 ns; `FxHash`'s multiply-shift is ~1–2 ns, and that cost
-    /// applies to every map lookup (`peek_with` always hashes regardless of
+    /// applies to every map lookup (each one hashes regardless of
     /// hit/miss). Pointer alignment-bit skew is not a concern at scc's bucket
     /// granularity for the hit rates we see here. Most frees never reach the
     /// map: [`Liveset::may_contain`] filters them first.

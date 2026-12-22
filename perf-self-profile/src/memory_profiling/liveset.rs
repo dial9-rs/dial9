@@ -13,17 +13,31 @@
 //! the number of map entries whose address hashes to its slot, so a zero
 //! means no entry: a free that reads zero skips the map, with no false
 //! negatives. A nonzero counter can be a false positive (another sampled
-//! address shares the slot); that free does the map lookup it always did.
+//! address shares the slot); that free looks the address up in the map and
+//! finds nothing.
 
-use scc::hash_index::Entry;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-type Map = scc::HashIndex<u64, (u64, u64), dial9_trace_format::encoder::FxBuildHasher>;
+/// A locking map rather than `scc::HashIndex`. `HashIndex` keeps a removed
+/// entry's slot until the `sdd` epoch has advanced past the removal, and the
+/// epoch only advances as threads drop guards. Once the filter lets most
+/// frees skip the map, few guards are dropped, so removed slots pile up in
+/// overflow links that every later lookup in the bucket walks. `HashMap`
+/// frees a slot as soon as its entry is removed, so a bucket's chain only
+/// ever holds live entries. (An emptied overflow link is unlinked at once;
+/// only its memory waits for the epoch.) `take` and `insert` take the
+/// bucket's exclusive lock and `peek` a shared one; the filter keeps all but
+/// sampled frees and false positives away from the map.
+type Map = scc::HashMap<u64, (u64, u64), dial9_trace_format::encoder::FxBuildHasher>;
 
 /// log2 of the filter's slot count: 2^16 one-byte counters, 64 KiB per
 /// process. At ~20K live entries (a 10 GiB live heap at the default rate)
 /// about a quarter of frees still reach the map; at a few hundred, under 1%.
 const FILTER_BITS: u32 = 16;
+
+/// The map's minimum capacity, in entries. `scc` sizes the array with
+/// headroom, so 32 entries gets its smallest bucket array (64 slots).
+const MIN_CAPACITY: usize = 32;
 
 /// A counter that reaches this value stays there: once increments could have
 /// been dropped, a decrement could undercount, so the slot always answers
@@ -58,7 +72,11 @@ pub(crate) struct Liveset {
 impl Liveset {
     pub(crate) fn new() -> Self {
         Self {
-            map: Map::with_capacity_and_hasher(0, Default::default()),
+            // A nonzero minimum keeps the bucket array when the map empties.
+            // At zero, `scc` retires the array on the last removal and
+            // allocates a new one on the next insert, and retired arrays
+            // wait for the epoch like removed slots do.
+            map: Map::with_capacity_and_hasher(MIN_CAPACITY, Default::default()),
             counts: (0..1usize << FILTER_BITS)
                 .map(|_| AtomicU8::new(0))
                 .collect(),
@@ -105,37 +123,24 @@ impl Liveset {
     /// (after a failed realloc) not released. So no free of it can read the
     /// filter before this returns.
     ///
-    /// **Stale-entry handling.** `scc::HashIndex::insert_sync` returns `Err`
-    /// and does NOT overwrite when the key already exists. The address space
-    /// is reused by the OS allocator, so a stale entry can land here in two
-    /// cases:
+    /// **Stale-entry handling.** The address space is reused by the OS
+    /// allocator, so a stale entry can be present in two cases:
     ///   1. The matching dealloc was skipped during thread-teardown by the
     ///      OPT_OUT sentinel (see `opt_out.rs`).
     ///   2. The matching dealloc's `RawFree` was dropped because the free
     ///      queue was full (`MemoryProfileOverflowEvent` was emitted).
     ///
     /// In both cases we'd otherwise emit a `FreeEvent` later carrying the
-    /// *old* allocation's `(size, ts_ns)` — wrong data. Detect the failure
-    /// and fall through to the `entry()` API to atomically overwrite (or
-    /// insert, if a concurrent dealloc cleared the entry between our
-    /// `insert` and `entry`). The hot path stays on the cheap lock-free
-    /// `insert`; only the rare stale case pays the bucket-lock cost.
+    /// *old* allocation's `(size, ts_ns)` — wrong data. `upsert_sync`
+    /// overwrites a stale entry under the bucket lock and returns it.
     ///
     /// The slot is counted before the entry becomes visible, and an
     /// overwrite gives the count back, so the counter never drops below the
     /// entries in its slot, whatever removals race with this insert.
     pub(crate) fn insert(&self, addr: u64, val: (u64, u64)) {
         self.count_added(addr);
-        if let Err((k, v)) = self.map.insert_sync(addr, val) {
-            match self.map.entry_sync(k) {
-                Entry::Occupied(mut o) => {
-                    o.update(v);
-                    self.count_removed(addr);
-                }
-                Entry::Vacant(ve) => {
-                    let _ = ve.insert_entry(v);
-                }
-            }
+        if self.map.upsert_sync(addr, val).is_some() {
+            self.count_removed(addr);
         }
     }
 
@@ -143,17 +148,12 @@ impl Liveset {
     /// `(size, alloc_ts_ns)`.
     ///
     /// Callers check [`Self::may_contain`] first, so only possible hits get
-    /// here. Misses (filter false positives) take a lock-free `peek_with` and
-    /// return early: `entry()` would take the bucket write lock and reserve a
-    /// vacant entry before the caller could observe the miss. This mirrors
-    /// [`Self::insert`], whose hot path stays on the lock-free `insert_sync`.
-    ///
-    /// Hits then re-resolve through `entry()`, so the read and the remove stay
-    /// atomic with respect to anything else mutating that bucket, and the
-    /// returned metadata always describes the entry that was actually removed.
-    /// An entry can go vacant between the peek and the `entry()` — a concurrent
-    /// remove, or the shutdown drain — which reads as a miss, exactly as it
-    /// would have before the peek was added.
+    /// here: sampled addresses and filter false positives. The removal runs
+    /// under the bucket lock, so the returned metadata always describes the
+    /// entry that was actually removed. A concurrent remove or the shutdown
+    /// drain reads as a miss. A false positive takes the exclusive lock and
+    /// finds nothing; at about 20K live entries, checking under the shared
+    /// lock first measured no faster.
     ///
     /// Note what this atomicity does *not* buy: it does not rule out popping a
     /// different allocation's entry for the same address. Only the caller
@@ -173,35 +173,24 @@ impl Liveset {
     /// Must be called with the `SAMPLE_STATE` re-entrancy guard held and after
     /// `check_shutdown()` — see the callers in `hook.rs`.
     ///
-    /// SAFETY: must be allocation-free — see the `hook` module docs.
+    /// The map can allocate or free here (an overflow link, a rehash step,
+    /// epoch reclamation); the caller's `SAMPLE_STATE` borrow keeps those
+    /// out of sampling. See the `hook` module docs.
     #[inline]
     pub(crate) fn take(&self, addr: u64) -> Option<(u64, u64)> {
-        self.map.peek_with(&addr, |_, _| ())?;
-        self.take_sampled(addr)
-    }
-
-    // The lock-free peek filtered the common miss; only sampled addresses get here.
-    #[cold]
-    #[inline(never)]
-    fn take_sampled(&self, addr: u64) -> Option<(u64, u64)> {
-        if let Entry::Occupied(o) = self.map.entry_sync(addr) {
-            let val = *o.get();
-            o.remove_entry();
-            self.count_removed(addr);
-            Some(val)
-        } else {
-            None
-        }
+        let (_, val) = self.map.remove_sync(&addr)?;
+        self.count_removed(addr);
+        Some(val)
     }
 
     /// The entry for `addr`, without removing it.
     pub(crate) fn peek(&self, addr: u64) -> Option<(u64, u64)> {
-        self.map.peek_with(&addr, |_, v| *v)
+        self.map.read_sync(&addr, |_, v| *v)
     }
 
     /// Remove the entry for `addr`. Returns whether there was one.
     pub(crate) fn remove(&self, addr: u64) -> bool {
-        let removed = self.map.remove_sync(&addr);
+        let removed = self.map.remove_sync(&addr).is_some();
         if removed {
             self.count_removed(addr);
         }
@@ -368,9 +357,9 @@ mod tests {
     }
 
     /// Inserts and removals racing on one address (the shutdown drain removes
-    /// addresses it does not own) take every `insert` path: fresh, overwrite,
-    /// and vacated between the two lookups. The slot must end up counting
-    /// exactly its entries and never hide a neighbour on the way.
+    /// addresses it does not own) take both `insert` paths, fresh and
+    /// overwrite. The slot must end up counting exactly its entries and never
+    /// hide a neighbour on the way.
     #[test]
     fn racing_insert_and_remove_keep_the_count_exact() {
         use std::sync::atomic::AtomicBool;
