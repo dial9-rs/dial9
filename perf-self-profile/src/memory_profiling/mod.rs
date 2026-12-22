@@ -29,7 +29,6 @@ mod allocator;
 mod config;
 mod events;
 mod hook;
-mod liveset;
 mod opt_out;
 mod profiler;
 mod ring;
