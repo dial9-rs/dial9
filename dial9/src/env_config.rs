@@ -23,7 +23,7 @@ use dial9_tokio_telemetry::telemetry::{
 };
 
 #[cfg(feature = "worker-s3")]
-use dial9_tokio_telemetry::telemetry::RecorderPipelineExt;
+use dial9_tokio_telemetry::telemetry::{RecorderPipelineExt, RecorderS3ClientExt};
 
 #[cfg(any(
     feature = "cpu-profiling",
@@ -114,12 +114,33 @@ struct EnvWriter(Box<BuildEnvRecorder>);
 
 type ConfigureRuntime = Box<dyn FnOnce(&mut tokio::runtime::Builder)>;
 
+/// A future that builds the S3 client on the pipeline worker (see
+/// [`RecorderFromEnvBuilder::try_s3_async`]).
+#[cfg(feature = "worker-s3")]
+type BoxedS3ClientFuture = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<aws_sdk_s3::Client, dial9_destinations_s3::FailureBehavior>,
+            > + Send,
+    >,
+>;
+
+/// The S3 client supplied in code: built already, or built on the pipeline
+/// worker. Held until `build` resolves the `S3Config` from `DIAL9_S3_*`.
+/// Mirrors the private `S3ClientSource` in `dial9-destinations-s3`, which is
+/// not public, so it can't be reused here.
+#[cfg(feature = "worker-s3")]
+enum S3ClientSource {
+    Ready(aws_sdk_s3::Client),
+    Future(BoxedS3ClientFuture),
+}
+
 /// Recorder inputs supplied in code through [`RecorderFromEnvBuilder`].
 #[derive(Default)]
 struct CodeInputs {
     writer: Option<EnvWriter>,
     #[cfg(feature = "worker-s3")]
-    s3_client: Option<aws_sdk_s3::Client>,
+    s3_client: Option<S3ClientSource>,
 }
 
 #[derive(Debug)]
@@ -253,7 +274,7 @@ struct EnvRecorderSettings<'a> {
     runtime: &'a RuntimeEnvConfig,
     s3: Option<ResolvedS3Config>,
     #[cfg(feature = "worker-s3")]
-    s3_client: Option<aws_sdk_s3::Client>,
+    s3_client: Option<S3ClientSource>,
     #[cfg(feature = "memory-profiling")]
     memory_profiling: Option<dial9_perf_self_profile::memory_profiling::MemoryProfilingConfig>,
 }
@@ -647,8 +668,10 @@ pub fn recorder_from_env_with(
 ///   this lookup instead of the process environment.
 /// - [`configure_runtime`](RecorderFromEnvBuilder::configure_runtime): adjust
 ///   the Tokio runtime builder, as [`recorder_from_env_with`] does.
-/// - `s3_client` (`worker-s3` feature): upload through this S3 client instead
-///   of one built from the default AWS credential chain.
+/// - `s3_client`, `s3_client_future` or `try_s3_async` (`worker-s3` feature):
+///   upload through this S3 client, or one built asynchronously on the pipeline
+///   worker, instead of one built from the default AWS credential chain. The
+///   bucket, prefix and service name still come from `DIAL9_S3_*`.
 ///
 /// ```no_run
 /// use dial9::MemoryBuffer;
@@ -690,12 +713,11 @@ fn recorder_from_env_options(
     /// worker counts, thread names, and flavor.
     #[builder(setters(vis = "pub", option_fn(vis = "")), with = |configure: impl FnOnce(&mut tokio::runtime::Builder) + 'static| Box::new(configure) as ConfigureRuntime)]
     configure_runtime: Option<ConfigureRuntime>,
-    /// Upload through this S3 client (custom credentials, endpoint, or a test
-    /// double) instead of one built from the default AWS credential chain.
-    /// Uploads still need `DIAL9_S3_BUCKET`; without it the client is unused.
+    /// The S3 client to upload through, set by `s3_client`, `s3_client_future`
+    /// or `try_s3_async`.
     #[cfg(feature = "worker-s3")]
-    #[builder(setters(vis = "pub", option_fn(vis = "")))]
-    s3_client: Option<aws_sdk_s3::Client>,
+    #[builder(setters(vis = "", name = s3_client_internal))]
+    s3_client: Option<S3ClientSource>,
 ) -> io::Result<AttachedRuntime> {
     let configure = configure_runtime.unwrap_or_else(|| Box::new(|_| {}));
     let inputs = CodeInputs {
@@ -735,6 +757,72 @@ impl<S: recorder_from_env_builder_state::State> RecorderFromEnvBuilder<S> {
                 None
             }
         })))
+    }
+}
+
+#[cfg(feature = "worker-s3")]
+impl<S: recorder_from_env_builder_state::State> RecorderFromEnvBuilder<S> {
+    /// Upload through this S3 client (custom credentials, endpoint, or a test
+    /// double) instead of one built from the default AWS credential chain.
+    /// Uploads still need `DIAL9_S3_BUCKET`; without it the client is unused.
+    pub fn s3_client(
+        self,
+        client: aws_sdk_s3::Client,
+    ) -> RecorderFromEnvBuilder<recorder_from_env_builder_state::SetS3Client<S>>
+    where
+        S::S3Client: recorder_from_env_builder_state::IsUnset,
+    {
+        self.s3_client_internal(S3ClientSource::Ready(client))
+    }
+
+    /// Upload through the S3 client `client_future` builds, for clients that
+    /// need `.await` to construct (for example custom credentials through
+    /// `aws_config`). The future runs once on the pipeline worker's runtime,
+    /// so no application runtime is needed yet; `build` does not wait for it.
+    /// Like the recorder builder's
+    /// [`with_s3_uploader_client_future`](crate::RecorderS3ClientExt::with_s3_uploader_client_future).
+    /// Use [`try_s3_async`](Self::try_s3_async) when construction can fail.
+    pub fn s3_client_future<F>(
+        self,
+        client_future: F,
+    ) -> RecorderFromEnvBuilder<recorder_from_env_builder_state::SetS3Client<S>>
+    where
+        S::S3Client: recorder_from_env_builder_state::IsUnset,
+        F: std::future::Future<Output = aws_sdk_s3::Client> + Send + 'static,
+    {
+        self.try_s3_async(async move { Ok(client_future.await) })
+    }
+
+    /// Like [`s3_client_future`](Self::s3_client_future), for construction
+    /// that can fail.
+    ///
+    /// An `Err` applies its [`FailureBehavior`](crate::s3::FailureBehavior):
+    /// `disable_dial9()` stops recording, `disable_s3()` keeps recording
+    /// without uploads. Same contract as the recorder builder's
+    /// [`try_s3_async`](crate::RecorderS3ClientExt::try_s3_async). Uploads
+    /// still need `DIAL9_S3_BUCKET`; without it the future is not polled.
+    ///
+    /// Only one of `s3_client`, `s3_client_future` and `try_s3_async` can be set:
+    ///
+    /// ```compile_fail
+    /// # fn demo(client: aws_sdk_s3::Client) {
+    /// let _ = dial9::recorder_from_env_builder()
+    ///     .s3_client(client.clone())
+    ///     .try_s3_async(async move { Ok(client) });
+    /// # }
+    /// ```
+    pub fn try_s3_async<F>(
+        self,
+        client_future: F,
+    ) -> RecorderFromEnvBuilder<recorder_from_env_builder_state::SetS3Client<S>>
+    where
+        S::S3Client: recorder_from_env_builder_state::IsUnset,
+        F: std::future::Future<
+                Output = Result<aws_sdk_s3::Client, dial9_destinations_s3::FailureBehavior>,
+            > + Send
+            + 'static,
+    {
+        self.s3_client_internal(S3ClientSource::Future(Box::pin(client_future)))
     }
 }
 
@@ -891,7 +979,12 @@ fn build_env_recorder<M: BufferMode>(
     // With S3 configured, sealed segments upload instead of being written back.
     #[cfg(feature = "worker-s3")]
     let core = match (settings.s3, settings.s3_client) {
-        (Some(s3), Some(client)) => core.with_s3_uploader_client(build_s3_config(s3), client),
+        (Some(s3), Some(S3ClientSource::Ready(client))) => {
+            core.with_s3_uploader_client(build_s3_config(s3), client)
+        }
+        (Some(s3), Some(S3ClientSource::Future(client_future))) => {
+            core.try_s3_async(build_s3_config(s3), client_future)
+        }
         (Some(s3), None) => core.with_s3_uploader(build_s3_config(s3)),
         (None, _) => core,
     };
@@ -1821,6 +1914,64 @@ mod tests {
             !uploaded.is_empty(),
             "the sealed segment should upload through the supplied client"
         );
+    }
+
+    #[cfg(feature = "worker-s3")]
+    #[rstest::rstest]
+    #[case::infallible(false)]
+    #[case::fallible(true)]
+    fn builder_uploads_through_an_async_s3_client(#[case] fallible: bool) {
+        let s3_root = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(s3_root.path().join("test-bucket")).expect("bucket dir");
+        let client = fake_s3_client(s3_root.path());
+
+        let builder = recorder_from_env_builder()
+            .env(lookup(&[
+                (ENV_DIAL9_ENABLED, "true"),
+                (ENV_DIAL9_S3_BUCKET, "test-bucket"),
+                (ENV_DIAL9_SERVICE_NAME, "test-svc"),
+            ]))
+            .writer(memory_writer);
+        let builder = if fallible {
+            builder.try_s3_async(async move { Ok(client) })
+        } else {
+            builder.s3_client_future(async move { client })
+        };
+        let (rec, rt) = builder.build().expect("build runtime from env");
+        rt.block_on(async { tokio::spawn(async {}).await.expect("spawned task") });
+        drop(rt);
+        rec.graceful_shutdown(Duration::from_secs(5));
+
+        let uploaded = files_under(&s3_root.path().join("test-bucket").join(DEFAULT_S3_PREFIX));
+        assert!(
+            !uploaded.is_empty(),
+            "the sealed segment should upload through the client the future built"
+        );
+    }
+
+    #[cfg(feature = "worker-s3")]
+    #[test]
+    fn builder_disables_recording_when_the_async_s3_client_fails() {
+        let (rec, rt) = recorder_from_env_builder()
+            .env(lookup(&[
+                (ENV_DIAL9_ENABLED, "true"),
+                (ENV_DIAL9_S3_BUCKET, "test-bucket"),
+            ]))
+            .writer(memory_writer)
+            .try_s3_async(async { Err(crate::s3::FailureBehavior::disable_dial9()) })
+            .build()
+            .expect("build runtime from env");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while rec.handle().is_enabled() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !rec.handle().is_enabled(),
+            "disable_dial9 should stop recording"
+        );
+        drop(rt);
+        rec.graceful_shutdown(Duration::ZERO);
     }
 
     #[rstest::rstest]
