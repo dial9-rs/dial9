@@ -1893,11 +1893,52 @@ mod tests {
         );
     }
 
-    /// An S3 client backed by `s3s-fs` under `root`.
+    /// An in-memory S3 that records the key of every `PutObject`. It keeps no
+    /// files, so unlike `s3s-fs` it does not fail on long keys: s3s-fs writes a
+    /// sidecar named after the base64-encoded key, and a long hostname in the
+    /// default key layout pushes that name past the 255-byte filename limit.
     #[cfg(feature = "worker-s3")]
-    fn fake_s3_client(root: &Path) -> aws_sdk_s3::Client {
-        let fs = s3s_fs::FileSystem::new(root).expect("s3s-fs root");
-        let mut service = s3s::service::S3ServiceBuilder::new(fs);
+    #[derive(Clone, Default)]
+    struct MemoryS3 {
+        keys: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[cfg(feature = "worker-s3")]
+    impl MemoryS3 {
+        fn uploaded_keys(&self) -> Vec<String> {
+            self.keys.lock().expect("keys lock").clone()
+        }
+    }
+
+    #[cfg(feature = "worker-s3")]
+    #[async_trait::async_trait]
+    impl s3s::S3 for MemoryS3 {
+        async fn head_bucket(
+            &self,
+            _request: s3s::S3Request<s3s::dto::HeadBucketInput>,
+        ) -> s3s::S3Result<s3s::S3Response<s3s::dto::HeadBucketOutput>> {
+            Ok(s3s::S3Response::new(s3s::dto::HeadBucketOutput {
+                bucket_region: Some("us-east-1".into()),
+                ..Default::default()
+            }))
+        }
+
+        async fn put_object(
+            &self,
+            request: s3s::S3Request<s3s::dto::PutObjectInput>,
+        ) -> s3s::S3Result<s3s::S3Response<s3s::dto::PutObjectOutput>> {
+            self.keys
+                .lock()
+                .expect("keys lock")
+                .push(request.input.key.clone());
+            Ok(s3s::S3Response::new(s3s::dto::PutObjectOutput::default()))
+        }
+    }
+
+    /// An S3 client backed by `store`.
+    #[cfg(feature = "worker-s3")]
+    fn fake_s3_client(store: &MemoryS3) -> aws_sdk_s3::Client {
+        let mut service = s3s::service::S3ServiceBuilder::new(store.clone());
         service.set_auth(s3s::auth::SimpleAuth::from_single("test", "test"));
         let transport: s3s_aws::Client = service.build().into();
         aws_sdk_s3::Client::from_conf(
@@ -1913,29 +1954,18 @@ mod tests {
         )
     }
 
-    /// Files under `dir`, recursively.
+    /// Whether `store` received a segment under the default S3 prefix.
     #[cfg(feature = "worker-s3")]
-    fn files_under(dir: &Path) -> Vec<PathBuf> {
-        let mut files = Vec::new();
-        let mut dirs = vec![dir.to_path_buf()];
-        while let Some(dir) = dirs.pop() {
-            for entry in std::fs::read_dir(&dir).expect("read dir").flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    dirs.push(path);
-                } else {
-                    files.push(path);
-                }
-            }
-        }
-        files
+    fn uploaded_a_segment(store: &MemoryS3) -> bool {
+        store.uploaded_keys().iter().any(|key| {
+            key.starts_with(&format!("{DEFAULT_S3_PREFIX}/")) && key.ends_with(".bin.gz")
+        })
     }
 
     #[cfg(feature = "worker-s3")]
     #[test]
     fn builder_uploads_through_supplied_s3_client() {
-        let s3_root = tempfile::tempdir().expect("tempdir");
-        std::fs::create_dir(s3_root.path().join("test-bucket")).expect("bucket dir");
+        let store = MemoryS3::default();
 
         let (rec, rt) = recorder_from_env_builder()
             .env(lookup(&[
@@ -1944,16 +1974,15 @@ mod tests {
                 (ENV_DIAL9_SERVICE_NAME, "test-svc"),
             ]))
             .writer(memory_writer)
-            .s3_client(fake_s3_client(s3_root.path()))
+            .s3_client(fake_s3_client(&store))
             .build()
             .expect("build runtime from env");
         rt.block_on(async { tokio::spawn(async {}).await.expect("spawned task") });
         drop(rt);
         rec.graceful_shutdown(Duration::from_secs(5));
 
-        let uploaded = files_under(&s3_root.path().join("test-bucket").join(DEFAULT_S3_PREFIX));
         assert!(
-            !uploaded.is_empty(),
+            uploaded_a_segment(&store),
             "the sealed segment should upload through the supplied client"
         );
     }
@@ -1963,9 +1992,8 @@ mod tests {
     #[case::infallible(false)]
     #[case::fallible(true)]
     fn builder_uploads_through_an_async_s3_client(#[case] fallible: bool) {
-        let s3_root = tempfile::tempdir().expect("tempdir");
-        std::fs::create_dir(s3_root.path().join("test-bucket")).expect("bucket dir");
-        let client = fake_s3_client(s3_root.path());
+        let store = MemoryS3::default();
+        let client = fake_s3_client(&store);
 
         let builder = recorder_from_env_builder()
             .env(lookup(&[
@@ -1984,9 +2012,8 @@ mod tests {
         drop(rt);
         rec.graceful_shutdown(Duration::from_secs(5));
 
-        let uploaded = files_under(&s3_root.path().join("test-bucket").join(DEFAULT_S3_PREFIX));
         assert!(
-            !uploaded.is_empty(),
+            uploaded_a_segment(&store),
             "the sealed segment should upload through the client the future built"
         );
     }

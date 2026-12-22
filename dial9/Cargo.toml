@@ -156,6 +156,7 @@ linux-socket = [
 # dependency would require dial9-sampling to publish before dial9.
 dial9-sampling = { path = "../dial9-sampling", features = ["s3"] }
 sha2 = { workspace = true }
+async-trait = { workspace = true }
 s3s = { workspace = true }
 s3s-fs = { workspace = true }
 s3s-aws = { workspace = true }
