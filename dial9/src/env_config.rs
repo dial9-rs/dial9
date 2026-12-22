@@ -880,6 +880,14 @@ fn build_env_recorder<M: BufferMode>(
         core = core.with_memory_profiling(config);
     }
 
+    let uploads = cfg!(feature = "worker-s3") && settings.s3.is_some();
+    if discards_segments::<M>(uploads) {
+        warn(format_args!(
+            "dial9: the in-memory trace writer has no upload target, so recorded segments \
+             are discarded; set DIAL9_S3_BUCKET or use the default disk writer"
+        ));
+    }
+
     // With S3 configured, sealed segments upload instead of being written back.
     #[cfg(feature = "worker-s3")]
     let core = match (settings.s3, settings.s3_client) {
@@ -898,6 +906,12 @@ fn build_env_recorder<M: BufferMode>(
     };
 
     core.build()
+}
+
+/// Whether sealed segments would be dropped: a memory writer has no write-back
+/// stage, so without an uploader nothing consumes them.
+fn discards_segments<M: BufferMode>(uploads: bool) -> bool {
+    !M::IS_DISK && !uploads
 }
 
 /// The Tokio attach options derived from env: runtime name, task tracking,
@@ -1825,6 +1839,24 @@ mod tests {
             .filter_map(|(var, set)| set.then_some(var))
             .collect();
         assert_eq!(set, vec![name]);
+    }
+
+    #[rstest::rstest]
+    #[case::memory_without_upload(false, false, true)]
+    #[case::memory_with_upload(false, true, false)]
+    #[case::disk_without_upload(true, false, false)]
+    #[case::disk_with_upload(true, true, false)]
+    fn discards_segments_only_for_a_memory_writer_without_upload(
+        #[case] disk: bool,
+        #[case] uploads: bool,
+        #[case] want: bool,
+    ) {
+        let got = if disk {
+            discards_segments::<dial9_core::buffer::Disk>(uploads)
+        } else {
+            discards_segments::<dial9_core::buffer::Memory>(uploads)
+        };
+        assert_eq!(got, want);
     }
 
     #[test]
