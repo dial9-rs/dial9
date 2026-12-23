@@ -86,6 +86,10 @@ pub struct ObjectStream {
     /// on `GetObject`). Forwarded as the response `content-length` header so the
     /// browser can show real download progress.
     pub content_length: Option<i64>,
+    /// The object's entity tag, if the backend has one (S3 returns `ETag` on
+    /// `GetObject`). Forwarded so the browser can revalidate its cached copy
+    /// instead of downloading the object again.
+    pub e_tag: Option<String>,
 }
 
 /// Abstraction over trace storage (S3, local FS, etc.)
@@ -236,8 +240,23 @@ pub trait StorageBackend: Send + Sync {
             Ok(ObjectStream {
                 stream: Box::pin(stream),
                 content_length,
+                e_tag: None,
             })
         })
+    }
+
+    /// Like [`get_object_stream`](StorageBackend::get_object_stream), but
+    /// returns `Ok(None)` when the object's entity tag matches `if_none_match`
+    /// (an HTTP `If-None-Match` value), so an unchanged object is not
+    /// transferred. The default ignores the condition.
+    fn get_object_stream_if_none_match(
+        &self,
+        bucket: &str,
+        key: &str,
+        _if_none_match: Option<&str>,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<ObjectStream>, StorageError>> + Send + '_>> {
+        let object = self.get_object_stream(bucket, key);
+        Box::pin(async move { object.await.map(Some) })
     }
 }
 
