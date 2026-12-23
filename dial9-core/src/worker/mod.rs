@@ -725,7 +725,7 @@ impl WorkerLoop {
                 }
             }
 
-            Self::wait_for_more(&self.fs, &self.stop, self.poll_interval).await;
+            Self::wait_for_more(&self.fs, &self.stop, self.poll_interval, false).await;
         }
     }
 
@@ -813,7 +813,7 @@ impl WorkerLoop {
                 // Relies on every caller cancelling `self.stop` right after marking the
                 // writer done, which wakes this select via `stop.cancelled()`
                 // instead. Breaking that ordering can deadlock this loop.
-                _ = Self::wait_for_more(&self.fs, &self.stop, self.poll_interval),
+                _ = Self::wait_for_more(&self.fs, &self.stop, self.poll_interval, true),
                     if !dumps.is_empty() => {}
             }
         }
@@ -929,7 +929,8 @@ impl WorkerLoop {
 
     /// Park until new segments may be available or we're told to stop.
     ///
-    /// Disk polls on `poll_interval`, memory awaits the ring's wakeup via [`Fs::wait_for_wakeup`].
+    /// Disk polls on `poll_interval`, memory awaits the ring's wakeup via [`Fs::wait_for_wakeup`],
+    /// or [`Fs::wait_for_push`] when `windowed`.
     ///
     /// Borrows only `fs` and `stop` (both `Sync`) rather than `&self`, so the
     /// `run()` future stays `Send` (`WorkerLoop` holds non-`Sync` processors).
@@ -937,6 +938,7 @@ impl WorkerLoop {
         fs: &Fs,
         stop: &tokio_util::sync::CancellationToken,
         poll_interval: Duration,
+        windowed: bool,
     ) {
         if fs.is_disk() {
             crate::shuttle_select! {
@@ -944,9 +946,16 @@ impl WorkerLoop {
                 _ = crate::primitives::time::sleep(poll_interval) => {}
             }
         } else {
+            let wakeup = async {
+                if windowed {
+                    fs.wait_for_push().await
+                } else {
+                    fs.wait_for_wakeup().await
+                }
+            };
             crate::shuttle_select! {
                 _ = stop.cancelled() => {}
-                _ = fs.wait_for_wakeup() => {}
+                _ = wakeup => {}
             }
         }
     }
