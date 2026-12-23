@@ -310,7 +310,7 @@ pub(crate) fn decode_samples_with_stats(
     }
     if !single_event_spans.is_empty() {
         let single_event_resolution = single_event::resolve_single_event_spans(
-            &single_event_spans,
+            single_event_spans,
             &poll_timeline,
             source_key,
             &boot_id,
