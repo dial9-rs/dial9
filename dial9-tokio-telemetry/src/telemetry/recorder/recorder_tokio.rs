@@ -793,7 +793,7 @@ fn finalize_attached_runtime(
     // next flush.
     //
     // Bind first: without tokio's task hooks the polls come from the
-    // `WakeTraced` wrapper, which finds this context by the runtime id it
+    // `TracedFuture`'s wake tracer, which finds this context by the runtime id it
     // is running on.
     ctx.bind_runtime(rt_handle.id());
     register_attached_runtime(

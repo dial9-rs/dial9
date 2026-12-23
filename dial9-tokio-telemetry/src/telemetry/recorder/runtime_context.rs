@@ -88,7 +88,7 @@ thread_local! {
     static TRACKING_ATTEMPTED: Cell<bool> = const { Cell::new(false) };
     /// Monotonic timestamp captured in `on_before_task_poll`, cleared in
     /// `on_after_task_poll`. Allows code running inside a poll (e.g.
-    /// `TaskDumped`, memory profiler) to reuse the timestamp without an extra
+    /// task-dump capture, memory profiler) to reuse the timestamp without an extra
     /// clock read.
     static POLL_START_TS: Cell<Option<NonZeroU64>> = const { Cell::new(None) };
     /// Last timestamp returned by `poll_start_ts_monotonic`. Ensures strictly
@@ -936,7 +936,7 @@ pub(crate) fn cache_runtime_ctx(runtime: tokio::runtime::Id, ctx: &Arc<RuntimeCo
 
 /// Whether a recorded poll span is open on this thread: set by
 /// [`make_poll_start`], cleared by [`RuntimeContext::record_poll_end`]. The
-/// `WakeTraced` wrapper reads it to leave polls that tokio's hooks (or an outer
+/// `TracedFuture`'s wake tracer reads it to leave polls that tokio's hooks (or an outer
 /// wrapper) already record to their recorder.
 pub(crate) fn poll_span_open() -> bool {
     POLL_START_TS.with(|c| c.get().is_some())

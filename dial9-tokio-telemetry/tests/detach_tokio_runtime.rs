@@ -525,7 +525,7 @@ fn same_name_restart_metadata_lists_live_workers() {
 
 /// A runtime that keeps running after detach records no poll, park, spawn or
 /// terminate events from dial9's hooks: tokio's park hooks, plus its task
-/// hooks under `tokio_unstable` or the `WakeTraced` wrapper otherwise.
+/// hooks under `tokio_unstable` or `TracedFuture`'s wake tracer otherwise.
 #[rstest]
 #[case::multi_thread(Flavor::OneWorker)]
 #[case::current_thread(Flavor::CurrentThread)]

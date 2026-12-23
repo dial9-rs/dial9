@@ -2,9 +2,9 @@
 //!
 //! Two shapes, because the wrapper charges in two places:
 //! - `poll_one_task`: one task yielding N times, so the count is dominated by
-//!   the per-poll path (`WakeTraced::poll`).
+//!   the per-poll path (`TracedFuture::poll`).
 //! - `spawn_many_tasks`: N tasks that finish on their first poll, so the count
-//!   is dominated by per-task setup (`TracedFuture` -> `WakeTraced::new`).
+//!   is dominated by per-task setup (`TracedFuture` resolving its instrumentation).
 //!
 //! A `tokio::spawn` variant of each runs alongside as the uninstrumented
 //! floor; the interesting number is the gap, not the absolute.
