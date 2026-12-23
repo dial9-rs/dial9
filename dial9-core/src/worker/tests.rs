@@ -1882,7 +1882,7 @@ mod triggered_worker_tests {
     use crate::dump::{self, DumpError};
     use crate::fs::{EpochWindow, Fs};
     use crate::pipeline::{ProcessError, ProcessErrorKind, SegmentData, SegmentProcessor};
-    use crate::worker::epoch_to_system;
+    use crate::worker::{WorkerLoop, epoch_to_system};
     use assert2::check;
     use std::collections::HashMap;
     use std::future::Future;
@@ -2143,6 +2143,117 @@ mod triggered_worker_tests {
         stop.cancel();
         let receipt_wide = fut_wide.await.unwrap();
         check!(receipt_wide.segments_processed == 1);
+        worker.await.unwrap();
+    }
+
+    /// Fails the first `failures` attempts retryably, noting when each
+    /// attempt ran.
+    struct TimedFailures {
+        failures: usize,
+        attempts: Arc<Mutex<Vec<tokio::time::Instant>>>,
+    }
+
+    impl SegmentProcessor for TimedFailures {
+        fn name(&self) -> &'static str {
+            "TimedFailures"
+        }
+        fn process(
+            &mut self,
+            data: SegmentData,
+        ) -> Pin<Box<dyn Future<Output = Result<SegmentData, ProcessError>> + Send + '_>> {
+            let mut attempts = self.attempts.lock().unwrap();
+            attempts.push(tokio::time::Instant::now());
+            let fail = attempts.len() <= self.failures;
+            Box::pin(async move {
+                if fail {
+                    Err(ProcessError::new(
+                        data,
+                        ProcessErrorKind::transfer(Box::from("transient"), true),
+                    ))
+                } else {
+                    Ok(data)
+                }
+            })
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disk_retries_are_paced_during_shutdown_drain() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("trace.0.bin"),
+            segment_with_epoch(now_epoch()),
+        )
+        .unwrap();
+        let fs = Fs::new_disk(dir.path(), "trace");
+        fs.mark_writer_done();
+        let stop = tokio_util::sync::CancellationToken::new();
+        stop.cancel();
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let poll = Duration::from_millis(100);
+        let mut worker = WorkerLoop::new(
+            fs,
+            poll,
+            vec![Box::new(TimedFailures {
+                failures: 4,
+                attempts: attempts.clone(),
+            })],
+            stop,
+            metrique_writer::sink::DevNullSink::boxed(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        worker.run().await;
+
+        let attempts = attempts.lock().unwrap();
+        check!(attempts.len() == 5);
+        // The pass before the drain loop and the drain's first pass are not
+        // delayed: the latter may hold segments sealed during the former.
+        for pair in attempts.windows(2).skip(1) {
+            check!(pair[1] - pair[0] >= poll);
+        }
+    }
+
+    /// A dump whose forward window has elapsed, but which a pending disk
+    /// retry holds open, must not wake the worker immediately.
+    #[tokio::test(start_paused = true)]
+    async fn disk_retries_stay_paced_after_forward_window_elapses() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("trace.0.bin"),
+            segment_with_epoch(now_epoch()),
+        )
+        .unwrap();
+        let fs = Fs::new_disk(dir.path(), "trace");
+        let (trigger, rx) = dump::channel();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let worker = spawn_worker(
+            fs,
+            vec![Box::new(TimedFailures {
+                failures: 200,
+                attempts: attempts.clone(),
+            })],
+            rx,
+            stop.clone(),
+        );
+
+        let receipt = trigger
+            .dump_time_range(Duration::from_secs(60), Duration::from_secs(1))
+            .await
+            .unwrap();
+        check!(receipt.segments_processed == 1);
+        {
+            let attempts = attempts.lock().unwrap();
+            check!(attempts.len() == 201);
+            // One attempt per 10ms poll (plus at most one extra at the
+            // deadline), so 200 retries outlast the 1s window by about 1s.
+            check!(attempts[200] - attempts[0] >= Duration::from_millis(1900));
+        }
+
+        stop.cancel();
         worker.await.unwrap();
     }
 

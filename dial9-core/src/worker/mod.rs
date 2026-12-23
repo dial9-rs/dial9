@@ -501,6 +501,9 @@ struct PassStats {
     retry_dump_ids: Vec<crate::dump::DumpId>,
     /// Segments that passed window matching and entered the pipeline.
     entered_pipeline: usize,
+    /// Disk segments released after a retryable failure; the next scan
+    /// dispenses them again.
+    disk_retries: usize,
     /// Readiness wait ended before another segment could enter the pipeline.
     interruption: Option<TriggeredPipelineWait>,
 }
@@ -721,7 +724,13 @@ impl WorkerLoop {
                         tracing::debug!(target: "dial9_worker", "Exiting run loop: drain complete");
                         return;
                     }
-                    self.process_segments(taken.segments, &mut [], None).await;
+                    let stats = self.process_segments(taken.segments, &mut [], None).await;
+                    // Pace a pass that only released retries: the next scan
+                    // returns them at once. `stop` may already be cancelled,
+                    // so this sleeps regardless; the drain timeout bounds it.
+                    if stats.disk_retries > 0 && stats.disk_retries == stats.entered_pipeline {
+                        crate::primitives::time::sleep(self.poll_interval).await;
+                    }
                 }
             }
 
@@ -739,6 +748,7 @@ impl WorkerLoop {
 
         loop {
             let mut retry_hold = Vec::new();
+            let mut now = crate::primitives::time::now();
             if !dumps.is_empty() {
                 let result = self.drain_matching(&mut dumps, &mut rx, &mut rx_open).await;
                 if result.interruption == Some(TriggeredPipelineWait::Deadline) {
@@ -766,7 +776,7 @@ impl WorkerLoop {
                 // there keeps everything open until the head of the ring
                 // settles (budget-bounded, brief).
                 let exhaustive = self.fs.take_is_exhaustive();
-                let now = crate::primitives::time::now();
+                now = crate::primitives::time::now();
                 let mut i = 0;
                 while i < dumps.len() {
                     let held = !retry_hold.is_empty()
@@ -796,7 +806,13 @@ impl WorkerLoop {
                 return;
             }
 
-            let min_deadline = dumps.iter().filter_map(|d| d.deadline).min();
+            // A dump still open past its deadline is held by a retry: waking
+            // for it would retry without pause. `wait_for_more` paces it.
+            let min_deadline = dumps
+                .iter()
+                .filter_map(|d| d.deadline)
+                .filter(|&deadline| deadline > now)
+                .min();
             crate::shuttle_select! {
                 _ = self.stop.cancelled() => {}
                 req = rx.rx.recv(), if rx_open => {
@@ -1238,6 +1254,7 @@ impl WorkerLoop {
                                 SegmentRef::Disk(_) => {
                                     tracing::debug!(target: "dial9_worker", id = %data.segment(), err = %kind_msg, "retryable error");
                                     self.fs.release_claim(data.segment());
+                                    stats.disk_retries += 1;
                                     stats
                                         .retry_dump_ids
                                         .extend(matched.iter().map(|&i| dumps[i].id));
