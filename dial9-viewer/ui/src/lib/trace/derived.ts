@@ -127,7 +127,7 @@ export interface DetectorInputs {
 function anyWorkerCpuTime(lanes: LaneSource): boolean {
   if (lanes.columnar) return lanes.store.anyActiveCpuTime();
   for (const lane of Object.values(lanes.workerSpans)) {
-    for (const a of lane.actives) if (a.ratio > 0 && a.end > a.start) return true;
+    for (const a of lane.actives) if (a.ratio != null && a.ratio > 0 && a.end > a.start) return true;
   }
   return false;
 }

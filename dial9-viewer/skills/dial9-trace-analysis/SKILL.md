@@ -75,10 +75,11 @@ process.stderr.write('\n');
   workerSpans: {
     [workerId]: {
       utilization: number,          // fraction of time active (0..1)
-      avgCpuRatio: number,          // average CPU ratio during active spans
+      avgCpuRatio: number,          // average CPU ratio during active spans (0 when ratioCount is 0)
       pollCount: number,
       parkCount: number,
       activeCount: number,
+      ratioCount: number,           // active spans with a known CPU ratio
       schedWaits: number[],         // kernel scheduling delays (ns), sorted descending
     }
   },
@@ -162,7 +163,7 @@ Reconstructs structured spans from raw events. Returns:
     [workerId]: {
       polls: [{start, end, taskId, spawnLoc, cpuSamples?, schedSamples?}],
       parks: [{start, end, schedWait}],
-      actives: [{start, end, ratio}],  // ratio = CPU time / wall time
+      actives: [{start, end, ratio}],  // ratio = CPU time / wall time, null if unknown
       cpuSampleTimes: number[],
     }
   },
@@ -177,7 +178,7 @@ Reconstructs structured spans from raw events. Returns:
 Key concepts:
 - **Poll span**: PollStart → PollEnd. Duration is how long a single `.poll()` call took.
 - **Park span**: WorkerPark → WorkerUnpark. Worker had no work and went to sleep.
-- **Active span**: WorkerUnpark → WorkerPark. Worker was awake and processing tasks. `ratio` is CPU utilization (1.0 = fully on-CPU, <1.0 = some time descheduled by kernel).
+- **Active span**: WorkerUnpark → WorkerPark. Worker was awake and processing tasks. `ratio` is CPU utilization (1.0 = fully on-CPU, <1.0 = some time descheduled by kernel). A worker that is awake at its first or last event gets an active span there too, with a `null` ratio because the park or unpark that reads the CPU time is outside the trace.
 - **schedWait**: On Unpark events, how long the kernel took to reschedule the worker thread after it was woken.
 
 ## attachCpuSamples(cpuSamples, workerSpans)

@@ -459,7 +459,8 @@ function drawLaneBackground(
   ctx.fillRect(0, top, drawW, laneH);
 
   // CPU scheduling tint: one representative active per pixel column, longest
-  // wins. Only when the trace carries CPU time.
+  // wins. Only when the trace carries CPU time; a period with no ratio keeps
+  // the base color.
   if (!input.hasCpuTime) return;
   let reps: readonly ActiveSpan[];
   if (isColumnarLane(spans)) {
@@ -474,6 +475,7 @@ function drawLaneBackground(
     );
   }
   for (const s of reps) {
+    if (s.ratio == null) continue;
     const x1 = Math.max(0, nsToX(s.start));
     const x2 = Math.min(drawW, nsToX(s.end));
     const w = Math.max(x2 - x1, 1);

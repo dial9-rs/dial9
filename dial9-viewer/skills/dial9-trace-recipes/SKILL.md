@@ -176,7 +176,8 @@ const { analyzeTraces } = require('./analyze.js');
 const result = await analyzeTraces('/path/to/traces/');
 for (const w of result.workerIds) {
   const ws = result.workerSpans[w];
-  console.log(`Worker ${w}: ${(ws.utilization * 100).toFixed(1)}% active, avg CPU ratio ${ws.avgCpuRatio.toFixed(3)}`);
+  const cpu = ws.ratioCount > 0 ? ws.avgCpuRatio.toFixed(3) : 'N/A';
+  console.log(`Worker ${w}: ${(ws.utilization * 100).toFixed(1)}% active, avg CPU ratio ${cpu}`);
 }
 ```
 
