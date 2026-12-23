@@ -65,7 +65,9 @@ declare module "*/trace_analysis.js" {
   }
 
   /**
-   * Worker awake period (Unpark -> Park). `ratio` is CPU time / wall time.
+   * Worker awake period (Unpark -> Park). `ratio` is CPU time / wall time. A
+   * worker awake at its first or last event gets a period there too, with a null
+   * ratio: the park or unpark that would have read the CPU time is missing.
    * Active spans crossing a block-in-place gap are DISCARDED (the CPU-time
    * delta mixes two threads and is meaningless), so gaps appear as missing
    * actives, never as spans with a bogus ratio.
@@ -73,7 +75,7 @@ declare module "*/trace_analysis.js" {
   export interface ActiveSpan {
     start: number;
     end: number;
-    ratio: number;
+    ratio: number | null;
   }
 
   export interface WorkerLane {

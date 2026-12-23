@@ -428,7 +428,7 @@
    * @param {number[]} workerIds - sorted worker IDs
    * @param {number} maxTs - end-of-trace timestamp for closing open spans
    * @returns {{
-   *   workerSpans: Object<number, { polls: Array<{start: number, end: number, taskId?: number, spawnLocId?: string|null, spawnLoc?: string|null, schedulingDelay?: number}>, parks: Array<{start: number, end: number, schedWait: number}>, actives: Array<{start: number, end: number, ratio: number}>, cpuSampleTimes: number[] }>,
+   *   workerSpans: Object<number, { polls: Array<{start: number, end: number, taskId?: number, spawnLocId?: string|null, spawnLoc?: string|null, schedulingDelay?: number}>, parks: Array<{start: number, end: number, schedWait: number}>, actives: Array<{start: number, end: number, ratio: number|null}>, cpuSampleTimes: number[] }>,
    *   perWorker: Object<number, import('./trace_parser.js').TraceEvent[]>,
    *   queueSamples: Array<{t: number, global: number}>,
    *   workerQueueSamples: Object<number, Array<{t: number, local: number}>>,
@@ -457,6 +457,31 @@
     let maxLocalQueue = 1;
     const wakesByTask = {};
     const wakesByWorker = {};
+    let minTs = Infinity;
+
+    // Only parks and unparks read the CPU time. A period cut by a trace edge
+    // misses one of them, so its wall time counts but its ratio is unknown.
+    const pushActive = (w, unpark, end, endCpu) => {
+      const start = unpark.timestamp;
+      const wallDelta = end - start;
+      // Suppress active spans that cross a block-in-place gap.
+      // The CPU-time delta mixes two threads and is meaningless.
+      for (const g of gapsByW[w] ?? []) {
+        if (g.startNs >= end) break;
+        if (g.endNs > start) return;
+      }
+      let ratio = null;
+      if (unpark.cpuTime != null && endCpu != null) {
+        ratio =
+          wallDelta > 0
+            ? Math.min((endCpu - unpark.cpuTime) / wallDelta, 1.0)
+            : 1.0;
+      } else if (wallDelta <= 0) {
+        return;
+      }
+      workerSpans[w].actives.push({ start, end, ratio });
+    };
+
     for (const w of workerIds) {
       workerSpans[w] = {
         polls: [],
@@ -471,6 +496,7 @@
     // Also index wake events in the same pass
     const perWorker = {};
     for (const e of events) {
+      if (e.timestamp < minTs) minTs = e.timestamp;
       if (e.eventType === EVENT_TYPES.WakeEvent) {
         (wakesByTask[e.wokenTaskId] ??= []).push({
           timestamp: e.timestamp,
@@ -497,6 +523,17 @@
     }
 
     for (const [w, wEvents] of Object.entries(perWorker)) {
+      // Recover the state the worker was in before its first event. An unpark
+      // or a PollEnd closes something that was running when the trace started.
+      // Otherwise the worker may belong to a runtime that started later, so
+      // count it from its own first event.
+      const first = wEvents[0];
+      if (first.eventType !== EVENT_TYPES.WorkerUnpark) {
+        const running = first.eventType === EVENT_TYPES.PollEnd;
+        openUnpark[w] = { timestamp: running ? minTs : first.timestamp, cpuTime: null };
+      } else if (first.timestamp > minTs) {
+        openPark[w] = minTs;
+      }
       for (const e of wEvents) {
         // Extract local queue samples inline
         if (
@@ -576,29 +613,7 @@
           }
           openPark[w] = e.timestamp;
           if (openUnpark[w] != null) {
-            const activeStart = openUnpark[w].timestamp;
-            const activeEnd = e.timestamp;
-            // Suppress active spans that cross a block-in-place gap.
-            // The CPU-time delta mixes two threads and is meaningless.
-            const wGaps = gapsByW[w];
-            let crossesGap = false;
-            if (wGaps) {
-              for (const g of wGaps) {
-                if (g.startNs >= activeEnd) break;
-                if (g.endNs > activeStart) { crossesGap = true; break; }
-              }
-            }
-            if (!crossesGap) {
-              const wallDelta = activeEnd - activeStart;
-              const cpuDelta = e.cpuTime - openUnpark[w].cpuTime;
-              const ratio =
-                wallDelta > 0 ? Math.min(cpuDelta / wallDelta, 1.0) : 1.0;
-              workerSpans[w].actives.push({
-                start: activeStart,
-                end: activeEnd,
-                ratio,
-              });
-            }
+            pushActive(w, openUnpark[w], e.timestamp, e.cpuTime);
             openUnpark[w] = null;
           }
         } else if (e.eventType === EVENT_TYPES.WorkerUnpark) {
@@ -625,12 +640,18 @@
       }
     }
 
-    // Close any open park spans at trace end.
+    // Close any open park and active spans at trace end.
     // Open polls are discarded: a PollStart without a matching PollEnd
     // means the segment rotated mid-poll, not that the poll was long (#194).
     for (const w of workerIds) {
       if (openPark[w] != null)
         workerSpans[w].parks.push({ start: openPark[w], end: maxTs });
+      // An open poll shows the worker was still running. Without one its
+      // runtime may have shut down, so stop at its last event.
+      if (openUnpark[w] != null) {
+        const end = openPoll[w] != null ? maxTs : perWorker[w].at(-1).timestamp;
+        pushActive(w, openUnpark[w], end, null);
+      }
     }
 
     // Global queue samples
@@ -1105,6 +1126,7 @@
         }
       } else if (filterType === "off-cpu-active" && opts && opts.hasWorkerCpuTime) {
         for (const a of spans.actives) {
+          if (a.ratio == null) continue;
           const wall = a.end - a.start;
           // Ranked by how much of the period was spent OFF the CPU, with no
           // "busy for 1ms" or "under 50% on-CPU" gate: those cutoffs hid a

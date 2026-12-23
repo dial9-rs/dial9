@@ -36,7 +36,7 @@ const defaultMeta = { taskId: 0, spawnLocId: 0 as number | string | null, spawnL
 interface SpanEmitter {
   poll(w: number, start: number, end: number, taskId: number, spawnLocId: number | string | null, spawnLoc: string | null, openEnded: boolean, schedulingDelay?: number): void;
   park(w: number, start: number, end: number, schedWait?: number | null): void;
-  active(w: number, start: number, end: number, ratio: number): void;
+  active(w: number, start: number, end: number, ratio: number | null): void;
 }
 
 /** Builds the fat WorkerLane dict, byte-identical to the frozen output. */
@@ -61,7 +61,7 @@ class FatSpanEmitter implements SpanEmitter {
     // Omit the key entirely on the trace-end close, matching the frozen push.
     this.workerSpans[w]!.parks.push(schedWait === undefined ? { start, end } : { start, end, schedWait });
   }
-  active(w: number, start: number, end: number, ratio: number): void {
+  active(w: number, start: number, end: number, ratio: number | null): void {
     this.workerSpans[w]!.actives.push({ start, end, ratio });
   }
 }
@@ -78,7 +78,7 @@ class StoreSpanEmitter implements SpanEmitter {
   park(w: number, start: number, end: number, schedWait?: number | null): void {
     this.b.pushPark(w, start, end, schedWait ?? null);
   }
-  active(w: number, start: number, end: number, ratio: number): void {
+  active(w: number, start: number, end: number, ratio: number | null): void {
     this.b.pushActive(w, start, end, ratio);
   }
 }
@@ -113,13 +113,36 @@ function* reconstructChunked(
 ): Generator<number, SpanAggregates, void> {
   const openPoll: ByWorker<number | null> = {};
   const openPark: ByWorker<number | null> = {};
-  const openUnpark: ByWorker<{ timestamp: number; cpuTime: number } | null> = {};
+  const openUnpark: ByWorker<{ timestamp: number; cpuTime: number | null } | null> = {};
   const openPollMeta: ByWorker<{ taskId: number; spawnLocId: number | string | null; spawnLoc: string | null; schedulingDelay?: number | undefined }> = {};
 
   const gapsByW: ByWorker<BlockInPlaceGap[]> = {};
   if (blockInPlaceGaps && blockInPlaceGaps.length > 0) {
     for (const g of blockInPlaceGaps) (gapsByW[g.workerId] ??= []).push(g);
   }
+
+  // Only parks and unparks read the CPU time. A period cut by a trace edge
+  // misses one of them, so its wall time counts but its ratio is unknown.
+  const pushActive = (
+    w: number,
+    unpark: { timestamp: number; cpuTime: number | null },
+    end: number,
+    endCpu: number | null,
+  ): void => {
+    const start = unpark.timestamp;
+    const wallDelta = end - start;
+    for (const g of gapsByW[w] ?? []) {
+      if (g.startNs >= end) break;
+      if (g.endNs > start) return;
+    }
+    let ratio: number | null = null;
+    if (unpark.cpuTime != null && endCpu != null) {
+      ratio = wallDelta > 0 ? Math.min((endCpu - unpark.cpuTime) / wallDelta, 1.0) : 1.0;
+    } else if (wallDelta <= 0) {
+      return;
+    }
+    emit.active(w, start, end, ratio);
+  };
 
   const queueSampleIndex = new QueueSampleIndex();
   let maxLocalQueue = 1;
@@ -183,6 +206,14 @@ function* reconstructChunked(
   let step = 0;
   for (const workerKey in perWorker) {
     const w = Number(workerKey);
+    // Recover the state the worker was in before its first event (see frozen).
+    const first = perWorker[workerKey]![0]!;
+    if (eventType[first] !== EVT.WorkerUnpark) {
+      const running = eventType[first] === EVT.PollEnd;
+      openUnpark[workerKey] = { timestamp: running ? store.minTs : ts[first]!, cpuTime: null };
+    } else if (ts[first]! > store.minTs) {
+      openPark[workerKey] = store.minTs;
+    }
     for (const i of perWorker[workerKey]!) {
       if ((++step & CHUNK_MASK) === 0) yield (done + step) / totalWork;
       const et = eventType[i];
@@ -222,22 +253,7 @@ function* reconstructChunked(
         openPark[workerKey] = t;
         const ou = openUnpark[workerKey];
         if (ou != null) {
-          const activeStart = ou.timestamp;
-          const activeEnd = t;
-          const wGaps = gapsByW[workerKey];
-          let crossesGap = false;
-          if (wGaps) {
-            for (const g of wGaps) {
-              if (g.startNs >= activeEnd) break;
-              if (g.endNs > activeStart) { crossesGap = true; break; }
-            }
-          }
-          if (!crossesGap) {
-            const wallDelta = activeEnd - activeStart;
-            const cpuDelta = cpuTime[i]! - ou.cpuTime;
-            const ratio = wallDelta > 0 ? Math.min(cpuDelta / wallDelta, 1.0) : 1.0;
-            emit.active(w, activeStart, activeEnd, ratio);
-          }
+          pushActive(w, ou, t, cpuTime[i]!);
           openUnpark[workerKey] = null;
         }
       } else if (et === EVT.WorkerUnpark) {
@@ -250,9 +266,14 @@ function* reconstructChunked(
     }
   }
 
-  // Close open park spans at trace end; open polls are discarded (see frozen).
+  // Close open park and active spans at trace end; open polls are discarded,
+  // but show their worker was still running (see frozen).
   for (const w of workerIds) {
     if (openPark[w] != null) emit.park(w, openPark[w]!, maxTs);
+    if (openUnpark[w] != null) {
+      const end = openPoll[w] != null ? maxTs : ts[perWorker[w]!.at(-1)!]!;
+      pushActive(w, openUnpark[w]!, end, null);
+    }
   }
 
   done += step;
