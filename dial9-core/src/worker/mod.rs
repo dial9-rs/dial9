@@ -279,10 +279,15 @@ where
     Teardown: FnOnce(),
 {
     let fs = writer.fs_handle()?;
+    let namespace_lock = writer.namespace_lock();
     let pipeline_state = config.state.clone();
     Some(crate::primitives::thread::spawn_named(
         "dial9-worker",
         move || {
+            // Declared first so it drops last. The writer is gone by the time
+            // the shutdown drain runs, and a peer's startup GC deletes the
+            // segments of an unlocked namespace.
+            let _namespace_lock = namespace_lock;
             // Covers a panic before `run_background_task_inner` sets its own
             // guard, which would leave the status `Initializing`. Created in
             // the thread so a failed spawn doesn't drop it.

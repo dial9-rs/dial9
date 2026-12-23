@@ -928,6 +928,156 @@ mod tests {
         );
     }
 
+    /// A namespaced writer over `trace_dir`, as `recorder_from_env` builds it,
+    /// and the namespace directory it owns.
+    #[cfg(all(unix, feature = "pipeline"))]
+    fn namespaced_writer(trace_dir: &std::path::Path) -> (DiskBuffer, std::path::PathBuf) {
+        let namespace = crate::boot_id::setup_namespace(trace_dir, false).expect("namespace");
+        let mut writer = DiskBuffer::builder()
+            .base_path(&namespace.dir)
+            .max_total_size(1 << 20)
+            .build()
+            .expect("writer");
+        writer.set_namespace(namespace.boot_id, namespace.lock);
+        (writer, namespace.dir)
+    }
+
+    /// A peer that starts while `graceful_shutdown` drains the worker must see
+    /// the namespace as live: its startup GC would otherwise delete segments the
+    /// worker has yet to process. Once the drain is over the namespace is free.
+    #[cfg(all(unix, feature = "pipeline"))]
+    #[test]
+    fn namespace_lock_is_held_until_the_worker_has_drained() {
+        use crate::boot_id::setup_namespace;
+        use crate::pipeline::{ProcessError, SegmentData, SegmentProcessor};
+        use std::future::Future;
+        use std::path::PathBuf;
+        use std::pin::Pin;
+        use std::sync::mpsc;
+
+        /// Starts a peer, with GC, while a segment is being processed, and
+        /// reports whether the segment outlived it.
+        struct PeerStarts {
+            trace_dir: PathBuf,
+            segment: PathBuf,
+            survived: mpsc::Sender<bool>,
+        }
+        impl SegmentProcessor for PeerStarts {
+            fn name(&self) -> &'static str {
+                "PeerStarts"
+            }
+            fn process(
+                &mut self,
+                data: SegmentData,
+            ) -> Pin<Box<dyn Future<Output = Result<SegmentData, ProcessError>> + Send + '_>>
+            {
+                assert!(self.segment.exists(), "the segment is still queued");
+                let _peer = setup_namespace(&self.trace_dir, true).expect("peer namespace");
+                self.survived
+                    .send(self.segment.exists())
+                    .expect("the test is waiting");
+                Box::pin(async move { Ok(data) })
+            }
+        }
+
+        let trace_dir = tempfile::tempdir().expect("tempdir");
+        let (writer, namespace_dir) = namespaced_writer(trace_dir.path());
+        let (survived_tx, survived_rx) = mpsc::channel();
+        let recorder = recorder(writer)
+            .source(OnceSource {
+                emitted: false,
+                value: 7,
+            })
+            .pipe(PeerStarts {
+                trace_dir: trace_dir.path().to_path_buf(),
+                segment: namespace_dir.join("trace.0.bin"),
+                survived: survived_tx,
+            })
+            // The worker only sees the segment in the shutdown drain.
+            .worker_poll_interval(Duration::from_secs(3600))
+            .build();
+        recorder.graceful_shutdown(Duration::from_secs(5));
+
+        assert_eq!(
+            survived_rx.try_iter().collect::<Vec<_>>(),
+            [true],
+            "a peer deleted the segment while the worker was draining it"
+        );
+        let _peer = setup_namespace(trace_dir.path(), true).expect("peer namespace");
+        assert!(
+            !namespace_dir.exists(),
+            "the namespace must be reclaimable after graceful_shutdown"
+        );
+    }
+
+    /// Dropping the recorder does not wait for the worker, so the namespace must
+    /// stay locked while the worker finishes the segment it is on.
+    #[cfg(all(unix, feature = "pipeline"))]
+    #[test]
+    fn namespace_lock_outlives_a_dropped_recorder_until_the_worker_stops() {
+        use crate::boot_id::{acquire_namespace_lock, setup_namespace};
+        use crate::pipeline::{ProcessError, SegmentData, SegmentProcessor};
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::mpsc;
+
+        /// Holds the worker thread in `process` until the test releases it.
+        struct Gated {
+            started: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+        }
+        impl SegmentProcessor for Gated {
+            fn name(&self) -> &'static str {
+                "Gated"
+            }
+            fn process(
+                &mut self,
+                data: SegmentData,
+            ) -> Pin<Box<dyn Future<Output = Result<SegmentData, ProcessError>> + Send + '_>>
+            {
+                self.started.send(()).expect("the test is waiting");
+                // Err once the test has dropped the sender: done either way.
+                let _ = self.release.recv();
+                Box::pin(async move { Ok(data) })
+            }
+        }
+
+        let trace_dir = tempfile::tempdir().expect("tempdir");
+        let (writer, namespace_dir) = namespaced_writer(trace_dir.path());
+        // Already sealed, so the worker takes it on its first poll.
+        let segment = namespace_dir.join("trace.7.bin");
+        std::fs::write(&segment, b"queued segment").expect("write queued segment");
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let recorder = recorder(writer)
+            .pipe(Gated {
+                started: started_tx,
+                release: release_rx,
+            })
+            .build();
+        started_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the worker never took the segment");
+        drop(recorder);
+
+        let _peer = setup_namespace(trace_dir.path(), true).expect("peer namespace");
+        let survived = segment.exists();
+        drop(release_tx);
+        assert!(
+            survived,
+            "a peer deleted the segment while the worker was processing it"
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while acquire_namespace_lock(&namespace_dir).is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the lock was not released after the worker stopped"
+            );
+            std::thread::yield_now();
+        }
+    }
+
     #[test]
     fn segment_metadata_merges_last_key_wins() {
         let mut md = vec![
