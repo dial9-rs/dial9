@@ -8,6 +8,41 @@ crate::primitives::thread_local! {
     pub(super) static INSTRUMENTED_SPAWN: Cell<u32> = const { Cell::new(0) };
 }
 
+/// Futures larger than this many bytes are boxed before dial9 spawns them.
+///
+/// Spawning moves a future by value through several calls, into the task,
+/// and tokio copies the whole task stage again when the task completes, so a
+/// large future is copied several times per task. Boxing it first copies it
+/// once, after which only a pointer moves. Below this size the extra
+/// allocation costs about as much as it saves. tokio boxes futures above
+/// 16 KiB in release builds (2 KiB in debug builds) for stack safety; this
+/// threshold is lower because it is chosen for copy cost.
+///
+/// The docs of [`Dial9TokioHandle`], [`spawn`] and
+/// [`Dial9TokioHandle::spawn_with`], and `tests/auto_box.rs`, state this as
+/// 2 KiB; `auto_box_boxes_only_above_the_threshold` fails if it changes
+/// without them.
+pub(crate) const BOX_FUTURE_THRESHOLD: usize = 2048;
+
+/// Evaluates `$spawn` with `$future` boxed when `$F` is larger than
+/// [`BOX_FUTURE_THRESHOLD`], and as is otherwise.
+///
+/// The condition is a constant once `$F` is known, so each spawn of a given
+/// future type compiles only the branch it takes.
+macro_rules! auto_box {
+    ($F:ty, $future:ident => $spawn:expr) => {
+        if const {
+            ::std::mem::size_of::<$F>() > $crate::telemetry::recorder::handle::BOX_FUTURE_THRESHOLD
+        } {
+            let $future = ::std::boxed::Box::pin($future);
+            $spawn
+        } else {
+            $spawn
+        }
+    };
+}
+pub(super) use auto_box;
+
 /// The [`Dial9Handle`] to instrument with when a dial9-traced runtime drives
 /// this thread, otherwise `None`.
 pub(crate) fn traced_runtime_handle() -> Option<Dial9Handle> {
@@ -24,6 +59,17 @@ pub(crate) fn traced_runtime_handle() -> Option<Dial9Handle> {
 /// spawn plainly. Obtain one for the current runtime with
 /// [`current`](Self::current). To spawn onto a specific runtime from any thread,
 /// use [`spawn_in`].
+///
+/// Futures larger than 2 KiB are boxed before they are spawned, so that
+/// spawning copies them once instead of several times. Smaller futures are
+/// stored in the task directly, as with [`tokio::spawn`].
+/// [`spawn_with`](Self::spawn_with) never boxes, because it hands the
+/// future to your spawn function by value.
+///
+/// Under `--cfg tokio_unstable` with tokio's `tracing` feature, tokio's spawn
+/// spans (as shown by tokio-console) record the size of the future tokio
+/// receives. For a boxed future that is the size of dial9's wrapper around
+/// the box, a few hundred bytes, not the size of your future.
 ///
 /// This handle only spawns. For recording and control, use [`Dial9Handle`].
 #[derive(Clone)]
@@ -92,6 +138,18 @@ impl Dial9TokioHandle {
         F: std::future::Future + Send + 'static,
         F::Output: Send + 'static,
     {
+        auto_box!(F, future => self.spawn_as_is(future))
+    }
+
+    /// Inlined unboxed path, so a future that is not boxed is not passed by
+    /// value through one more call.
+    #[track_caller]
+    #[inline(always)]
+    fn spawn_as_is<F>(&self, future: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
         match &self.traced {
             Some(traced) => {
                 let _guard = InstrumentedSpawnGuard::enter();
@@ -122,6 +180,18 @@ impl Dial9TokioHandle {
     /// as [`tokio::task::spawn_local`]).
     #[track_caller]
     pub fn spawn_local<F>(&self, future: F) -> tokio::task::JoinHandle<F::Output>
+    where
+        F: std::future::Future + 'static,
+        F::Output: 'static,
+    {
+        auto_box!(F, future => self.spawn_local_as_is(future))
+    }
+
+    /// Inlined unboxed path, so a future that is not boxed is not passed by
+    /// value through one more call.
+    #[track_caller]
+    #[inline(always)]
+    fn spawn_local_as_is<F>(&self, future: F) -> tokio::task::JoinHandle<F::Output>
     where
         F: std::future::Future + 'static,
         F::Output: 'static,
@@ -161,6 +231,10 @@ impl Dial9TokioHandle {
     /// # }
     /// ```
     ///
+    /// Unlike [`spawn`](Self::spawn), this never boxes the future. For a
+    /// future of several KiB, pass `Box::pin(future)` to avoid copying it
+    /// several times on the way into the task.
+    ///
     /// The recorded spawn location is the `spawn_fn` call site under
     /// `--cfg tokio_unstable`, and this method's call site without it. An
     /// inline closure like the one above puts both at the same line.
@@ -196,6 +270,22 @@ impl Dial9TokioHandle {
         F: std::future::Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
+        auto_box!(F, future => self.spawn_in_join_set_as_is(set, future))
+    }
+
+    /// Inlined unboxed path, so a future that is not boxed is not passed by
+    /// value through one more call.
+    #[track_caller]
+    #[inline(always)]
+    fn spawn_in_join_set_as_is<F, T>(
+        &self,
+        set: &mut tokio::task::JoinSet<T>,
+        future: F,
+    ) -> tokio::task::AbortHandle
+    where
+        F: std::future::Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
         match &self.traced {
             Some(traced) => {
                 let _guard = InstrumentedSpawnGuard::enter();
@@ -211,6 +301,8 @@ impl Dial9TokioHandle {
 /// Like [`tokio::spawn`], but wraps the future with wake-event tracking and,
 /// when configured, task dump capture when called from a thread owned by a
 /// dial9 runtime. On other threads, falls back to plain [`tokio::spawn`].
+/// Futures larger than 2 KiB are boxed first, so spawning copies them once;
+/// see [`Dial9TokioHandle`].
 ///
 /// Equivalent to [`Dial9TokioHandle::current().spawn(future)`](Dial9TokioHandle::spawn).
 ///
@@ -246,7 +338,7 @@ where
     // The spawn hook fires synchronously on this thread, so the guard marks the
     // task instrumented; the future resolves its handle lazily at first poll.
     let _guard = InstrumentedSpawnGuard::enter();
-    runtime.spawn(TracedFuture::new_lazy(future))
+    auto_box!(F, future => runtime.spawn(TracedFuture::new_lazy(future)))
 }
 
 /// Run `future` to completion on `runtime`, instrumented.
@@ -313,7 +405,7 @@ where
     F::Output: 'static,
 {
     let _guard = InstrumentedSpawnGuard::enter();
-    set.spawn_local(TracedFuture::new_lazy(future))
+    auto_box!(F, future => set.spawn_local(TracedFuture::new_lazy(future)))
 }
 
 /// [`block_on`] for a [`tokio::runtime::LocalRuntime`]: runs `future` as a
@@ -330,7 +422,7 @@ where
 {
     let join = {
         let _guard = InstrumentedSpawnGuard::enter();
-        runtime.spawn_local(TracedFuture::new_lazy(future))
+        auto_box!(F, future => runtime.spawn_local(TracedFuture::new_lazy(future)))
     };
     runtime.block_on(async move {
         match join.await {
@@ -355,5 +447,31 @@ impl InstrumentedSpawnGuard {
 impl Drop for InstrumentedSpawnGuard {
     fn drop(&mut self) {
         INSTRUMENTED_SPAWN.with(|c| c.set(c.get().saturating_sub(1)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What `auto_box!` hands to `$spawn`: the value itself, or a box of it.
+    fn spawned_size<F>(future: F) -> usize {
+        auto_box!(F, future => std::mem::size_of_val(&future))
+    }
+
+    #[test]
+    fn auto_box_boxes_only_above_the_threshold() {
+        let pointer = std::mem::size_of::<std::pin::Pin<Box<u8>>>();
+        assert_eq!(spawned_size([0u8; 64]), 64);
+        assert_eq!(
+            spawned_size([0u8; BOX_FUTURE_THRESHOLD]),
+            BOX_FUTURE_THRESHOLD
+        );
+        assert_eq!(spawned_size([0u8; BOX_FUTURE_THRESHOLD + 1]), pointer);
+        assert_eq!(spawned_size([0u8; 32 * 1024]), pointer);
+        assert_eq!(
+            BOX_FUTURE_THRESHOLD, 2048,
+            "update the \"2 KiB\" in the spawn docs and tests/auto_box.rs"
+        );
     }
 }
