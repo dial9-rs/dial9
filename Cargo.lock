@@ -1912,7 +1912,7 @@ dependencies = [
 
 [[package]]
 name = "dial9"
-version = "0.5.12"
+version = "0.5.13"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2031,7 +2031,7 @@ dependencies = [
 
 [[package]]
 name = "dial9-perf-self-profile"
-version = "0.5.11"
+version = "0.5.12"
 dependencies = [
  "blazesym",
  "bon",
@@ -2060,7 +2060,7 @@ dependencies = [
 
 [[package]]
 name = "dial9-sampling"
-version = "0.5.11"
+version = "0.5.12"
 dependencies = [
  "aws-config",
  "aws-sdk-s3",
@@ -2086,7 +2086,7 @@ dependencies = [
 
 [[package]]
 name = "dial9-tokio-telemetry"
-version = "0.5.12"
+version = "0.5.13"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -2157,7 +2157,7 @@ dependencies = [
 
 [[package]]
 name = "dial9-utils"
-version = "0.5.12"
+version = "0.5.13"
 dependencies = [
  "axum 0.7.9",
  "axum 0.8.9",
@@ -2188,7 +2188,7 @@ dependencies = [
 
 [[package]]
 name = "dial9-viewer"
-version = "0.5.12"
+version = "0.5.13"
 dependencies = [
  "anyhow",
  "arrow",
