@@ -104,6 +104,35 @@ async fn main() {
 }
 ```
 
+Use `dial9::recorder_from_env_builder` to keep the `DIAL9_*` settings but supply the trace
+writer, the variable lookup, or the runtime setup in code. Each setter is optional:
+
+```rust,no_run
+use dial9::MemoryBuffer;
+
+#[dial9::main(config = || {
+    dial9::recorder_from_env_builder()
+        // Keep segments in memory instead of the DIAL9_TRACE_DIR disk writer.
+        .writer(|| MemoryBuffer::builder().max_total_size(96 * 1024 * 1024).build())
+        // Read MYAPP_DIAL9_ENABLED, MYAPP_DIAL9_S3_BUCKET, ... instead.
+        .env(|name| std::env::var(format!("MYAPP_{name}")))
+        .configure_runtime(|t| {
+            t.worker_threads(8);
+        })
+        .build()
+})]
+async fn main() {
+    /* ... */
+}
+```
+
+The writer is built only when `DIAL9_ENABLED` is on, and a writer error downgrades to a plain
+runtime as a disk writer error does. With a supplied writer, the disk writer variables
+(`DIAL9_TRACE_DIR`, `DIAL9_ROTATION_SECS`, `DIAL9_MAX_DISK_USAGE_MB`, `DIAL9_MAX_FILE_SIZE_MB`,
+`DIAL9_GC_DEAD_NAMESPACES`) are ignored with a warning; configure those on the writer. With
+the `worker-s3` feature, `.s3_client(client)` uploads through your own `aws_sdk_s3::Client`
+(custom credentials, endpoint, or a test double) when `DIAL9_S3_BUCKET` is set.
+
 Every `config` returns `std::io::Result<dial9::AttachedRuntime>`: the recorder plus a runtime
 attached to it. Attach through the recorder's handle, configuring the Tokio builder yourself:
 

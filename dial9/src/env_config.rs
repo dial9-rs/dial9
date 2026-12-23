@@ -6,20 +6,24 @@
 //! recorder and a plain Tokio runtime; a writer-setup failure is logged at
 //! `error!` and downgraded the same way. Only a failure to build the Tokio
 //! runtime itself surfaces as `Err`.
+//!
+//! [`recorder_from_env_builder`] is the same flow with code-supplied inputs: the
+//! trace writer, where the variables are read from, and the Tokio runtime setup.
 
+use std::env::VarError;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use dial9_core::buffer::{Disk, DiskBuffer, SegmentWriter};
+use dial9_core::buffer::{BufferMode, Disk, DiskBuffer, SegmentWriter};
 use dial9_core::recording::Recorder;
 use dial9_tokio_telemetry::telemetry::{
     AttachedRuntime, Dial9HandleTokioExt, TaskDumpConfig, TokioAttachOptions,
 };
 
 #[cfg(feature = "worker-s3")]
-use dial9_tokio_telemetry::telemetry::RecorderPipelineExt;
+use dial9_tokio_telemetry::telemetry::{RecorderPipelineExt, RecorderS3ClientExt};
 
 #[cfg(any(
     feature = "cpu-profiling",
@@ -89,6 +93,55 @@ impl<S: EnvSource + ?Sized> EnvSource for &S {
     fn get(&self, name: &str) -> Result<String, std::env::VarError> {
         (*self).get(name)
     }
+}
+
+type Lookup = dyn Fn(&str) -> Result<String, VarError>;
+
+/// A caller-supplied variable lookup (see [`RecorderFromEnvBuilder::env`]).
+struct LookupEnv(Box<Lookup>);
+
+impl EnvSource for LookupEnv {
+    fn get(&self, name: &str) -> Result<String, VarError> {
+        (self.0)(name)
+    }
+}
+
+/// Builds the enabled recorder, or `None` when the writer cannot be created.
+type BuildEnvRecorder = dyn FnOnce(EnvRecorderSettings<'_>) -> Option<Recorder>;
+
+/// A caller-supplied trace writer, with its buffer mode erased.
+struct EnvWriter(Box<BuildEnvRecorder>);
+
+type ConfigureRuntime = Box<dyn FnOnce(&mut tokio::runtime::Builder)>;
+
+/// A future that builds the S3 client on the pipeline worker (see
+/// [`RecorderFromEnvBuilder::try_s3_async`]).
+#[cfg(feature = "worker-s3")]
+type BoxedS3ClientFuture = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<aws_sdk_s3::Client, dial9_destinations_s3::FailureBehavior>,
+            > + Send,
+    >,
+>;
+
+/// The S3 client supplied in code: built already, or built on the pipeline
+/// worker. Held until `build` resolves the `S3Config` from `DIAL9_S3_*`.
+/// Mirrors the private `S3ClientSource` in `dial9-destinations-s3`, which is
+/// not public, so it can't be reused here.
+#[cfg(feature = "worker-s3")]
+enum S3ClientSource {
+    Ready(aws_sdk_s3::Client),
+    Future(BoxedS3ClientFuture),
+}
+
+/// Recorder inputs supplied in code through [`RecorderFromEnvBuilder`].
+#[derive(Default)]
+struct CodeInputs {
+    writer: Option<EnvWriter>,
+    segment_metadata: Vec<(String, String)>,
+    #[cfg(feature = "worker-s3")]
+    s3_client: Option<S3ClientSource>,
 }
 
 #[derive(Debug)]
@@ -215,6 +268,31 @@ struct RuntimeEnvConfig {
     socket_accept_queues_enabled: Option<bool>,
     #[cfg_attr(not(feature = "linux-socket"), allow(dead_code))]
     socket_accept_queues_sample_interval: Option<Duration>,
+}
+
+/// Everything besides the writer that goes into the enabled recorder.
+struct EnvRecorderSettings<'a> {
+    runtime: &'a RuntimeEnvConfig,
+    segment_metadata: Vec<(String, String)>,
+    s3: Option<ResolvedS3Config>,
+    #[cfg(feature = "worker-s3")]
+    s3_client: Option<S3ClientSource>,
+    #[cfg(feature = "memory-profiling")]
+    memory_profiling: Option<dial9_perf_self_profile::memory_profiling::MemoryProfilingConfig>,
+}
+
+/// Variables that only configure the default disk writer, with whether each was set.
+fn disk_writer_vars(parsed: &ParsedEnvConfig) -> [(&'static str, bool); 5] {
+    [
+        (ENV_DIAL9_TRACE_DIR, parsed.trace_dir.is_some()),
+        (ENV_DIAL9_ROTATION_SECS, parsed.rotation_period.is_some()),
+        (ENV_DIAL9_MAX_DISK_USAGE_MB, parsed.max_total_size.is_some()),
+        (ENV_DIAL9_MAX_FILE_SIZE_MB, parsed.max_file_size.is_some()),
+        (
+            ENV_DIAL9_GC_DEAD_NAMESPACES,
+            parsed.gc_dead_namespaces.is_some(),
+        ),
+    ]
 }
 
 fn parse_env_config(env: &impl EnvSource) -> ParsedEnvConfig {
@@ -580,11 +658,208 @@ pub fn recorder_from_env_with(
     recorder_from_env_source(&ProcessEnv, configure)
 }
 
+/// Build a recorder and its instrumented Tokio runtime from `DIAL9_*`
+/// variables, with the inputs [`recorder_from_env`] fixes supplied in code.
+///
+/// Every setter is optional, and `recorder_from_env_builder().build()` is
+/// [`recorder_from_env`]:
+///
+/// - [`writer`](RecorderFromEnvBuilder::writer): record into this writer
+///   instead of the `DIAL9_TRACE_DIR` disk writer.
+/// - [`env`](RecorderFromEnvBuilder::env): read each `DIAL9_*` variable through
+///   this lookup instead of the process environment.
+/// - [`configure_runtime`](RecorderFromEnvBuilder::configure_runtime): adjust
+///   the Tokio runtime builder, as [`recorder_from_env_with`] does.
+/// - [`segment_metadata`](RecorderFromEnvBuilder::segment_metadata): stamp
+///   entries such as the build version into every segment.
+/// - `s3_client`, `s3_client_future` or `try_s3_async` (`worker-s3` feature):
+///   upload through this S3 client, or one built asynchronously on the pipeline
+///   worker, instead of one built from the default AWS credential chain. The
+///   bucket, prefix and service name still come from `DIAL9_S3_*`.
+///
+/// ```no_run
+/// use dial9::MemoryBuffer;
+///
+/// # fn main() -> std::io::Result<()> {
+/// let (recorder, runtime) = dial9::recorder_from_env_builder()
+///     // Keep segments in memory rather than in DIAL9_TRACE_DIR.
+///     .writer(|| MemoryBuffer::builder().max_total_size(96 * 1024 * 1024).build())
+///     // Read MYAPP_DIAL9_ENABLED, MYAPP_DIAL9_S3_BUCKET, ...
+///     .env(|name| std::env::var(format!("MYAPP_{name}")))
+///     .configure_runtime(|t| {
+///         t.worker_threads(4);
+///     })
+///     .build()?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Errors
+///
+/// Only if the Tokio runtime cannot be built, as for [`recorder_from_env`].
+#[bon::builder(
+    start_fn(name = recorder_from_env_builder, vis = "pub"),
+    builder_type(name = RecorderFromEnvBuilder, vis = "pub"),
+    state_mod(name = recorder_from_env_builder_state, vis = "pub"),
+    finish_fn(name = build, vis = "pub")
+)]
+fn recorder_from_env_options(
+    /// Record into this writer instead of the `DIAL9_TRACE_DIR` disk writer.
+    #[builder(setters(vis = "", name = writer_internal))]
+    writer: Option<EnvWriter>,
+    /// Read each `DIAL9_*` variable through this lookup instead of
+    /// [`std::env::var`]. It receives the standard name (for example
+    /// `DIAL9_ENABLED`); return [`VarError::NotPresent`] to leave a variable
+    /// unset.
+    #[builder(setters(vis = "pub", option_fn(vis = "")), with = |env: impl Fn(&str) -> Result<String, VarError> + 'static| LookupEnv(Box::new(env)))]
+    env: Option<LookupEnv>,
+    /// Adjust the Tokio runtime builder, pre-seeded with `enable_all()`, to set
+    /// worker counts, thread names, and flavor.
+    #[builder(setters(vis = "pub", option_fn(vis = "")), with = |configure: impl FnOnce(&mut tokio::runtime::Builder) + 'static| Box::new(configure) as ConfigureRuntime)]
+    configure_runtime: Option<ConfigureRuntime>,
+    /// Stamp these entries into every segment header, for example the build
+    /// version or deployment, so each trace file says what produced it. Applies
+    /// to the default disk writer and to a supplied one; entries also set on a
+    /// supplied writer merge, and the last value for a key wins.
+    #[builder(setters(vis = "pub", option_fn(vis = "")), with = |entries: impl IntoIterator<Item = (String, String)>| entries.into_iter().collect())]
+    segment_metadata: Option<Vec<(String, String)>>,
+    /// The S3 client to upload through, set by `s3_client`, `s3_client_future`
+    /// or `try_s3_async`.
+    #[cfg(feature = "worker-s3")]
+    #[builder(setters(vis = "", name = s3_client_internal))]
+    s3_client: Option<S3ClientSource>,
+) -> io::Result<AttachedRuntime> {
+    let configure = configure_runtime.unwrap_or_else(|| Box::new(|_| {}));
+    let inputs = CodeInputs {
+        writer,
+        segment_metadata: segment_metadata.unwrap_or_default(),
+        #[cfg(feature = "worker-s3")]
+        s3_client,
+    };
+    match env {
+        Some(env) => recorder_from_env_parts(&env, inputs, configure),
+        None => recorder_from_env_parts(&ProcessEnv, inputs, configure),
+    }
+}
+
+impl<S: recorder_from_env_builder_state::State> RecorderFromEnvBuilder<S> {
+    /// Record into the writer `writer` returns instead of the `DIAL9_TRACE_DIR`
+    /// disk writer, for example a [`MemoryBuffer`](crate::MemoryBuffer).
+    ///
+    /// Called once, and only when `DIAL9_ENABLED` is on. An `Err` is logged at
+    /// `error!` and runs a plain Tokio runtime, as a disk writer failure does.
+    /// The variables that only configure the disk writer (`DIAL9_TRACE_DIR`,
+    /// `DIAL9_ROTATION_SECS`, `DIAL9_MAX_DISK_USAGE_MB`,
+    /// `DIAL9_MAX_FILE_SIZE_MB`, `DIAL9_GC_DEAD_NAMESPACES`) are ignored, with a
+    /// warning when set; configure those on the writer itself.
+    pub fn writer<M: BufferMode>(
+        self,
+        writer: impl FnOnce() -> io::Result<SegmentWriter<M>> + 'static,
+    ) -> RecorderFromEnvBuilder<recorder_from_env_builder_state::SetWriter<S>>
+    where
+        S::Writer: recorder_from_env_builder_state::IsUnset,
+    {
+        self.writer_internal(EnvWriter(Box::new(move |settings| match writer() {
+            Ok(writer) => Some(build_env_recorder(writer, settings)),
+            Err(e) => {
+                error(format_args!(
+                    "dial9: telemetry writer setup failed; falling back to plain tokio runtime: {e}"
+                ));
+                None
+            }
+        })))
+    }
+}
+
+#[cfg(feature = "worker-s3")]
+impl<S: recorder_from_env_builder_state::State> RecorderFromEnvBuilder<S> {
+    /// Upload through this S3 client (custom credentials, endpoint, or a test
+    /// double) instead of one built from the default AWS credential chain.
+    /// Uploads still need `DIAL9_S3_BUCKET`; without it the client is unused.
+    pub fn s3_client(
+        self,
+        client: aws_sdk_s3::Client,
+    ) -> RecorderFromEnvBuilder<recorder_from_env_builder_state::SetS3Client<S>>
+    where
+        S::S3Client: recorder_from_env_builder_state::IsUnset,
+    {
+        self.s3_client_internal(S3ClientSource::Ready(client))
+    }
+
+    /// Upload through the S3 client `client_future` builds, for clients that
+    /// need `.await` to construct (for example custom credentials through
+    /// `aws_config`). The future runs once on the pipeline worker's runtime,
+    /// so no application runtime is needed yet; `build` does not wait for it.
+    /// Like the recorder builder's
+    /// [`with_s3_uploader_client_future`](crate::RecorderS3ClientExt::with_s3_uploader_client_future).
+    /// Use [`try_s3_async`](Self::try_s3_async) when construction can fail.
+    pub fn s3_client_future<F>(
+        self,
+        client_future: F,
+    ) -> RecorderFromEnvBuilder<recorder_from_env_builder_state::SetS3Client<S>>
+    where
+        S::S3Client: recorder_from_env_builder_state::IsUnset,
+        F: std::future::Future<Output = aws_sdk_s3::Client> + Send + 'static,
+    {
+        self.try_s3_async(async move { Ok(client_future.await) })
+    }
+
+    /// Like [`s3_client_future`](Self::s3_client_future), for construction
+    /// that can fail.
+    ///
+    /// An `Err` applies its [`FailureBehavior`](crate::s3::FailureBehavior):
+    /// `disable_dial9()` stops recording, `disable_s3()` keeps recording
+    /// without uploads. Same contract as the recorder builder's
+    /// [`try_s3_async`](crate::RecorderS3ClientExt::try_s3_async). Uploads
+    /// still need `DIAL9_S3_BUCKET`; without it the future is not polled.
+    ///
+    /// Only one of `s3_client`, `s3_client_future` and `try_s3_async` can be set:
+    ///
+    /// ```compile_fail
+    /// # fn demo(client: aws_sdk_s3::Client) {
+    /// let _ = dial9::recorder_from_env_builder()
+    ///     .s3_client(client.clone())
+    ///     .try_s3_async(async move { Ok(client) });
+    /// # }
+    /// ```
+    pub fn try_s3_async<F>(
+        self,
+        client_future: F,
+    ) -> RecorderFromEnvBuilder<recorder_from_env_builder_state::SetS3Client<S>>
+    where
+        S::S3Client: recorder_from_env_builder_state::IsUnset,
+        F: std::future::Future<
+                Output = Result<aws_sdk_s3::Client, dial9_destinations_s3::FailureBehavior>,
+            > + Send
+            + 'static,
+    {
+        self.s3_client_internal(S3ClientSource::Future(Box::pin(client_future)))
+    }
+}
+
 fn recorder_from_env_source(
     env: &impl EnvSource,
     configure: impl FnOnce(&mut tokio::runtime::Builder),
 ) -> io::Result<AttachedRuntime> {
-    let (recorder, runtime_config) = env_recorder(resolve_env_config(parse_env_config(env)));
+    recorder_from_env_parts(env, CodeInputs::default(), configure)
+}
+
+fn recorder_from_env_parts(
+    env: &impl EnvSource,
+    inputs: CodeInputs,
+    configure: impl FnOnce(&mut tokio::runtime::Builder),
+) -> io::Result<AttachedRuntime> {
+    let parsed = parse_env_config(env);
+    if inputs.writer.is_some() {
+        for (name, set) in disk_writer_vars(&parsed) {
+            if set {
+                warn(format_args!(
+                    "dial9: {name} is ignored because the trace writer is supplied in code"
+                ));
+            }
+        }
+    }
+    let (recorder, runtime_config) = env_recorder(resolve_env_config(parsed), inputs);
     let recorder = recorder.unwrap_or_else(dial9_core::recorder::recorder_disabled);
 
     let mut builder = tokio::runtime::Builder::new_multi_thread();
@@ -599,8 +874,12 @@ fn recorder_from_env_source(
 
 /// Build the enabled recorder from resolved env config, plus the runtime knobs for the Tokio
 /// attach. Returns `None` for the recorder when telemetry is off or the writer
-/// cannot be created, so the caller runs a plain runtime.
-fn env_recorder(resolved: ResolvedEnvConfig) -> (Option<Recorder>, RuntimeEnvConfig) {
+/// cannot be created, so the caller runs a plain runtime. A code-supplied
+/// writer replaces the env-configured disk writer.
+fn env_recorder(
+    resolved: ResolvedEnvConfig,
+    inputs: CodeInputs,
+) -> (Option<Recorder>, RuntimeEnvConfig) {
     let ResolvedEnvConfig {
         enabled,
         trace_dir,
@@ -654,41 +933,77 @@ fn env_recorder(resolved: ResolvedEnvConfig) -> (Option<Recorder>, RuntimeEnvCon
         return (None, runtime_config);
     }
 
-    // Build the disk writer; on failure downgrade to no recorder so a bad trace
-    // config runs a plain runtime instead of aborting startup.
-    let writer = match build_env_disk_writer(
-        &trace_dir,
-        gc_dead_namespaces,
-        max_file_size,
-        max_total_size,
-        rotation_period,
-    ) {
-        Ok(writer) => writer,
-        Err(e) => {
-            error(format_args!(
-                "dial9: telemetry writer setup failed; falling back to plain tokio runtime: {e}"
-            ));
-            return (None, runtime_config);
-        }
+    let settings = EnvRecorderSettings {
+        runtime: &runtime_config,
+        segment_metadata: inputs.segment_metadata,
+        s3,
+        #[cfg(feature = "worker-s3")]
+        s3_client: inputs.s3_client,
+        #[cfg(feature = "memory-profiling")]
+        memory_profiling: memory_profiling_config,
     };
 
+    let recorder = match inputs.writer {
+        Some(EnvWriter(build)) => build(settings),
+        // Build the disk writer; on failure downgrade to no recorder so a bad trace
+        // config runs a plain runtime instead of aborting startup.
+        None => match build_env_disk_writer(
+            &trace_dir,
+            gc_dead_namespaces,
+            max_file_size,
+            max_total_size,
+            rotation_period,
+        ) {
+            Ok(writer) => Some(build_env_recorder(writer, settings)),
+            Err(e) => {
+                error(format_args!(
+                    "dial9: telemetry writer setup failed; falling back to plain tokio runtime: {e}"
+                ));
+                None
+            }
+        },
+    };
+    (recorder, runtime_config)
+}
+
+/// Build the enabled recorder on `writer` with the sources, memory profiling,
+/// and S3 upload selected by env config.
+fn build_env_recorder<M: BufferMode>(
+    writer: SegmentWriter<M>,
+    settings: EnvRecorderSettings<'_>,
+) -> Recorder {
+    let core = dial9_core::recorder::recorder(writer).segment_metadata(settings.segment_metadata);
     #[allow(unused_mut)]
-    let mut core = apply_core_sources(dial9_core::recorder::recorder(writer), &runtime_config);
+    let mut core = apply_core_sources(core, settings.runtime);
 
     #[cfg(feature = "memory-profiling")]
-    if let Some(config) = memory_profiling_config {
+    if let Some(config) = settings.memory_profiling {
         core = core.with_memory_profiling(config);
+    }
+
+    let uploads = cfg!(feature = "worker-s3") && settings.s3.is_some();
+    if discards_segments::<M>(uploads) {
+        warn(format_args!(
+            "dial9: the in-memory trace writer has no upload target, so recorded segments \
+             are discarded; set DIAL9_S3_BUCKET or use the default disk writer"
+        ));
     }
 
     // With S3 configured, sealed segments upload instead of being written back.
     #[cfg(feature = "worker-s3")]
-    let core = match s3 {
-        Some(s3) => core.with_s3_uploader(build_s3_config(s3)),
-        None => core,
+    let core = match (settings.s3, settings.s3_client) {
+        (Some(s3), Some(S3ClientSource::Ready(client))) => {
+            core.with_s3_uploader_client(build_s3_config(s3), client)
+        }
+        (Some(s3), Some(S3ClientSource::Future(client_future))) => {
+            core.try_s3_async(build_s3_config(s3), client_future)
+        }
+        (Some(s3), None) => core.with_s3_uploader(build_s3_config(s3)),
+        (None, _) => core,
     };
     #[cfg(not(feature = "worker-s3"))]
     let core = {
-        if s3.is_some() {
+        if settings.s3.is_some() {
             warn(format_args!(
                 "dial9: S3 upload requested but `worker-s3` feature is not enabled; ignoring"
             ));
@@ -696,7 +1011,13 @@ fn env_recorder(resolved: ResolvedEnvConfig) -> (Option<Recorder>, RuntimeEnvCon
         core
     };
 
-    (Some(core.build()), runtime_config)
+    core.build()
+}
+
+/// Whether sealed segments would be dropped: a memory writer has no write-back
+/// stage, so without an uploader nothing consumes them.
+fn discards_segments<M: BufferMode>(uploads: bool) -> bool {
+    !M::IS_DISK && !uploads
 }
 
 /// The Tokio attach options derived from env: runtime name, task tracking,
@@ -763,10 +1084,10 @@ fn sched_event_config(config: &RuntimeEnvConfig) -> dial9_perf_self_profile::Sch
 
 /// Register the flush-thread `Source`s (cpu / sched / rusage / socket) selected
 /// by env config onto the core recorder builder.
-fn apply_core_sources(
-    #[allow(unused_mut)] mut core: dial9_core::recorder::RecorderBuilder<Disk>,
+fn apply_core_sources<M: BufferMode>(
+    #[allow(unused_mut)] mut core: dial9_core::recorder::RecorderBuilder<M>,
     config: &RuntimeEnvConfig,
-) -> dial9_core::recorder::RecorderBuilder<Disk> {
+) -> dial9_core::recorder::RecorderBuilder<M> {
     #[cfg(feature = "cpu-profiling")]
     {
         if config.cpu_profile_enabled {
@@ -864,6 +1185,16 @@ mod tests {
 
     /// Runtime metadata keys that reached the sealed trace under `root`.
     fn runtime_metadata_keys(root: &std::path::Path) -> Vec<String> {
+        let mut keys: Vec<String> = segment_metadata_entries(root)
+            .into_keys()
+            .filter(|k| k.starts_with("runtime."))
+            .collect();
+        keys.sort();
+        keys
+    }
+
+    /// Segment metadata entries that reached the sealed trace under `root`.
+    fn segment_metadata_entries(root: &std::path::Path) -> HashMap<String, String> {
         #[derive(serde::Deserialize)]
         #[serde(tag = "event")]
         enum DecodedEvent {
@@ -876,7 +1207,7 @@ mod tests {
             entries: HashMap<String, String>,
         }
 
-        let mut keys = Vec::new();
+        let mut found = HashMap::new();
         let mut dirs = vec![root.to_path_buf()];
         while let Some(dir) = dirs.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -911,19 +1242,12 @@ mod tests {
                 };
                 let _ = decoder.for_each_event(|raw| {
                     if let Ok(DecodedEvent::SegmentMetadataEvent(meta)) = raw.deserialize() {
-                        keys.extend(
-                            meta.entries
-                                .keys()
-                                .filter(|k| k.starts_with("runtime."))
-                                .cloned(),
-                        );
+                        found.extend(meta.entries);
                     }
                 });
             }
         }
-        keys.sort();
-        keys.dedup();
-        keys
+        found
     }
 
     #[derive(Default)]
@@ -1332,7 +1656,10 @@ mod tests {
             vec!["runtime.api-runtime".to_string()],
             "exactly one runtime, named from env, should surface in segment metadata"
         );
-        let (_recorder, runtime_config) = env_recorder(resolve_env_config(parse_env_config(&env)));
+        let (_recorder, runtime_config) = env_recorder(
+            resolve_env_config(parse_env_config(&env)),
+            CodeInputs::default(),
+        );
         assert_eq!(
             env_task_dump_config(&runtime_config).map(|c| c.idle_threshold()),
             Some(Duration::from_millis(25)),
@@ -1418,6 +1745,346 @@ mod tests {
         );
     }
 
+    /// A `RecorderFromEnvBuilder::env` lookup over fixed values.
+    fn lookup(vars: &[(&str, &str)]) -> impl Fn(&str) -> Result<String, VarError> + 'static {
+        let vars: HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |name| vars.get(name).cloned().ok_or(VarError::NotPresent)
+    }
+
+    fn memory_writer() -> io::Result<crate::MemoryBuffer> {
+        crate::MemoryBuffer::new(1024 * 1024)
+    }
+
+    #[test]
+    fn builder_records_into_supplied_writer_instead_of_trace_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let trace_dir = dir.path().to_str().expect("utf8 tempdir").to_string();
+
+        let (rec, rt) = recorder_from_env_builder()
+            .env(lookup(&[
+                (ENV_DIAL9_ENABLED, "true"),
+                (ENV_DIAL9_TRACE_DIR, &trace_dir),
+            ]))
+            .writer(memory_writer)
+            .build()
+            .expect("build runtime from env");
+        rt.block_on(async { tokio::spawn(async {}).await.expect("spawned task") });
+
+        assert!(
+            rec.handle().is_enabled(),
+            "the supplied writer should record"
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path()).expect("trace dir").count(),
+            0,
+            "nothing should be written to DIAL9_TRACE_DIR when a writer is supplied"
+        );
+    }
+
+    #[test]
+    fn builder_does_not_build_writer_when_disabled() {
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer_called = called.clone();
+
+        let (rec, rt) = recorder_from_env_builder()
+            .env(lookup(&[]))
+            .writer(move || {
+                writer_called.store(true, std::sync::atomic::Ordering::SeqCst);
+                memory_writer()
+            })
+            .build()
+            .expect("build runtime from env");
+
+        assert!(!rec.handle().is_enabled());
+        assert!(
+            !called.load(std::sync::atomic::Ordering::SeqCst),
+            "the writer should only be built when DIAL9_ENABLED is on"
+        );
+        assert_eq!(rt.block_on(async { 7u32 }), 7);
+    }
+
+    #[test]
+    fn builder_downgrades_to_disabled_when_supplied_writer_fails() {
+        let (rec, rt) = recorder_from_env_builder()
+            .env(lookup(&[(ENV_DIAL9_ENABLED, "true")]))
+            .writer(|| Err::<crate::MemoryBuffer, _>(io::Error::other("no writer")))
+            .build()
+            .expect("a writer failure should not fail the runtime build");
+
+        assert!(!rec.handle().is_enabled());
+        assert_eq!(rt.block_on(async { 42u32 }), 42);
+    }
+
+    #[rstest::rstest]
+    #[case::enabled(&[("MYAPP_DIAL9_ENABLED", "yes")], true)]
+    #[case::disabled(&[("MYAPP_DIAL9_ENABLED", "off")], false)]
+    #[case::standard_name_is_not_read(&[(ENV_DIAL9_ENABLED, "true")], false)]
+    #[case::unset(&[], false)]
+    fn builder_reads_variables_through_the_lookup(
+        #[case] vars: &[(&str, &str)],
+        #[case] want_enabled: bool,
+    ) {
+        let vars = lookup(vars);
+        let (rec, _rt) = recorder_from_env_builder()
+            .env(move |name| vars(&format!("MYAPP_{name}")))
+            .writer(memory_writer)
+            .build()
+            .expect("build runtime from env");
+
+        assert_eq!(rec.handle().is_enabled(), want_enabled);
+    }
+
+    #[test]
+    fn builder_stamps_segment_metadata_with_the_default_writer() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let trace_dir = dir.path().to_str().expect("utf8 tempdir").to_string();
+
+        let (rec, rt) = recorder_from_env_builder()
+            .env(lookup(&[
+                (ENV_DIAL9_ENABLED, "true"),
+                (ENV_DIAL9_TRACE_DIR, &trace_dir),
+            ]))
+            .segment_metadata([("build.version".to_string(), "1.2.3".to_string())])
+            .build()
+            .expect("build runtime from env");
+        rt.block_on(async { tokio::spawn(async {}).await.expect("spawned task") });
+        drop(rt);
+        rec.graceful_shutdown(Duration::from_secs(5));
+
+        assert_eq!(
+            segment_metadata_entries(dir.path())
+                .get("build.version")
+                .map(String::as_str),
+            Some("1.2.3"),
+            "segment_metadata should reach the sealed segment"
+        );
+    }
+
+    #[test]
+    fn builder_configures_the_runtime() {
+        let (_rec, rt) = recorder_from_env_builder()
+            .env(lookup(&[]))
+            .configure_runtime(|t| {
+                t.worker_threads(3);
+            })
+            .build()
+            .expect("build runtime from env");
+
+        assert_eq!(rt.metrics().num_workers(), 3);
+    }
+
+    #[cfg(all(unix, feature = "process-resource"))]
+    #[test]
+    fn builder_registers_env_sources_on_supplied_writer() {
+        let (rec, _rt) = recorder_from_env_builder()
+            .env(lookup(&[(ENV_DIAL9_ENABLED, "true")]))
+            .writer(memory_writer)
+            .build()
+            .expect("build runtime from env");
+
+        assert!(
+            source_names(&rec)
+                .iter()
+                .any(|name| name == "process_resource_usage"),
+            "env-selected sources should be registered on a supplied writer"
+        );
+    }
+
+    /// An in-memory S3 that records the key of every `PutObject`. It keeps no
+    /// files, so unlike `s3s-fs` it does not fail on long keys: s3s-fs writes a
+    /// sidecar named after the base64-encoded key, and a long hostname in the
+    /// default key layout pushes that name past the 255-byte filename limit.
+    #[cfg(feature = "worker-s3")]
+    #[derive(Clone, Default)]
+    struct MemoryS3 {
+        keys: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    #[cfg(feature = "worker-s3")]
+    impl MemoryS3 {
+        fn uploaded_keys(&self) -> Vec<String> {
+            self.keys.lock().expect("keys lock").clone()
+        }
+    }
+
+    #[cfg(feature = "worker-s3")]
+    #[async_trait::async_trait]
+    impl s3s::S3 for MemoryS3 {
+        async fn head_bucket(
+            &self,
+            _request: s3s::S3Request<s3s::dto::HeadBucketInput>,
+        ) -> s3s::S3Result<s3s::S3Response<s3s::dto::HeadBucketOutput>> {
+            Ok(s3s::S3Response::new(s3s::dto::HeadBucketOutput {
+                bucket_region: Some("us-east-1".into()),
+                ..Default::default()
+            }))
+        }
+
+        async fn put_object(
+            &self,
+            request: s3s::S3Request<s3s::dto::PutObjectInput>,
+        ) -> s3s::S3Result<s3s::S3Response<s3s::dto::PutObjectOutput>> {
+            self.keys
+                .lock()
+                .expect("keys lock")
+                .push(request.input.key.clone());
+            Ok(s3s::S3Response::new(s3s::dto::PutObjectOutput::default()))
+        }
+    }
+
+    /// An S3 client backed by `store`.
+    #[cfg(feature = "worker-s3")]
+    fn fake_s3_client(store: &MemoryS3) -> aws_sdk_s3::Client {
+        let mut service = s3s::service::S3ServiceBuilder::new(store.clone());
+        service.set_auth(s3s::auth::SimpleAuth::from_single("test", "test"));
+        let transport: s3s_aws::Client = service.build().into();
+        aws_sdk_s3::Client::from_conf(
+            aws_sdk_s3::Config::builder()
+                .behavior_version_latest()
+                .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                    "test", "test", None, None, "test",
+                ))
+                .region(aws_sdk_s3::config::Region::new("us-east-1"))
+                .http_client(transport)
+                .force_path_style(true)
+                .build(),
+        )
+    }
+
+    /// Whether `store` received a segment under the default S3 prefix.
+    #[cfg(feature = "worker-s3")]
+    fn uploaded_a_segment(store: &MemoryS3) -> bool {
+        store.uploaded_keys().iter().any(|key| {
+            key.starts_with(&format!("{DEFAULT_S3_PREFIX}/")) && key.ends_with(".bin.gz")
+        })
+    }
+
+    #[cfg(feature = "worker-s3")]
+    #[test]
+    fn builder_uploads_through_supplied_s3_client() {
+        let store = MemoryS3::default();
+
+        let (rec, rt) = recorder_from_env_builder()
+            .env(lookup(&[
+                (ENV_DIAL9_ENABLED, "true"),
+                (ENV_DIAL9_S3_BUCKET, "test-bucket"),
+                (ENV_DIAL9_SERVICE_NAME, "test-svc"),
+            ]))
+            .writer(memory_writer)
+            .s3_client(fake_s3_client(&store))
+            .build()
+            .expect("build runtime from env");
+        rt.block_on(async { tokio::spawn(async {}).await.expect("spawned task") });
+        drop(rt);
+        rec.graceful_shutdown(Duration::from_secs(5));
+
+        assert!(
+            uploaded_a_segment(&store),
+            "the sealed segment should upload through the supplied client"
+        );
+    }
+
+    #[cfg(feature = "worker-s3")]
+    #[rstest::rstest]
+    #[case::infallible(false)]
+    #[case::fallible(true)]
+    fn builder_uploads_through_an_async_s3_client(#[case] fallible: bool) {
+        let store = MemoryS3::default();
+        let client = fake_s3_client(&store);
+
+        let builder = recorder_from_env_builder()
+            .env(lookup(&[
+                (ENV_DIAL9_ENABLED, "true"),
+                (ENV_DIAL9_S3_BUCKET, "test-bucket"),
+                (ENV_DIAL9_SERVICE_NAME, "test-svc"),
+            ]))
+            .writer(memory_writer);
+        let builder = if fallible {
+            builder.try_s3_async(async move { Ok(client) })
+        } else {
+            builder.s3_client_future(async move { client })
+        };
+        let (rec, rt) = builder.build().expect("build runtime from env");
+        rt.block_on(async { tokio::spawn(async {}).await.expect("spawned task") });
+        drop(rt);
+        rec.graceful_shutdown(Duration::from_secs(5));
+
+        assert!(
+            uploaded_a_segment(&store),
+            "the sealed segment should upload through the client the future built"
+        );
+    }
+
+    #[cfg(feature = "worker-s3")]
+    #[test]
+    fn builder_disables_recording_when_the_async_s3_client_fails() {
+        let (rec, rt) = recorder_from_env_builder()
+            .env(lookup(&[
+                (ENV_DIAL9_ENABLED, "true"),
+                (ENV_DIAL9_S3_BUCKET, "test-bucket"),
+            ]))
+            .writer(memory_writer)
+            .try_s3_async(async { Err(crate::s3::FailureBehavior::disable_dial9()) })
+            .build()
+            .expect("build runtime from env");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while rec.handle().is_enabled() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !rec.handle().is_enabled(),
+            "disable_dial9 should stop recording"
+        );
+        drop(rt);
+        rec.graceful_shutdown(Duration::ZERO);
+    }
+
+    #[rstest::rstest]
+    #[case::trace_dir(ENV_DIAL9_TRACE_DIR, "/var/tmp/dial9")]
+    #[case::rotation(ENV_DIAL9_ROTATION_SECS, "30")]
+    #[case::max_disk_usage(ENV_DIAL9_MAX_DISK_USAGE_MB, "64")]
+    #[case::max_file_size(ENV_DIAL9_MAX_FILE_SIZE_MB, "8")]
+    #[case::gc_dead_namespaces(ENV_DIAL9_GC_DEAD_NAMESPACES, "false")]
+    fn disk_writer_vars_reports_only_the_set_variable(
+        #[case] name: &'static str,
+        #[case] value: &str,
+    ) {
+        let parsed = parse_env_config(&FakeEnv::default().with(name, value));
+        let set: Vec<_> = disk_writer_vars(&parsed)
+            .into_iter()
+            .filter_map(|(var, set)| set.then_some(var))
+            .collect();
+        assert_eq!(set, vec![name]);
+    }
+
+    #[rstest::rstest]
+    #[case::memory_without_upload(false, false, true)]
+    #[case::memory_with_upload(false, true, false)]
+    #[case::disk_without_upload(true, false, false)]
+    #[case::disk_with_upload(true, true, false)]
+    fn discards_segments_only_for_a_memory_writer_without_upload(
+        #[case] disk: bool,
+        #[case] uploads: bool,
+        #[case] want: bool,
+    ) {
+        let got = if disk {
+            discards_segments::<dial9_core::buffer::Disk>(uploads)
+        } else {
+            discards_segments::<dial9_core::buffer::Memory>(uploads)
+        };
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn disk_writer_vars_reports_nothing_for_an_empty_env() {
+        let parsed = parse_env_config(&FakeEnv::default());
+        assert!(disk_writer_vars(&parsed).iter().all(|(_, set)| !set));
+    }
+
     /// `DIAL9_RECOVER_LEAF_CALLERS` must survive resolving and reach both the
     /// CPU and the scheduler config. Their fields are private to
     /// `dial9-perf-self-profile`, so this reads them through `Debug`.
@@ -1438,7 +2105,7 @@ mod tests {
         assert_eq!(resolved.recover_leaf_callers, want);
 
         // `DIAL9_ENABLED` is unset, so no recorder is built.
-        let (_recorder, runtime) = env_recorder(resolved);
+        let (_recorder, runtime) = env_recorder(resolved, CodeInputs::default());
         let expected = format!("recover_leaf_callers: {want}");
         for config in [
             format!("{:?}", cpu_profiling_config(&runtime)),

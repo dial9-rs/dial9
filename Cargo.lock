@@ -1915,6 +1915,7 @@ name = "dial9"
 version = "0.5.12"
 dependencies = [
  "anyhow",
+ "async-trait",
  "aws-config",
  "aws-sdk-s3",
  "bon",

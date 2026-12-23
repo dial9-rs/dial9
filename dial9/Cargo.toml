@@ -41,6 +41,7 @@ dial9-trace-format = { workspace = true }
 dial9-perf-self-profile = { workspace = true, optional = true }
 dial9-tokio-telemetry = { workspace = true, optional = true }
 dial9-destinations-s3 = { workspace = true, optional = true }
+aws-sdk-s3 = { workspace = true, optional = true }
 dial9-macro = { workspace = true, optional = true }
 dial9-metrique = { workspace = true, optional = true }
 
@@ -131,7 +132,12 @@ deserialize = ["dial9-trace-format/serde-deserialize"]
 analysis = ["deserialize", "tokio", "dial9-tokio-telemetry/analysis"]
 
 ## S3 upload pipeline stage.
-worker-s3 = ["tokio", "dep:dial9-destinations-s3", "dial9-tokio-telemetry/worker-s3"]
+worker-s3 = [
+    "tokio",
+    "dep:dial9-destinations-s3",
+    "dep:aws-sdk-s3",
+    "dial9-tokio-telemetry/worker-s3",
+]
 
 ## Async backtraces at Tokio yield points (Linux only).
 ## Requires Tokio >= 1.53.2.
@@ -150,6 +156,7 @@ linux-socket = [
 # dependency would require dial9-sampling to publish before dial9.
 dial9-sampling = { path = "../dial9-sampling", features = ["s3"] }
 sha2 = { workspace = true }
+async-trait = { workspace = true }
 s3s = { workspace = true }
 s3s-fs = { workspace = true }
 s3s-aws = { workspace = true }
