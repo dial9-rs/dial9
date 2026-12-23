@@ -1,10 +1,11 @@
-//! `TaskDumped<F>` wraps a future and captures async backtraces at yield
+//! `TaskDumpState` captures async backtraces of a task's future at yield
 //! points using Poisson sampling keyed on idle duration.
 //!
-//! This wrapper is intentionally separate from the wake-event wrapper: wake
+//! This state is intentionally separate from the wake-event state: wake
 //! capture runs on every instrumented spawn regardless of the `taskdump`
 //! feature, while task-dump capture is gated behind the `taskdump` feature and
-//! its own runtime toggle. Typical stacking is `WakeTraced<TaskDumped<F>>`.
+//! its own runtime toggle. `TracedFuture` owns both next to the future and
+//! polls the future through them, so the future never moves.
 //!
 //! # Sampling model
 //!
@@ -38,7 +39,6 @@ use crate::telemetry::task_dump_config::TaskDumpConfig;
 use crate::telemetry::task_metadata::TaskId;
 use crate::telemetry::{Encodable, ThreadLocalEncoder};
 use dial9_core::handle::Dial9Handle;
-use pin_project_lite::pin_project;
 use smallvec::SmallVec;
 use std::cell::Cell;
 use std::future::Future;
@@ -54,7 +54,7 @@ crate::primitives::thread_local! {
     /// every runtime-owned thread: worker thread-start, plus the block_on
     /// thread in `attach_tokio_runtime` (which thread-start doesn't fire for on a
     /// current-thread runtime), and cleared on thread stop.
-    /// `None` means task dumps aren't configured, so `TaskDumped` runs as a passthrough.
+    /// `None` means task dumps aren't configured, so `TaskDumpState` polls straight through.
     static TASKDUMP_CONFIG: Cell<Option<TaskDumpConfig>> = const { Cell::new(None) };
 }
 
@@ -68,43 +68,41 @@ pub(crate) fn clear_taskdump_config() {
     TASKDUMP_CONFIG.with(|c| c.set(None));
 }
 
-// ─── TaskDumped future wrapper ──────────────────────────────────────────────
+// ─── Task-dump state ────────────────────────────────────────────────────────
 
-pin_project! {
-    /// Future wrapper that captures async backtraces at yield points using
-    /// Poisson sampling keyed on idle duration.
-    pub(crate) struct TaskDumped<F> {
-        #[pin]
-        inner: F,
-        handle: Dial9Handle,
-        task_id: TaskId,
-        frames: FrameBuf,
-        // Monotonic nanoseconds when the frames in `frames` were captured.
-        // Only meaningful when `frames.has_data()`.
-        pending_capture_ts: Option<NonZeroU64>,
-        // Sampling state: remaining nanoseconds of idle time before
-        // the next sample triggers. Signed so subtracting a large idle from a
-        // small remaining value goes negative rather than wrapping.
-        next_sample_ns: i64,
-        // Mean of the exponential distribution (nanoseconds).
-        sample_mean_ns: u64,
-        // Per-task PRNG for drawing exponential gaps.
-        rng: SplitMix64,
-        // Skip the next capture, but not the normal poll, to break capture-wake loops.
-        just_captured: bool,
-        // Whether task dumps are configured for this recorder. `None` until the
-        // first poll reads the per-thread config. The wrapping thread may lack
-        // it (e.g. an explicit handle spawned from elsewhere), but the polling
-        // thread always has it. `Some(false)` makes poll a passthrough.
-        enabled: Option<bool>,
-    }
+/// Per-task state that captures async backtraces at yield points using
+/// Poisson sampling keyed on idle duration.
+///
+/// It does not own the future: [`poll`](Self::poll) borrows it pinned, so the
+/// caller can keep the future in place while this state is created lazily.
+pub(crate) struct TaskDumpState {
+    handle: Dial9Handle,
+    task_id: TaskId,
+    frames: FrameBuf,
+    // Monotonic nanoseconds when the frames in `frames` were captured.
+    // Only meaningful when `frames.has_data()`.
+    pending_capture_ts: Option<NonZeroU64>,
+    // Sampling state: remaining nanoseconds of idle time before
+    // the next sample triggers. Signed so subtracting a large idle from a
+    // small remaining value goes negative rather than wrapping.
+    next_sample_ns: i64,
+    // Mean of the exponential distribution (nanoseconds).
+    sample_mean_ns: u64,
+    // Per-task PRNG for drawing exponential gaps.
+    rng: SplitMix64,
+    // Skip the next capture, but not the normal poll, to break capture-wake loops.
+    just_captured: bool,
+    // Whether task dumps are configured for this recorder. `None` until the
+    // first poll reads the per-thread config. The wrapping thread may lack
+    // it (e.g. an explicit handle spawned from elsewhere), but the polling
+    // thread always has it. `Some(false)` makes poll a passthrough.
+    enabled: Option<bool>,
 }
 
-impl<F> TaskDumped<F> {
-    pub(crate) fn new(inner: F, handle: Dial9Handle, task_id: TaskId) -> Self {
+impl TaskDumpState {
+    pub(crate) fn new(handle: Dial9Handle, task_id: TaskId) -> Self {
         // Config is read lazily on the first poll.
         Self {
-            inner,
             handle,
             task_id,
             frames: FrameBuf::new(),
@@ -116,46 +114,46 @@ impl<F> TaskDumped<F> {
             enabled: None,
         }
     }
-}
 
-impl<F: Future> Future for TaskDumped<F> {
-    type Output = F::Output;
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
-        let mut this = self.project();
-
+    /// Polls `inner`, capturing and emitting task dumps as sampled.
+    pub(crate) fn poll<F: Future>(
+        &mut self,
+        mut inner: Pin<&mut F>,
+        cx: &mut Context<'_>,
+    ) -> Poll<F::Output> {
         // Read this recorder's task-dump config on the first poll. Wrapping can
         // happen on a thread without the config, but a task always polls on a
         // runtime-owned thread, which has it.
-        let enabled = match *this.enabled {
+        let enabled = match self.enabled {
             Some(e) => e,
             None => {
                 let config = TASKDUMP_CONFIG.with(|c| c.get());
                 if let Some(cfg) = config {
-                    *this.sample_mean_ns = cfg.idle_threshold().as_nanos() as u64;
+                    self.sample_mean_ns = cfg.idle_threshold().as_nanos() as u64;
                     // Fixed seed for deterministic tests; otherwise derive from
                     // task_id + time for production uniqueness.
                     let seed = cfg.rng_seed().unwrap_or_else(|| {
-                        this.task_id.to_u64().wrapping_mul(0x517cc1b727220a95)
+                        self.task_id.to_u64().wrapping_mul(0x517cc1b727220a95)
                             ^ crate::telemetry::events::clock_monotonic_ns()
                     });
-                    *this.rng = SplitMix64::new(seed);
-                    *this.next_sample_ns = this.rng.draw_exponential(*this.sample_mean_ns) as i64;
+                    self.rng = SplitMix64::new(seed);
+                    self.next_sample_ns = self.rng.draw_exponential(self.sample_mean_ns) as i64;
                 }
                 let e = config.is_some();
-                *this.enabled = Some(e);
+                self.enabled = Some(e);
                 e
             }
         };
 
         // Fast path: forward without any capture work when either task dumps
         // are disabled, or telemetry as a whole is paused.
-        if !enabled || !this.handle.is_enabled() {
-            *this.just_captured = false;
-            if this.frames.has_data() {
-                this.frames.clear();
-                *this.pending_capture_ts = None;
+        if !enabled || !self.handle.is_enabled() {
+            self.just_captured = false;
+            if self.frames.has_data() {
+                self.frames.clear();
+                self.pending_capture_ts = None;
             }
-            return this.inner.poll(cx);
+            return inner.poll(cx);
         }
         // Poisson sampling over idle time: subtract the idle duration from
         // the counter. If it goes to zero or below, emit and redraw a fresh
@@ -163,42 +161,42 @@ impl<F: Future> Future for TaskDumped<F> {
         // sampled (~ idle / mean); long idles are sampled with probability
         // approaching 1. At most one emission per poll.
         let poll_start = crate::telemetry::recorder::poll_start_ts_monotonic();
-        let should_emit = match *this.pending_capture_ts {
-            Some(ts) if this.frames.has_data() => {
+        let should_emit = match self.pending_capture_ts {
+            Some(ts) if self.frames.has_data() => {
                 let idle_ns = poll_start.saturating_sub(ts.get()) as i64;
-                *this.next_sample_ns -= idle_ns;
-                *this.next_sample_ns <= 0
+                self.next_sample_ns -= idle_ns;
+                self.next_sample_ns <= 0
             }
             _ => false,
         };
-        let result = this.inner.as_mut().poll(cx);
+        let result = inner.as_mut().poll(cx);
         if should_emit {
-            let ts = this
+            let ts = self
                 .pending_capture_ts
                 .expect("checked in match above")
                 .get();
-            this.frames.emit(this.handle, *this.task_id, ts);
-            *this.next_sample_ns = this.rng.draw_exponential(*this.sample_mean_ns) as i64;
+            self.frames.emit(&self.handle, self.task_id, ts);
+            self.next_sample_ns = self.rng.draw_exponential(self.sample_mean_ns) as i64;
         }
         match &result {
             Poll::Ready(_) => {
-                this.frames.clear();
-                *this.pending_capture_ts = None;
+                self.frames.clear();
+                self.pending_capture_ts = None;
             }
             Poll::Pending => {
-                if std::mem::take(this.just_captured) {
+                if std::mem::take(&mut self.just_captured) {
                     return Poll::Pending;
                 }
-                let repoll_result = this.frames.capture(this.inner.as_mut(), cx);
+                let repoll_result = self.frames.capture(inner.as_mut(), cx);
                 // In rare circumstances, repoll will now be ready.
                 if repoll_result.is_ready() {
-                    this.frames.clear();
-                    *this.pending_capture_ts = None;
+                    self.frames.clear();
+                    self.pending_capture_ts = None;
                     return repoll_result;
                 }
-                *this.just_captured = true;
+                self.just_captured = true;
                 let capture_ts = crate::telemetry::recorder::poll_start_ts_monotonic();
-                *this.pending_capture_ts = NonZeroU64::new(capture_ts);
+                self.pending_capture_ts = NonZeroU64::new(capture_ts);
             }
         }
         result

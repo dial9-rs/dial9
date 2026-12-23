@@ -240,7 +240,7 @@ fn no_task_dump_for_short_sleep() {
     assert_eq!(dump_count, 0, "expected no TaskDump events");
 }
 
-/// Wrapping with `TaskDumped` must not produce duplicate wake or poll events.
+/// Task-dump capture must not produce duplicate wake or poll events.
 #[test]
 fn task_dump_does_not_produce_extra_events() {
     fn run(enable: bool) -> (usize, usize, usize) {
@@ -394,6 +394,6 @@ fn task_dump_capture_repoll_does_not_cause_poll_after_ready() {
     assert!(
         result.is_ok(),
         "spawned future was polled after it returned Ready \
-         (TaskDumped re-polled a completed future): {result:?}"
+         (task-dump capture re-polled a completed future): {result:?}"
     );
 }
