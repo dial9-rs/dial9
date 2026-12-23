@@ -68,8 +68,13 @@ impl<'a> FlushContext<'a> {
 /// panic; [`flush`] does not. Events already recorded before the panic
 /// point still reach the trace.
 ///
-/// Each panic is also marked in the trace's segment metadata, as
-/// `dial9.source.<name>.flush_panicked` or
+/// Panics from [`on_thread_start`](Self::on_thread_start) and
+/// [`on_thread_stop`](Self::on_thread_stop) are caught too, on the thread that
+/// starts or stops. A panic in `on_thread_start` counts as a failure to start:
+/// [`track_current_thread`] returns an error.
+///
+/// Each `flush` or `segment_metadata` panic is also marked in the trace's
+/// segment metadata, as `dial9.source.<name>.flush_panicked` or
 /// `dial9.source.<name>.segment_metadata_panicked` set to `"true"`, where
 /// `<name>` is [`name`](Self::name).
 ///
@@ -172,17 +177,19 @@ pub trait Source: Any + Send {
     }
 }
 
-/// Which per-cycle `Source` call [`catch_source_panic`] is guarding, for the
-/// warning message on panic.
+/// Which `Source` call [`catch_source_panic`] is guarding, for the warning
+/// message on panic.
 pub(crate) enum SourceCall {
     Flush,
     SegmentMetadata,
     RecordingToggle(bool),
+    ThreadStart,
+    ThreadStop,
 }
 
-/// Runs a per-cycle `Source` call, catching a panic so a broken source can't
-/// poison the flush thread or skip sibling sources' turns. Warns (rate-
-/// limited per source name) on panic; returns whether it panicked.
+/// Runs a `Source` call, catching a panic so a broken source can't poison the
+/// flush thread or skip sibling sources' turns. Warns (rate-limited per source
+/// name) on panic; returns whether it panicked.
 ///
 /// Takes `source` itself (rather than a pre-fetched name) so `name()` is
 /// only called when it's actually needed, on the panic branch.
@@ -225,9 +232,49 @@ pub(crate) fn catch_source_panic(
                     );
                 })
             }
+            SourceCall::ThreadStart => {
+                crate::rate_limit::rate_limited!(std::time::Duration::from_secs(60), key = name, {
+                    tracing::warn!(
+                        source = name,
+                        "source panicked during on_thread_start; treated as a failed start"
+                    );
+                })
+            }
+            SourceCall::ThreadStop => {
+                crate::rate_limit::rate_limited!(std::time::Duration::from_secs(60), key = name, {
+                    tracing::warn!(
+                        source = name,
+                        "source panicked during on_thread_stop; thread may be left tracked"
+                    );
+                })
+            }
         }
     }
     panicked
+}
+
+/// Start tracking the calling thread with `source`. A panic is an error, like
+/// a failed start.
+pub(crate) fn start_tracking_thread(source: &mut dyn Source) -> std::io::Result<()> {
+    let mut started = Ok(());
+    if catch_source_panic(source, SourceCall::ThreadStart, |source| {
+        started = source.on_thread_start();
+    }) {
+        return Err(std::io::Error::other(format!(
+            "dial9: source {} panicked in on_thread_start",
+            source.name()
+        )));
+    }
+    started
+}
+
+/// Stop tracking the calling thread with each of `sources`.
+pub(crate) fn stop_tracking_thread(sources: &mut [Box<dyn Source>]) {
+    for source in sources {
+        catch_source_panic(source.as_mut(), SourceCall::ThreadStop, |source| {
+            source.on_thread_stop()
+        });
+    }
 }
 
 /// Collect current segment metadata from every source by calling the
