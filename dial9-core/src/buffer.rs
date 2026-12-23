@@ -334,7 +334,9 @@ pub struct SegmentWriter<Mode: BufferMode = Disk> {
     /// Unified filesystem/channel abstraction.
     fs: Arc<Fs>,
     boot_id: Option<String>,
-    _namespace_lock: Option<std::fs::File>,
+    /// Shared with the worker thread, which outlives the writer during a shutdown
+    /// drain: the namespace stays locked until both are gone.
+    _namespace_lock: Option<Arc<std::fs::File>>,
     _mode: PhantomData<Mode>,
 }
 
@@ -486,10 +488,11 @@ impl SegmentWriter<Disk> {
 
     /// Set the namespace for this writer:
     /// - `boot_id`: The boot id for the namespace.
-    /// - `lock`: The lock file for the namespace.
+    /// - `lock`: The lock file for the namespace. Held until the writer and, with
+    ///   `pipeline`, the background worker thread are both gone.
     pub fn set_namespace(&mut self, boot_id: String, lock: std::fs::File) {
         self.boot_id = Some(boot_id);
-        self._namespace_lock = Some(lock);
+        self._namespace_lock = Some(Arc::new(lock));
     }
 
     /// Create a writer that writes to a single file with no rotation or eviction.
@@ -993,6 +996,13 @@ impl<M: BufferMode> SegmentWriter<M> {
     #[cfg(feature = "pipeline")]
     pub(crate) fn fs_handle(&self) -> Option<Arc<Fs>> {
         Some(Arc::clone(&self.fs))
+    }
+
+    /// The namespace lock, handed to the worker so a peer's startup GC leaves
+    /// the segments it has yet to drain alone.
+    #[cfg(feature = "pipeline")]
+    pub(crate) fn namespace_lock(&self) -> Option<Arc<std::fs::File>> {
+        self._namespace_lock.clone()
     }
 
     /// Flush buffered data to the underlying storage.
