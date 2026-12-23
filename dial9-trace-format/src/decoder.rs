@@ -335,20 +335,29 @@ impl<'a> Decoder<'a> {
     /// Returns `Err` if the stream is malformed (e.g. duplicate type_id with
     /// a different schema).
     pub fn next_frame(&mut self) -> Result<Option<DecodedFrame>, DecodeError> {
-        if self.pos >= self.data.len() {
-            return Ok(None);
+        // Loop rather than recurse: a run of resets can be as long as the input.
+        while self.pos < self.data.len() {
+            if self.try_consume_reset_header() {
+                continue;
+            }
+            let remaining = &self.data[self.pos..];
+            let base = self.timestamp_base_ns;
+            let (frame, consumed) =
+                match codec::decode_frame(remaining, |type_id| self.schema_info(type_id), base) {
+                    Some(r) => r,
+                    None => return Ok(None),
+                };
+            self.pos += consumed;
+            if let Some(frame) = self.apply_frame(frame)? {
+                return Ok(Some(frame));
+            }
         }
-        if self.try_consume_reset_header() {
-            return self.next_frame();
-        }
-        let remaining = &self.data[self.pos..];
-        let base = self.timestamp_base_ns;
-        let (frame, consumed) =
-            match codec::decode_frame(remaining, |type_id| self.schema_info(type_id), base) {
-                Some(r) => r,
-                None => return Ok(None),
-            };
-        self.pos += consumed;
+        Ok(None)
+    }
+
+    /// Update decoder state from `frame`. Returns `Ok(None)` for a timestamp
+    /// reset, which is consumed silently.
+    fn apply_frame(&mut self, frame: Frame) -> Result<Option<DecodedFrame>, DecodeError> {
         match frame {
             Frame::Schema {
                 type_id,
@@ -392,7 +401,7 @@ impl<'a> Decoder<'a> {
             }
             Frame::TimestampReset(ts) => {
                 self.timestamp_base_ns = ts;
-                self.next_frame() // consume silently, return next real frame
+                Ok(None)
             }
             Frame::SchemaAnnotations {
                 type_id,
@@ -429,20 +438,33 @@ impl<'a> Decoder<'a> {
     /// Decode the next frame without copying field data. Returns `Ok(None)` when
     /// stream is exhausted. Returns `Err` on malformed data.
     pub fn next_frame_ref(&mut self) -> Result<Option<DecodedFrameRef<'a>>, DecodeError> {
-        if self.pos >= self.data.len() {
-            return Ok(None);
+        // Loop rather than recurse: a run of resets can be as long as the input.
+        while self.pos < self.data.len() {
+            if self.try_consume_reset_header() {
+                continue;
+            }
+            let remaining = &self.data[self.pos..];
+            let base = self.timestamp_base_ns;
+            let (frame, consumed) =
+                match codec::decode_frame_ref(remaining, |type_id| self.schema_info(type_id), base)
+                {
+                    Some(r) => r,
+                    None => return Ok(None),
+                };
+            self.pos += consumed;
+            if let Some(frame) = self.apply_frame_ref(frame)? {
+                return Ok(Some(frame));
+            }
         }
-        if self.try_consume_reset_header() {
-            return self.next_frame_ref();
-        }
-        let remaining = &self.data[self.pos..];
-        let base = self.timestamp_base_ns;
-        let (frame, consumed) =
-            match codec::decode_frame_ref(remaining, |type_id| self.schema_info(type_id), base) {
-                Some(r) => r,
-                None => return Ok(None),
-            };
-        self.pos += consumed;
+        Ok(None)
+    }
+
+    /// Update decoder state from `frame`. Returns `Ok(None)` for a timestamp
+    /// reset, which is consumed silently.
+    fn apply_frame_ref(
+        &mut self,
+        frame: FrameRef<'a>,
+    ) -> Result<Option<DecodedFrameRef<'a>>, DecodeError> {
         match frame {
             FrameRef::Schema {
                 type_id,
@@ -487,7 +509,7 @@ impl<'a> Decoder<'a> {
             }
             FrameRef::TimestampReset(ts) => {
                 self.timestamp_base_ns = ts;
-                self.next_frame_ref()
+                Ok(None)
             }
             FrameRef::SchemaAnnotations {
                 type_id,
@@ -587,8 +609,15 @@ impl<'a> Decoder<'a> {
                     let timestamp_ns = if cache.has_timestamp_on_wire {
                         match codec::decode_u24_le(&remaining[pos..]) {
                             Some(delta) => {
+                                let Some(ts) = self.timestamp_base_ns.checked_add(delta as u64)
+                                else {
+                                    return Err(TryForEachError::Decode(DecodeError {
+                                        pos: self.pos + pos,
+                                        message: "timestamp delta overflow".into(),
+                                    }));
+                                };
                                 pos += 3;
-                                self.timestamp_base_ns + delta as u64
+                                ts
                             }
                             None => {
                                 return Err(TryForEachError::Decode(DecodeError {
@@ -952,5 +981,55 @@ mod tests {
         // Get just the first event — schema is consumed internally
         let first = dec.events().next().unwrap().unwrap();
         assert!(matches!(first, DecodedFrameRef::Event { .. }));
+    }
+
+    /// A trace holding the given `TimestampReset` frames, then an event 100 ns
+    /// after the last one.
+    fn trace_with_resets(resets: std::ops::Range<u64>) -> Vec<u8> {
+        let mut enc = Encoder::new();
+        let schema = enc.register_schema("Ev", vec![]).unwrap();
+        enc.write_event(&schema, 100, &[]).unwrap();
+        let mut data = enc.finish();
+        // A field-less event is 6 bytes: tag, type_id, u24 delta.
+        let event = data.split_off(data.len() - 6);
+        for ts in resets {
+            data.push(codec::TAG_TIMESTAMP_RESET);
+            data.extend_from_slice(&ts.to_le_bytes());
+        }
+        data.extend(event);
+        data
+    }
+
+    fn assert_last_event_at(data: &[u8], expected: u64) {
+        let last = Decoder::new(data).unwrap().decode_all().pop();
+        assert!(
+            matches!(last, Some(DecodedFrame::Event { timestamp_ns, .. }) if timestamp_ns == expected)
+        );
+        let last = Decoder::new(data).unwrap().decode_all_ref().pop();
+        assert!(
+            matches!(last, Some(DecodedFrameRef::Event { timestamp_ns, .. }) if timestamp_ns == expected)
+        );
+    }
+
+    #[test]
+    fn many_reset_headers_no_stack_overflow() {
+        let mut data = Encoder::new().finish().repeat(100_000);
+        data.extend(trace_with_resets(0..0));
+        assert_last_event_at(&data, 100);
+    }
+
+    #[test]
+    fn many_timestamp_resets_no_stack_overflow() {
+        assert_last_event_at(&trace_with_resets(0..100_000), 100_099);
+    }
+
+    #[test]
+    fn timestamp_overflow_returns_error_in_try_for_each() {
+        let data = trace_with_resets(u64::MAX - 99..u64::MAX - 98);
+        let err = Decoder::new(&data)
+            .unwrap()
+            .for_each_event(|ev| panic!("unexpected event at {}", ev.timestamp_ns))
+            .unwrap_err();
+        assert_eq!(err.message, "timestamp delta overflow");
     }
 }
