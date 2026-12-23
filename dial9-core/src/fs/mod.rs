@@ -385,6 +385,16 @@ impl Fs {
         }
     }
 
+    /// Wait until the memory ring is pushed to or the writer is done. Unlike
+    /// [`wait_for_wakeup`](Self::wait_for_wakeup), queued segments don't count.
+    #[cfg(feature = "pipeline")]
+    pub(crate) async fn wait_for_push(&self) {
+        match self {
+            Fs::Disk(_) => {}
+            Fs::Mem(m) => m.wait_for_push().await,
+        }
+    }
+
     /// Returns `true` once `DiskBuffer::finalize` has run.
     #[cfg(feature = "pipeline")]
     pub(crate) fn writer_done(&self) -> bool {

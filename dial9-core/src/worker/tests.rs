@@ -2449,6 +2449,51 @@ mod triggered_worker_tests {
         worker.await.unwrap();
     }
 
+    // Real time and a second thread: a spinning worker never goes idle, so a
+    // paused clock would hang here instead of failing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn open_forward_dump_does_not_spin_on_out_of_window_segment() {
+        #[derive(Clone)]
+        struct CountCycles(Arc<AtomicUsize>);
+        impl metrique_writer::AnyEntrySink for CountCycles {
+            fn append_any(&self, _: impl metrique_writer::Entry + Send + 'static) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn flush_async(&self) -> metrique_writer::sink::FlushWait {
+                metrique_writer::sink::FlushWait::ready()
+            }
+        }
+
+        let fs = Fs::new_in_memory(64 * 1024, 1024).unwrap();
+        seal_mem(&fs, 0, now_epoch() - 3600);
+        fs.set_seal_secs_for_test(0, now_epoch() - 3600);
+        let (trigger, rx) = dump::channel();
+        let stop = tokio_util::sync::CancellationToken::new();
+        let cycles = Arc::new(AtomicUsize::new(0));
+        let mut worker = crate::worker::WorkerLoop::new(
+            Arc::clone(&fs),
+            Duration::from_millis(10),
+            Vec::new(),
+            stop.clone(),
+            metrique_writer::AnyEntrySink::boxed(CountCycles(cycles.clone())),
+            Some(rx),
+        )
+        .await
+        .unwrap();
+        let worker = tokio::spawn(async move { worker.run().await });
+
+        let fut = std::future::IntoFuture::into_future(
+            trigger.dump_time_range(Duration::ZERO, Duration::from_secs(3600)),
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let spun = cycles.load(Ordering::SeqCst);
+
+        stop.cancel();
+        fut.await.unwrap();
+        worker.await.unwrap();
+        check!(spun < 10, "{spun} worker cycles while nothing matched");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn queued_request_at_shutdown_resolves_worker_stopped() {
         let fs = Fs::new_in_memory(64 * 1024, 1024).unwrap();
