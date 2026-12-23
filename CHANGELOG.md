@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.13](https://github.com/dial9-rs/dial9/compare/dial9-v0.5.12...dial9-v0.5.13) - 2026-12-23
+
+### Added
+
+- *(dial9)* add recorder_from_env_builder for a code-supplied writer, lookup, runtime and S3 client ([#1224](https://github.com/dial9-rs/dial9/pull/1224))
+
+### Other
+
+- *(perf-self-profile)* fail when flat churn makes the liveset allocate ([#1238](https://github.com/dial9-rs/dial9/pull/1238))
+
 ## [0.5.12](https://github.com/dial9-rs/dial9/compare/dial9-v0.5.11...dial9-v0.5.12) - 2026-12-22
 
 ### Added
