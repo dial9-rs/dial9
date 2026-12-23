@@ -1045,4 +1045,95 @@ mod tests {
              re-enable, with its original timestamp, as Dial9Handle::disable documents"
         );
     }
+
+    /// Panics in one of the per-thread hooks, which run under the `sources`
+    /// lock like `with_source` closures do.
+    struct PanickingThreadHookSource {
+        panic_on_start: bool,
+    }
+    impl Source for PanickingThreadHookSource {
+        fn flush(&mut self, _ctx: &FlushContext<'_>) {}
+        fn on_thread_start(&mut self) -> std::io::Result<()> {
+            assert!(!self.panic_on_start, "intentional on_thread_start panic");
+            Ok(())
+        }
+        fn on_thread_stop(&mut self) {
+            panic!("intentional on_thread_stop panic");
+        }
+        fn name(&self) -> &'static str {
+            "panicking_thread_hook"
+        }
+    }
+
+    /// Run `trigger`, which panics under the `sources` lock, on a live
+    /// recorder. The flush thread must keep running its cycles, and the events
+    /// recorded before and after the panic must both reach the trace.
+    fn assert_recording_survives(panic_on_start: bool, trigger: impl FnOnce(&Dial9Handle)) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let writer = DiskBuffer::single_file(dir.path().join("trace.bin")).expect("writer");
+        let (healthy, counts) = RecordingToggleSource::new();
+        let recorder = recorder(writer)
+            .source(PanickingThreadHookSource { panic_on_start })
+            .source(healthy)
+            .build();
+        let handle = recorder.handle();
+
+        handle.record_event(MarkerEvent { timestamp_ns: 1 });
+        trigger(handle);
+        handle.record_event(MarkerEvent { timestamp_ns: 2 });
+
+        // Two more: the first can belong to a cycle that already held the lock.
+        let flushes = counts.flushes.load(Ordering::Relaxed);
+        wait_until(
+            || counts.flushes.load(Ordering::Relaxed) >= flushes + 2,
+            Duration::from_secs(5),
+        );
+        recorder.graceful_shutdown(Duration::ZERO);
+
+        let bytes = std::fs::read(sealed_segment(dir.path())).expect("read segment");
+        let mut markers = Vec::new();
+        Decoder::new(&bytes)
+            .expect("a trace")
+            .for_each_event(|event| {
+                if event.name == "MarkerEvent" {
+                    markers.push(event.timestamp_ns);
+                }
+            })
+            .expect("decode trace");
+        assert_eq!(markers, vec![1, 2]);
+    }
+
+    #[test]
+    fn with_source_panic_reaches_the_caller_and_recording_goes_on() {
+        assert_recording_survives(false, |handle| {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                handle.with_source(|_: &mut PanickingThreadHookSource| panic!("from the closure"))
+            }));
+            let payload = result.expect_err("the caller must see its own panic");
+            assert_eq!(payload.downcast_ref(), Some(&"from the closure"));
+            assert!(
+                handle
+                    .with_source(|_: &mut PanickingThreadHookSource| ())
+                    .is_some(),
+                "the source must stay reachable"
+            );
+        });
+    }
+
+    #[test]
+    fn on_thread_start_panic_does_not_stop_recording() {
+        assert_recording_survives(true, |handle| {
+            let err = handle
+                .track_current_thread()
+                .expect_err("a source that panicked did not start");
+            assert!(err.to_string().contains("panicking_thread_hook"), "{err}");
+        });
+    }
+
+    #[test]
+    fn on_thread_stop_panic_does_not_stop_recording() {
+        assert_recording_survives(false, |handle| {
+            drop(handle.track_current_thread().expect("track"));
+        });
+    }
 }
