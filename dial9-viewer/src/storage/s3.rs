@@ -545,37 +545,49 @@ impl StorageBackend for S3Backend {
     /// still completes synchronously in the returned future, so the HTTP layer
     /// gets the right status before any body streams. The body is then handed
     /// back as a chunk stream — we do NOT call `.collect()`.
-    fn get_object_stream(
+    ///
+    /// S3 answers a matching `If-None-Match` with 304 and no body: `Ok(None)`.
+    fn get_object_stream_if_none_match(
         &self,
         bucket: &str,
         key: &str,
-    ) -> Pin<Box<dyn Future<Output = Result<ObjectStream, StorageError>> + Send + '_>> {
+        if_none_match: Option<&str>,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<ObjectStream>, StorageError>> + Send + '_>> {
         let bucket = bucket.to_string();
         let key = key.to_string();
+        let if_none_match = if_none_match.map(str::to_string);
         Box::pin(async move {
             let resp = self
                 .client
                 .get_object()
                 .bucket(&bucket)
                 .key(&key)
+                .set_if_none_match(if_none_match)
                 .send()
-                .await
-                .map_err(|e| {
-                    use aws_sdk_s3::operation::get_object::GetObjectError;
+                .await;
+            // The SDK reports S3's 304 Not Modified as an error.
+            if let Err(e) = &resp
+                && e.raw_response().is_some_and(|r| r.status().as_u16() == 304)
+            {
+                return Ok(None);
+            }
+            let resp = resp.map_err(|e| {
+                use aws_sdk_s3::operation::get_object::GetObjectError;
 
-                    // Classify before unwrapping the service error so auth
-                    // failures (which arrive as the redirect/4xx service error)
-                    // collapse to Unauthorized rather than leaking the message.
-                    let classified = classify_s3_error(&e);
-                    match e.into_service_error() {
-                        GetObjectError::NoSuchKey(_) => {
-                            StorageError::NotFound(format!("{bucket}/{key}"))
-                        }
-                        _ => classified,
+                // Classify before unwrapping the service error so auth
+                // failures (which arrive as the redirect/4xx service error)
+                // collapse to Unauthorized rather than leaking the message.
+                let classified = classify_s3_error(&e);
+                match e.into_service_error() {
+                    GetObjectError::NoSuchKey(_) => {
+                        StorageError::NotFound(format!("{bucket}/{key}"))
                     }
-                })?;
+                    _ => classified,
+                }
+            })?;
 
             let content_length = resp.content_length();
+            let e_tag = resp.e_tag().map(str::to_string);
 
             // Drive the body via the always-public `ByteStream::next()` (the
             // `Stream` impl on `ByteStream` itself is feature-gated/private in
@@ -590,9 +602,23 @@ impl StorageBackend for S3Backend {
                 }
             });
 
-            Ok(ObjectStream {
+            Ok(Some(ObjectStream {
                 stream: Box::pin(stream),
                 content_length,
+                e_tag,
+            }))
+        })
+    }
+
+    fn get_object_stream(
+        &self,
+        bucket: &str,
+        key: &str,
+    ) -> Pin<Box<dyn Future<Output = Result<ObjectStream, StorageError>> + Send + '_>> {
+        let object = self.get_object_stream_if_none_match(bucket, key, None);
+        Box::pin(async move {
+            object.await?.ok_or_else(|| {
+                StorageError::Other("S3 answered an unconditional GetObject with 304".into())
             })
         })
     }
@@ -669,6 +695,32 @@ mod tests {
             .http_client(http_client)
             .build();
         S3Backend::from_client(aws_sdk_s3::Client::from_conf(cfg))
+    }
+    /// `If-None-Match` reaches GetObject, and S3's 304 means not modified. The
+    /// `s3s-fs` fake ignores the condition, so only this test covers S3's 304.
+    #[tokio::test]
+    async fn get_object_if_none_match_maps_304_to_none() {
+        use aws_smithy_http_client::test_util::infallible_client_fn;
+
+        let http_client = infallible_client_fn(|req: http::Request<_>| {
+            assert_eq!(req.headers()["if-none-match"], "\"abc\"");
+            http::Response::builder().status(304).body("").unwrap()
+        });
+        let cfg = aws_sdk_s3::config::Builder::new()
+            .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+            .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                "test", "test", None, None, "test",
+            ))
+            .region(aws_sdk_s3::config::Region::new("us-east-1"))
+            .http_client(http_client)
+            .build();
+        let backend = S3Backend::from_client(aws_sdk_s3::Client::from_conf(cfg));
+
+        let object = backend
+            .get_object_stream_if_none_match("b", "k", Some("\"abc\""))
+            .await
+            .unwrap();
+        assert!(object.is_none());
     }
     #[tokio::test]
     async fn list_buckets_requests_and_preserves_regions() {

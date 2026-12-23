@@ -1,6 +1,6 @@
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum_extra::extract::Query;
 use futures::TryStreamExt;
@@ -36,9 +36,13 @@ pub struct ObjectParams {
 /// Setting `content-encoding: gzip` would make the browser transparently
 /// decompress the body, and the client-side decoder would then double-handle
 /// (or fail on) already-decompressed bytes.
+///
+/// When the backend reports an `ETag` (S3 does), the response carries it, and a
+/// request whose `If-None-Match` still matches gets a bodiless 304.
 pub async fn get_object(
     State(state): State<AppState>,
     creds: MaybeCreds,
+    headers: HeaderMap,
     Query(params): Query<ObjectParams>,
 ) -> Result<Response, (StatusCode, String)> {
     let backend = state.resolve(creds).await?;
@@ -55,10 +59,33 @@ pub async fn get_object(
 
     // Setup errors (not found / auth) surface here, before any body streams, so
     // they still map to the right status. Mid-stream errors (below) cannot.
-    let object = backend
-        .get_object_stream(&bucket, &key)
+    let if_none_match = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok());
+    // Uploaded segments are never rewritten, so the browser reuses its copy for
+    // a day without asking, then revalidates with the ETag. The day bounds how
+    // long a key that does change (a regenerated dev-server demo, a custom key
+    // layout) is served stale. `private` because the object was read with the
+    // caller's credentials.
+    const CACHE_CONTROL: &str = "private, max-age=86400, immutable";
+    let object = match backend
+        .get_object_stream_if_none_match(&bucket, &key, if_none_match)
         .await
-        .map_err(storage_error_response)?;
+        .map_err(storage_error_response)?
+    {
+        // S3 answers a match with 304 (`None`); the comparison covers stores
+        // that ignore the condition and return the object anyway.
+        Some(object) if if_none_match.is_none() || object.e_tag.as_deref() != if_none_match => {
+            object
+        }
+        _ => {
+            return Ok(Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(header::CACHE_CONTROL, CACHE_CONTROL)
+                .body(Body::empty())
+                .unwrap());
+        }
+    };
 
     // Stream-scoped metric: emitted when the body stream is dropped (normal end
     // or truncation). Moved into the `inspect_err` closure below so it lives as
@@ -83,6 +110,11 @@ pub async fn get_object(
     let mut builder = Response::builder().header("content-type", "application/octet-stream");
     if let Some(len) = object.content_length {
         builder = builder.header("content-length", len);
+    }
+    if let Some(e_tag) = &object.e_tag {
+        builder = builder
+            .header(header::ETAG, e_tag)
+            .header(header::CACHE_CONTROL, CACHE_CONTROL);
     }
 
     Ok(builder

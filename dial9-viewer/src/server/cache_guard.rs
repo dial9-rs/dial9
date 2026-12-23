@@ -212,6 +212,23 @@ impl StorageBackend for CacheGuard {
             self.inner.get_object_stream(&bucket, &key).await
         })
     }
+
+    fn get_object_stream_if_none_match(
+        &self,
+        bucket: &str,
+        key: &str,
+        if_none_match: Option<&str>,
+    ) -> BoxFuture<'_, Option<ObjectStream>> {
+        let bucket = bucket.to_string();
+        let key = key.to_string();
+        let if_none_match = if_none_match.map(str::to_string);
+        Box::pin(async move {
+            self.check(&bucket, &key)?;
+            self.inner
+                .get_object_stream_if_none_match(&bucket, &key, if_none_match.as_deref())
+                .await
+        })
+    }
 }
 
 #[cfg(test)]
