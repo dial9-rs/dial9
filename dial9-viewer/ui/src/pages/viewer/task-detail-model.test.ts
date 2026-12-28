@@ -293,10 +293,12 @@ function detailData(o: {
   spawnTs?: number | null;
   terminateTs?: number | null;
   taskDumps?: TaskDump[];
+  completeWindow?: { start: number; end: number; cutPollEnds?: number[] } | null;
 }): TaskDetailData {
   const hasTerminate = o.terminateTs != null;
   return {
     ...EMPTY_TASK_DETAIL_DATA,
+    completeWindow: o.completeWindow ?? null,
     taskId: 1,
     polls: o.polls,
     pollWakes: o.pollWakes ?? o.polls.map(() => null),
@@ -454,6 +456,88 @@ describe("buildTaskDetailRenderModel: poll sections", () => {
     const polling = m.hitRegions.filter((r) => r.type === "polling");
     expect(polling).toHaveLength(1);
     expect(polling[0]!.detail).toContain("20 polls in view");
+  });
+});
+
+describe("task detail on a trace sealed incomplete", () => {
+  // Every worker's events are present only within [100, 500].
+  const completeWindow = { start: 100, end: 500 };
+
+  it("does not pair a poll with a wake an earlier poll consumed, nor past the window", () => {
+    const src = source({
+      workerIds: [0, 1],
+      pollsByWorker: { 0: [poll(205, 210, 42), poll(400, 410, 42), poll(1000, 1010, 42)] },
+      wakesByTask: { 42: [wake(200, 5), wake(700, 5)] },
+    });
+    const trace = { ...fakeTrace({}), completeWindow } as ParsedTrace;
+    const data = computeTaskDetailData(src, trace, 42);
+    expect(data.pollWakes.map((pw) => pw?.effectiveWake ?? null)).toEqual([200, null, null]);
+    expect(data.completeWindow).toEqual(completeWindow);
+  });
+
+  it("hatches a gap reaching past the window instead of drawing it idle", () => {
+    const data = detailData({
+      polls: [poll(200, 250, 1), poll(300, 350, 1), poll(900, 950, 1)],
+      completeWindow,
+    });
+    const m = buildTaskDetailRenderModel({ data, viewStart: 0, viewEnd: 1000, drawW: 1000 });
+    expect(m.idleBands.map((b) => [b.x1, b.x2, b.incomplete])).toEqual([
+      [250, 300, false],
+      [350, 900, true],
+    ]);
+    const idle = m.hitRegions.filter((r) => r.type === "idle").map((r) => r.detail);
+    // The next poll proves a wake happened; it is just not on record (for
+    // example, an earlier poll consumed the latest one).
+    expect(idle[0]).toMatch(/^Idle — .* until the next poll; no wake of its own was recorded$/);
+    expect(idle[1]).toMatch(/^Unknown — .* the trace is incomplete; a wake or poll of this task may be missing/);
+  });
+
+  it("keeps the stack-trace hint on a hatched gap that has task dumps", () => {
+    const data = detailData({
+      polls: [poll(200, 250, 1), poll(900, 950, 1)],
+      completeWindow,
+    });
+    const withDump = { ...data, taskDumps: [{ timestamp: 220 } as never] };
+    const m = buildTaskDetailRenderModel({ data: withDump, viewStart: 0, viewEnd: 1000, drawW: 1000 });
+    expect(m.idleBands.map((b) => [b.incomplete, b.hasDump])).toEqual([[true, true]]);
+    expect(m.hitRegions.find((r) => r.type === "idle")!.detail).toMatch(/\(click for async stack trace\)$/);
+  });
+
+  it("does not hatch a gap that only crosses a cut poll's end", () => {
+    // A complete load whose worker was mid-poll at its start: no edge is ragged.
+    const data = detailData({
+      polls: [poll(200, 250, 1), poll(900, 950, 1)],
+      completeWindow: { start: -Number.MAX_VALUE, end: Number.MAX_VALUE, cutPollEnds: [600] },
+    });
+    const m = buildTaskDetailRenderModel({ data, viewStart: 0, viewEnd: 1000, drawW: 1000 });
+    expect(m.idleBands.map((b) => [b.x1, b.x2, b.incomplete])).toEqual([[250, 900, false]]);
+  });
+
+  it("does not hatch a gap whose next poll has a measured delay", () => {
+    const data = detailData({
+      polls: [poll(200, 250, 1), { ...poll(900, 950, 1), schedulingDelay: 100 }],
+      completeWindow,
+    });
+    const m = buildTaskDetailRenderModel({ data, viewStart: 0, viewEnd: 1000, drawW: 1000 });
+    expect(m.idleBands.map((b) => [b.x1, b.x2, b.incomplete])).toEqual([[250, 800, false]]);
+  });
+
+  it("does not hatch a gap whose next poll kept its inferred wake", () => {
+    // The gap starts before the window, but the wake at 350 is inside it, so
+    // its pairing (and the delay band) stands.
+    const data = detailData({
+      polls: [poll(200, 250, 1), poll(400, 450, 1)],
+      pollWakes: [null, wakeInfo(350, 5, "io")],
+      completeWindow: { start: 300, end: 500 },
+    });
+    const m = buildTaskDetailRenderModel({ data, viewStart: 0, viewEnd: 1000, drawW: 1000 });
+    expect(m.idleBands.map((b) => [b.x1, b.x2, b.incomplete])).toEqual([[250, 350, false]]);
+  });
+
+  it("draws no spawn delay when the spawn precedes the window", () => {
+    const data = detailData({ polls: [poll(300, 350, 1)], spawnTs: 50, completeWindow });
+    const m = buildTaskDetailRenderModel({ data, viewStart: 0, viewEnd: 1000, drawW: 1000 });
+    expect(m.schedulingBands.filter((b) => b.kind === "spawn")).toHaveLength(0);
   });
 });
 

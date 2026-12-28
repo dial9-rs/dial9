@@ -37,8 +37,10 @@ import type {
  * event scan (see types/trace.d.ts for the semantics):
  *
  * - openAtEnd: a PollStart with no closing event (PollEnd / WorkerPark /
- *   next PollStart) before the segment ends - exactly the polls the
- *   frozen core DISCARDS at trace end.
+ *   WorkerUnpark / next PollStart) before the segment ends - exactly the
+ *   polls the frozen core leaves open at trace end. An unpark proves the
+ *   worker sat parked, so the core closes the poll there (zero-length,
+ *   openEnded) and it is not open across the boundary.
  * - closeAtStart: the worker's first lifecycle event (PollStart, PollEnd,
  *   WorkerPark or WorkerUnpark) is a PollEnd - the poll began before this
  *   segment. A Park/Unpark-first segment start is ambiguous and captured
@@ -77,10 +79,13 @@ export function computeSegmentEdgePolls(
         open = e;
       } else if (
         e.eventType === EVENT_TYPES.PollEnd ||
-        e.eventType === EVENT_TYPES.WorkerPark
+        e.eventType === EVENT_TYPES.WorkerPark ||
+        e.eventType === EVENT_TYPES.WorkerUnpark
       ) {
         // Park closes an open poll WITHIN the segment (block_in_place
         // handoff, already openEnded via the core) - not a boundary case.
+        // So does an unpark: the poll's PollEnd and park were lost, and the
+        // core keeps it as a zero-length openEnded poll.
         open = null;
       }
     }

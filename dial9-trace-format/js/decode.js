@@ -187,6 +187,10 @@ class TraceDecoder {
     // Set by `nextFrame()` (streaming mode only) when it returned null because
     // the trailing bytes are an incomplete frame rather than a real EOF.
     this.needMoreBytes = false;
+    // Set (whole-buffer mode only) when decoding stopped on a frame cut off by
+    // the end of the buffer: the trace is truncated, and lost at least that
+    // frame and, with it, any seal record that followed.
+    this.truncatedTail = false;
   }
 
   /**
@@ -263,6 +267,7 @@ class TraceDecoder {
           // until more bytes arrive. In streaming mode, ask for them; in
           // whole-buffer mode this is a truncated tail.
           if (this._streaming) { this.needMoreBytes = true; return null; }
+          this.truncatedTail = true;
           this._pos = this._view.byteLength;
           return null;
         }
@@ -305,6 +310,7 @@ class TraceDecoder {
           return null;
         }
         // Truncated frame at end of segment; stop gracefully.
+        this.truncatedTail = true;
         this._pos = this._view.byteLength;
         return null;
       }

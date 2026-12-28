@@ -213,20 +213,34 @@ declare module "*/trace_analysis.js" {
     poll: PollSpan;
   }
 
+  /** Options for the readiness-to-poll pairings. */
+  export interface ReadinessPairingOptions {
+    /** ParsedTrace.completeWindow: pairings outside it are not inferred. */
+    completeWindow?: import("*/trace_parser.js").CompleteWindow | null;
+  }
+
+  /**
+   * A wake explains only the first poll of its task that starts after it (one
+   * at a poll's own start lands within that poll); a poll without an observed
+   * wake of its own gets no inferred delay.
+   */
   export function computeSchedulingDelays(
     workerSpans: Record<number, WorkerLane>,
     workerIds: readonly number[],
-    wakesByTask: Record<number, TaskWake[]>
+    wakesByTask: Record<number, TaskWake[]>,
+    opts?: ReadinessPairingOptions
   ): SchedDelay[];
 
   /**
    * For each poll of one task, the most recent wake at/before its start and
    * the effective wake time (bumped past an earlier poll containing the
-   * wake). Result is parallel to `polls`; null where no wake applies.
+   * wake). Result is parallel to `polls`; null where no wake applies,
+   * including when an earlier poll already consumed that wake.
    */
   export function computePollWakes(
-    polls: readonly { start: number; end: number }[],
-    wakes: readonly TaskWake[] | null | undefined
+    polls: readonly { start: number; end: number; openEnded?: boolean }[],
+    wakes: readonly TaskWake[] | null | undefined,
+    opts?: ReadinessPairingOptions
   ): ({ wake: TaskWake; effectiveWake: number } | null)[];
 
   export type PointOfInterestType =
@@ -276,6 +290,8 @@ declare module "*/trace_analysis.js" {
       taskInstrumented?: Map<number, boolean>;
       /** Required for the "spawn-delay" filter. */
       taskSpawnTimes?: Map<number, number>;
+      /** ParsedTrace.completeWindow: spawn delays outside it are not inferred. */
+      completeWindow?: import("*/trace_parser.js").CompleteWindow | null;
       spawnDelayThresholdUs?: number;
       /** Required for the "off-cpu-active" filter. */
       hasWorkerCpuTime?: boolean;

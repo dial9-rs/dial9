@@ -241,6 +241,14 @@ function* reconstructChunked(
           openUnpark[workerKey] = null;
         }
       } else if (et === EVT.WorkerUnpark) {
+        // A poll still open lost its PollEnd and park: keep it zero-length and
+        // open-ended, as the frozen core does, so its wakes are not reused.
+        if (openPoll[workerKey] != null) {
+          const meta = openPollMeta[workerKey] || defaultMeta;
+          const start = openPoll[workerKey]!;
+          emit.poll(w, start, start, meta.taskId, meta.spawnLocId, meta.spawnLoc, true, meta.schedulingDelay);
+          openPoll[workerKey] = null;
+        }
         if (openPark[workerKey] != null) {
           emit.park(w, openPark[workerKey]!, t, store.schedWaitAt(i));
           openPark[workerKey] = null;

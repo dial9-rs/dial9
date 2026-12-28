@@ -91,4 +91,4 @@ If any file fails to parse or analyze, the entire operation fails immediately ra
 
 `.d9-cache/<filename>.json` contains NDJSON (one JSON record per line, tagged by type) to avoid V8's string size limit. The reader splits a Buffer on newlines and parses each line independently.
 
-Cache invalidation is mtime-based. `--force` bypasses the cache.
+Cache invalidation is mtime-based, plus a format version: the meta record starts with `{"t":"m","v":N,`, and a file whose `N` is not `TRACE_CACHE_VERSION` is re-parsed. `--force` bypasses the cache.

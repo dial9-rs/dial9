@@ -208,6 +208,7 @@ describe("task-dump click dispatch", () => {
         taskDumps: dumps,
         workerIdCount: 1,
         hasPolls: true,
+        completeWindow: null,
       },
       viewStart: 0,
       viewEnd: 1000,
@@ -321,6 +322,7 @@ function wakeBandModel() {
     taskDumps: [],
     workerIdCount: 1,
     hasPolls: true,
+    completeWindow: null,
   } as const;
   return buildTaskDetailRenderModel({ data, viewStart: 0, viewEnd: 2000, drawW: 2000 });
 }
@@ -353,6 +355,7 @@ describe("drawTaskDetailCanvas render input", () => {
         taskDumps: [],
         workerIdCount: 1,
         hasPolls: true,
+        completeWindow: null,
       },
       viewStart: 0,
       viewEnd: 10_000_000,
@@ -407,6 +410,7 @@ describe("drawTaskDetailCanvas render input", () => {
         taskDumps: [],
         workerIdCount: 1,
         hasPolls: true,
+        completeWindow: null,
       },
       viewStart: 0,
       viewEnd: 10_000_000,

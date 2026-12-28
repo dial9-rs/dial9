@@ -1,6 +1,6 @@
 // This module is gated behind `#[cfg(feature = "analysis")]` and used by tests.
 
-use crate::telemetry::analysis_events::{CpuSampleSource, Dial9Event, WorkerId};
+use crate::telemetry::analysis_events::{CpuSampleSource, Dial9Event, PollStartEvent, WorkerId};
 use dial9_trace_format::decoder::Decoder;
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -355,36 +355,68 @@ pub fn analyze_trace(events: &[Dial9Event]) -> TraceAnalysis {
     }
 }
 
-/// Compute wake→poll scheduling delays from wake events and poll starts.
-/// Returns a sorted vec of delay durations in nanoseconds.
-pub fn compute_wake_to_poll_delays(events: &[Dial9Event]) -> Vec<u64> {
+/// Pair each poll start with the wake that made its task runnable, in event
+/// order, yielding `(poll, wake_ns)`.
+///
+/// A wake makes its task runnable once, so it explains only the first poll of
+/// the task that starts after it. A poll whose latest preceding wake was
+/// already followed by another poll of the task has no recorded wake of its
+/// own (it was lost, or is in another file) and is skipped rather than paired
+/// with the earlier poll's wake.
+fn wake_poll_pairs(events: &[Dial9Event]) -> Vec<(&PollStartEvent, u64)> {
     let mut wakes_by_task: HashMap<u64, Vec<u64>> = HashMap::new();
+    let mut polls_by_task: HashMap<u64, Vec<u64>> = HashMap::new();
     for e in events {
-        if let Dial9Event::WakeEvent(w) = e {
-            wakes_by_task
+        match e {
+            Dial9Event::WakeEvent(w) => wakes_by_task
                 .entry(w.woken_task_id)
                 .or_default()
-                .push(w.timestamp_ns);
+                .push(w.timestamp_ns),
+            Dial9Event::PollStartEvent(p) => polls_by_task
+                .entry(p.task_id)
+                .or_default()
+                .push(p.timestamp_ns),
+            _ => {}
         }
     }
-    for v in wakes_by_task.values_mut() {
+    for v in wakes_by_task.values_mut().chain(polls_by_task.values_mut()) {
         v.sort_unstable();
     }
 
-    let mut delays = Vec::new();
+    let mut pairs = Vec::new();
     for e in events {
-        if let Dial9Event::PollStartEvent(p) = e
-            && let Some(wakes) = wakes_by_task.get(&p.task_id)
-        {
-            let idx = wakes.partition_point(|&t| t <= p.timestamp_ns);
-            if idx > 0 {
-                let delay = p.timestamp_ns - wakes[idx - 1];
-                if delay > 0 && delay < 1_000_000_000 {
-                    delays.push(delay);
-                }
-            }
+        let Dial9Event::PollStartEvent(p) = e else {
+            continue;
+        };
+        let Some(wakes) = wakes_by_task.get(&p.task_id) else {
+            continue;
+        };
+        // Latest wake strictly before the poll: one at the poll's own start
+        // lands within it and explains the next poll.
+        let idx = wakes.partition_point(|&t| t < p.timestamp_ns);
+        let Some(&wake_ns) = idx.checked_sub(1).and_then(|i| wakes.get(i)) else {
+            continue;
+        };
+        let polls = &polls_by_task[&p.task_id];
+        let earlier = polls.partition_point(|&t| t < p.timestamp_ns);
+        let consumed = earlier.checked_sub(1).is_some_and(|i| polls[i] > wake_ns);
+        if !consumed {
+            pairs.push((p, wake_ns));
         }
     }
+    pairs
+}
+
+/// Compute wake→poll scheduling delays from wake events and poll starts.
+/// Returns a sorted vec of delay durations in nanoseconds.
+///
+/// A wake is paired only with the first poll of its task that starts after it.
+pub fn compute_wake_to_poll_delays(events: &[Dial9Event]) -> Vec<u64> {
+    let mut delays: Vec<u64> = wake_poll_pairs(events)
+        .into_iter()
+        .map(|(p, wake_ns)| p.timestamp_ns - wake_ns)
+        .filter(|&delay| delay > 0 && delay < 1_000_000_000)
+        .collect();
     delays.sort_unstable();
     delays
 }
@@ -634,43 +666,24 @@ pub struct WakeDelay {
 }
 
 /// Detect wake-to-poll delays exceeding `threshold_ns`.
+///
+/// A wake is paired only with the first poll of its task that starts after it.
 pub fn detect_wake_delays(events: &[Dial9Event], threshold_ns: u64) -> Vec<WakeDelay> {
     const MAX_REASONABLE_DELAY_NS: u64 = 1_000_000_000;
 
-    let mut wakes_by_task: HashMap<u64, Vec<u64>> = HashMap::new();
-    for event in events {
-        if let Dial9Event::WakeEvent(w) = event {
-            wakes_by_task
-                .entry(w.woken_task_id)
-                .or_default()
-                .push(w.timestamp_ns);
-        }
-    }
-    for v in wakes_by_task.values_mut() {
-        v.sort_unstable();
-    }
-
-    let mut delays = Vec::new();
-    for event in events {
-        if let Dial9Event::PollStartEvent(p) = event
-            && let Some(wakes) = wakes_by_task.get(&p.task_id)
-        {
-            let idx = wakes.partition_point(|&t| t <= p.timestamp_ns);
-            if idx > 0 {
-                let delay = p.timestamp_ns.saturating_sub(wakes[idx - 1]);
-                if delay >= threshold_ns && delay < MAX_REASONABLE_DELAY_NS {
-                    delays.push(WakeDelay {
-                        worker_id: p.worker_id,
-                        wake_ns: wakes[idx - 1],
-                        poll_ns: p.timestamp_ns,
-                        delay_ns: delay,
-                        task_id: p.task_id,
-                    });
-                }
-            }
-        }
-    }
-    delays
+    wake_poll_pairs(events)
+        .into_iter()
+        .filter_map(|(p, wake_ns)| {
+            let delay = p.timestamp_ns.saturating_sub(wake_ns);
+            (delay >= threshold_ns && delay < MAX_REASONABLE_DELAY_NS).then_some(WakeDelay {
+                worker_id: p.worker_id,
+                wake_ns,
+                poll_ns: p.timestamp_ns,
+                delay_ns: delay,
+                task_id: p.task_id,
+            })
+        })
+        .collect()
 }
 
 /// A poll that had CPU or scheduler samples collected during its execution.
@@ -1281,6 +1294,73 @@ mod tests {
         ];
         let delays = detect_wake_delays(&events, 100_000);
         assert!(delays.is_empty());
+    }
+
+    /// A task woken once and polled twice: the second poll's own wake was not
+    /// recorded (lost, or in another file), so it must not reuse the wake the
+    /// first poll already consumed.
+    fn consumed_wake_events() -> Vec<Dial9Event> {
+        let poll = |timestamp_ns, worker| {
+            Dial9Event::PollStartEvent(PollStartEvent {
+                timestamp_ns,
+                worker_id: WorkerId(worker),
+                local_queue: 0,
+                task_id: 1,
+                spawn_loc: String::new(),
+                scheduling_delay_ns: None,
+            })
+        };
+        let end = |timestamp_ns, worker| {
+            Dial9Event::PollEndEvent(PollEndEvent {
+                timestamp_ns,
+                worker_id: WorkerId(worker),
+            })
+        };
+        vec![
+            Dial9Event::WakeEvent(WakeEvent {
+                timestamp_ns: 1_000_000,
+                waker_task_id: 0,
+                woken_task_id: 1,
+                target_worker: 0,
+            }),
+            poll(1_005_000, 0),
+            end(1_010_000, 0),
+            poll(301_005_000, 1),
+            end(301_010_000, 1),
+        ]
+    }
+
+    #[test]
+    fn detect_wake_delays_does_not_reuse_a_consumed_wake() {
+        let delays = detect_wake_delays(&consumed_wake_events(), 100_000);
+        assert!(delays.is_empty(), "{delays:?}");
+    }
+
+    /// `consumed`: the second poll's own wake is missing, so the first poll's
+    /// wake is not reused for it (300ms before the fix). `at_first_poll_start`:
+    /// an extra wake at the first poll's start lands within that poll, so the
+    /// first poll keeps its own earlier wake and the extra one explains the
+    /// second poll.
+    #[rstest::rstest]
+    #[case::consumed(None, vec![5_000])]
+    #[case::at_first_poll_start(Some(1_005_000), vec![5_000, 300_000_000])]
+    fn wake_to_poll_delays_pair_a_wake_with_its_first_poll_only(
+        #[case] extra_wake_ns: Option<u64>,
+        #[case] expected: Vec<u64>,
+    ) {
+        let mut events = consumed_wake_events();
+        if let Some(timestamp_ns) = extra_wake_ns {
+            events.insert(
+                1,
+                Dial9Event::WakeEvent(WakeEvent {
+                    timestamp_ns,
+                    waker_task_id: 0,
+                    woken_task_id: 1,
+                    target_worker: 0,
+                }),
+            );
+        }
+        assert_eq!(compute_wake_to_poll_delays(&events), expected);
     }
 
     #[test]
