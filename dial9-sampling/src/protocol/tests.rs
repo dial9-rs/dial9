@@ -628,6 +628,298 @@ async fn an_unsuccessful_roster_creation_uses_the_configured_fallback(#[case] st
         .await;
 }
 
+/// One scripted outcome for a PUT.
+#[derive(Clone, Copy, Debug)]
+enum PutStep {
+    /// Stores at once but acknowledges only after the delay, like a write that
+    /// commits after its caller has given up.
+    LateAck(Duration),
+    /// Reports an unknown outcome at once and commits after the delay.
+    DelayedCommit(Duration),
+    /// Reports an unknown outcome without storing.
+    Uncertain,
+    /// Stores, reports an unknown outcome and fails the readback that follows.
+    CommittedUnreadable,
+    /// Never completes and never stores.
+    Stall,
+}
+/// Runs each PUT through the next scripted step, and through `inner` once the
+/// script is used up.
+struct ScriptedPuts {
+    inner: Arc<MemoryStore>,
+    script: Mutex<VecDeque<PutStep>>,
+    failing_gets: AtomicUsize,
+    // Reports an unknown outcome, without storing, for every roster that releases its lease.
+    refuse_releases: bool,
+    refused: AtomicUsize,
+}
+impl ScriptedPuts {
+    fn new(inner: &Arc<MemoryStore>, script: &[PutStep]) -> Arc<Self> {
+        Arc::new(Self {
+            inner: inner.clone(),
+            script: Mutex::new(script.iter().copied().collect()),
+            failing_gets: AtomicUsize::new(0),
+            refuse_releases: false,
+            refused: AtomicUsize::new(0),
+        })
+    }
+    fn refusing_releases(inner: &Arc<MemoryStore>, script: &[PutStep]) -> Arc<Self> {
+        let mut store = Arc::into_inner(Self::new(inner, script)).unwrap();
+        store.refuse_releases = true;
+        Arc::new(store)
+    }
+}
+impl SamplingStore for ScriptedPuts {
+    fn get(&self, key: String) -> StoreFuture<'_, Option<StoredObject>> {
+        if self
+            .failing_gets
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok()
+        {
+            return Box::pin(async {
+                Err(StoreError::new(
+                    StoreErrorKind::unavailable(),
+                    "scripted readback failure",
+                ))
+            });
+        }
+        self.inner.get(key)
+    }
+    fn put(&self, request: PutRequest) -> StoreFuture<'_, PutOutcome> {
+        let step = self.script.lock().unwrap().pop_front();
+        let unknown = || {
+            StoreError::new(
+                StoreErrorKind::write_outcome_unknown(),
+                "scripted unknown outcome",
+            )
+        };
+        let release = serde_json::from_slice::<Roster>(request.body()).is_ok_and(|r| r.released);
+        Box::pin(async move {
+            if self.refuse_releases && release {
+                self.refused.fetch_add(1, Ordering::SeqCst);
+                return Err(unknown());
+            }
+            match step {
+                None => self.inner.put(request).await,
+                Some(PutStep::LateAck(delay)) => {
+                    let outcome = self.inner.put(request).await;
+                    tokio::time::sleep(delay).await;
+                    outcome
+                }
+                Some(PutStep::DelayedCommit(delay)) => {
+                    let inner = self.inner.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(delay).await;
+                        inner.put(request).await.expect("delayed commit");
+                    });
+                    Err(unknown())
+                }
+                Some(PutStep::Uncertain) => Err(unknown()),
+                Some(PutStep::CommittedUnreadable) => {
+                    self.inner.put(request).await?;
+                    self.failing_gets.store(1, Ordering::SeqCst);
+                    Err(unknown())
+                }
+                Some(PutStep::Stall) => std::future::pending().await,
+            }
+        })
+    }
+    fn list_sorted_page(&self, request: ListRequest) -> StoreFuture<'_, ListPage> {
+        self.inner.list_sorted_page(request)
+    }
+}
+
+/// A claim's write commits after the startup budget, then the lease goes back.
+#[rstest::rstest]
+#[case::created_after_the_deadline(false, Duration::from_secs(1), &[PutStep::LateAck(Duration::from_secs(5))])]
+#[case::claimed_after_the_deadline(true, Duration::from_secs(1), &[PutStep::LateAck(Duration::from_secs(5))])]
+#[case::created_after_an_unknown_outcome(
+    false,
+    Duration::from_secs(10),
+    &[PutStep::DelayedCommit(Duration::from_millis(1))]
+)]
+#[case::claimed_after_an_unknown_outcome(
+    true,
+    Duration::from_secs(10),
+    &[PutStep::DelayedCommit(Duration::from_millis(1))]
+)]
+#[case::released_after_an_unknown_release(
+    false,
+    Duration::from_secs(1),
+    &[PutStep::LateAck(Duration::from_secs(5)), PutStep::Uncertain]
+)]
+#[case::released_after_an_unreadable_release(
+    false,
+    Duration::from_secs(1),
+    &[PutStep::LateAck(Duration::from_secs(5)), PutStep::CommittedUnreadable]
+)]
+#[tokio::test(start_paused = true)]
+async fn a_claim_that_commits_after_the_startup_decision_is_released_for_the_next_process(
+    #[case] stopped: bool,
+    #[case] budget: Duration,
+    #[case] script: &[PutStep],
+) {
+    let inner = store_at(600_000);
+    if stopped {
+        stopped_pool(&inner, &config_for(15, "previous"), true).await;
+    }
+    let mut late = config_for(15, "late");
+    late.if_failed = super::super::StartupFailure::disabled();
+    let store = ScriptedPuts::new(&inner, script);
+    let prepared = prepare_using(late.clone(), store, budget, inner.clone()).await;
+    assert!(!prepared.enabled);
+    let fallback = if stopped {
+        DecisionReason::UnsettledRoster
+    } else {
+        DecisionReason::MissingRoster
+    };
+    assert_eq!(prepared.reason, fallback);
+    let late_session = prepared.into_session().unwrap();
+
+    // Past the immediate retry of a failed release.
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let stored = stored_roster(&inner, &late).await;
+    assert_eq!(
+        stored.holder, late.invocation_id,
+        "the abandoned write committed"
+    );
+    assert!(
+        stored.released,
+        "a process that is not profiling gives the lease back"
+    );
+
+    let mut next = config_for(15, "next");
+    next.if_failed = super::super::StartupFailure::disabled();
+    let prepared = prepare_using(
+        next.clone(),
+        inner.clone(),
+        Duration::from_secs(1),
+        inner.clone(),
+    )
+    .await;
+    assert!(
+        prepared.enabled,
+        "a disabled fallback cannot leave the pool unprofiled"
+    );
+    assert_eq!(prepared.reason, DecisionReason::ClaimedRoster);
+    let next_session = prepared.into_session().unwrap();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert_eq!(
+        stored_roster(&inner, &next).await.holder,
+        next.invocation_id,
+        "the process that profiles keeps the lease"
+    );
+    next_session.shutdown(Duration::from_secs(1)).await;
+    late_session.shutdown(Duration::from_secs(1)).await;
+}
+
+/// Only the claim's own write goes back: a lease the process later wins by
+/// election is kept, as it would be without the failed claim.
+#[rstest::rstest]
+#[case::created(false)]
+#[case::claimed(true)]
+#[tokio::test(start_paused = true)]
+async fn a_claim_that_never_commits_leaves_a_later_election_alone(#[case] stopped: bool) {
+    let inner = store_at(600_000);
+    if stopped {
+        stopped_pool(&inner, &config_for(15, "previous"), true).await;
+    }
+    let mut late = config_for(15, "late");
+    late.if_failed = super::super::StartupFailure::disabled();
+    let store = ScriptedPuts::new(&inner, &[PutStep::Stall]);
+    let prepared = prepare_using(late.clone(), store, Duration::from_secs(1), inner.clone()).await;
+    assert!(!prepared.enabled);
+    let session = prepared.into_session().unwrap();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let stored = stored_roster(&inner, &late).await;
+    assert_eq!(stored.holder, late.invocation_id, "the election won");
+    assert!(!stored.released);
+    session.shutdown(Duration::from_secs(1)).await;
+}
+
+/// The process neither renews nor takes back a claim it cannot release, so the
+/// claim lapses and the next process to start takes it over.
+#[tokio::test(start_paused = true)]
+async fn an_abandoned_claim_that_cannot_be_released_lapses_for_the_next_process() {
+    let inner = store_at(600_000);
+    let mut late = config_for(15, "late");
+    late.if_failed = super::super::StartupFailure::disabled();
+    let store =
+        ScriptedPuts::refusing_releases(&inner, &[PutStep::LateAck(Duration::from_secs(5))]);
+    let prepared = prepare_using(
+        late.clone(),
+        store.clone(),
+        Duration::from_secs(1),
+        inner.clone(),
+    )
+    .await;
+    assert!(!prepared.enabled);
+    let late_session = prepared.into_session().unwrap();
+    let claim = stored_roster(&inner, &late).await;
+    assert_eq!(claim.holder, late.invocation_id);
+
+    // Past the claim's lease, then through later wakes of the process.
+    sleep_until(&inner, 600_000 + 250_000).await;
+    let refused = store.refused.load(Ordering::SeqCst);
+    assert!(refused > 0, "the process tried to hand the lease back");
+    sleep_until(&inner, 600_000 + 400_000).await;
+    assert_eq!(
+        store.refused.load(Ordering::SeqCst),
+        refused,
+        "a lapsed claim is not released again"
+    );
+    assert_eq!(
+        stored_roster(&inner, &late).await.revision,
+        claim.revision,
+        "nobody renewed or took over the claim"
+    );
+    let mut next = config_for(15, "next");
+    next.if_failed = super::super::StartupFailure::disabled();
+    let prepared = prepare_using(
+        next.clone(),
+        inner.clone(),
+        Duration::from_secs(1),
+        inner.clone(),
+    )
+    .await;
+    assert!(prepared.enabled);
+    assert_eq!(prepared.reason, DecisionReason::ClaimedRoster);
+    prepared
+        .into_session()
+        .unwrap()
+        .shutdown(Duration::from_secs(1))
+        .await;
+    late_session.shutdown(Duration::from_secs(1)).await;
+}
+
+#[rstest::rstest]
+#[case::created(false)]
+#[case::claimed(true)]
+#[tokio::test(start_paused = true)]
+async fn a_claim_that_commits_after_the_startup_deadline_stays_with_a_recording_process(
+    #[case] stopped: bool,
+) {
+    let inner = store_at(600_000);
+    if stopped {
+        stopped_pool(&inner, &config_for(15, "previous"), true).await;
+    }
+    // The fallback assumes a population no larger than the target, so it records.
+    let late = config_for(15, "late");
+    let store = ScriptedPuts::new(&inner, &[PutStep::LateAck(Duration::from_secs(5))]);
+    let prepared = prepare_using(late.clone(), store, Duration::from_secs(1), inner.clone()).await;
+    assert!(prepared.enabled);
+    assert!(matches!(
+        prepared.reason,
+        DecisionReason::MissingRoster | DecisionReason::UnsettledRoster
+    ));
+    let session = prepared.into_session().unwrap();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let stored = stored_roster(&inner, &late).await;
+    assert_eq!(stored.holder, late.invocation_id);
+    assert!(!stored.released, "a recording process keeps leading");
+    session.shutdown(Duration::from_secs(1)).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn bottom_sample_uses_each_actual_cutoff_without_a_second_division() {
     let store = store_at(600_000);
