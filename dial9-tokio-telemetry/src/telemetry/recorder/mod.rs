@@ -1623,6 +1623,69 @@ mod tests {
         );
     }
 
+    /// A handle bound to a specific runtime spawns futures on both sides of the
+    /// box threshold onto that runtime, from a thread outside it, and the
+    /// tasks are still instrumented. Covers the `rt.spawn` branch of `Dial9TokioHandle::spawn`.
+    #[rstest::rstest]
+    fn runtime_bound_handle_spawns_boxed_future_instrumented(#[values(false, true)] large: bool) {
+        use crate::telemetry::analysis_events::Dial9Event;
+        use crate::telemetry::recorder::Dial9TokioHandle;
+        use crate::telemetry::task_metadata::TaskId;
+        use std::sync::Mutex;
+
+        async fn sized<const N: usize>(id: Arc<Mutex<Option<TaskId>>>) -> usize {
+            let buf = std::hint::black_box([1u8; N]);
+            *id.lock().unwrap() = tokio::task::try_id().map(TaskId::from);
+            tokio::task::yield_now().await;
+            std::hint::black_box(&buf).len()
+        }
+
+        let (capture, data) = CapturingProcessor::new();
+        let rec = recorder(MemoryBuffer::new(CAPTURE_SIZE).unwrap())
+            .pipe(capture)
+            .build();
+        let mut builder = tokio::runtime::Builder::new_multi_thread();
+        builder.enable_all().worker_threads(1);
+        let rt = rec
+            .handle()
+            .attach_tokio_runtime(
+                builder,
+                TokioAttachOptions::builder()
+                    .task_tracking_enabled(true)
+                    .build(),
+            )
+            .unwrap();
+        let handle = Dial9TokioHandle::for_runtime(rt.handle().clone(), Some(rec.handle().clone()));
+
+        // Spawned from the test thread, which is outside the runtime.
+        let id = Arc::new(Mutex::new(None));
+        let (output, expected) = if large {
+            (
+                rt.block_on(handle.spawn(sized::<8192>(id.clone())))
+                    .unwrap(),
+                8192,
+            )
+        } else {
+            (
+                rt.block_on(handle.spawn(sized::<64>(id.clone()))).unwrap(),
+                64,
+            )
+        };
+        assert_eq!(output, expected);
+        let id = id.lock().unwrap().expect("the task ran, so it has an id");
+
+        drop(rt);
+        rec.graceful_shutdown(Duration::from_secs(1));
+        let raw = data.lock().unwrap();
+        let woken = decode_captured(&raw)
+            .iter()
+            .any(|e| matches!(e, Dial9Event::WakeEvent(w) if TaskId(w.woken_task_id) == id));
+        assert!(
+            woken,
+            "no wake event for {id:?}, so the task was not instrumented"
+        );
+    }
+
     #[test]
     fn block_in_place_keeps_worker_ids_bounded() {
         use crate::telemetry::analysis_events::Dial9Event;
