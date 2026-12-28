@@ -173,7 +173,7 @@ fn register_hooks(
         set_tl_handle(handle_for_tl.clone());
         runtime_context::mark_thread_traced();
 
-        // Install this thread's task-dump config for `TaskDumped` to read.
+        // Install this thread's task-dump config for `TaskDumpState` to read.
         #[cfg(feature = "taskdump")]
         if let Some(config) = taskdump_config {
             crate::task_dumped::set_taskdump_config(config);

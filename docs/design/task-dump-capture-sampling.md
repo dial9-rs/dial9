@@ -183,7 +183,7 @@ capture.
 ### Coverage across tasks and workers
 
 The capture budget is shared by all eligible transitions observed by one
-worker; it is not assigned to a fixed subset of tasks. `TaskDumped<F>` wraps
+worker; it is not assigned to a fixed subset of tasks. `TaskDumpState` instruments
 every future created through dial9's instrumented spawn path, and each pending
 transition consults the sampler on the worker currently polling it. Therefore:
 
@@ -270,27 +270,35 @@ this is an overload signal, not routine flow control.
 
 ## Capture and Emission
 
-`TracedFuture` constructs the existing wrapper stack for every instrumented
-task:
+On first poll, `TracedFuture` sets up two pieces of per-task state next to
+the future it holds, which stays pinned in place:
 
 ```rust
-WakeTraced<TaskDumped<F>>
+struct Instrumentation {
+    wake: WakeTracer,
+    task_dump: TaskDumpState,
+}
 ```
 
-`WakeTraced` continues to record normal wake tracing for every instrumented
-task. `TaskDumped` owns only the task-dump capture decision and reusable frame
-buffer. The sampler itself is worker-local, so all `TaskDumped` futures polled
+`WakeTracer` continues to record normal wake tracing for every instrumented
+task. `TaskDumpState` owns only the task-dump capture decision and reusable
+frame buffer. The sampler itself is worker-local, so all tasks polled
 on one worker contribute to and draw from the same budget.
 
-The intended poll flow is:
+The intended poll flow, for `TaskDumpState::poll`, which borrows the task's
+pinned future rather than owning it:
 
 ```rust
-fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+fn poll<F: Future>(
+    &mut self,
+    mut inner: Pin<&mut F>,
+    cx: &mut Context<'_>,
+) -> Poll<F::Output> {
     if task_dumps_disabled_or_recorder_paused() {
-        return self.inner.poll(cx);
+        return inner.poll(cx);
     }
 
-    let result = self.inner.poll(cx);
+    let result = inner.as_mut().poll(cx);
     let Poll::Pending = result else {
         self.frames.clear();
         return result;
@@ -311,7 +319,7 @@ fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
         return Poll::Pending;
     };
 
-    match self.frames.capture(self.inner.as_mut(), cx) {
+    match self.frames.capture(inner.as_mut(), cx) {
         Poll::Ready(output) => {
             // The trace_with re-poll completed the future, so there is no
             // following idle interval to represent.
@@ -331,8 +339,8 @@ fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
 }
 ```
 
-The snippet is structural pseudocode; projection and recorder plumbing are
-omitted. The ordering is normative:
+The snippet is structural pseudocode; recorder plumbing is omitted. The
+ordering is normative:
 
 1. poll the inner future normally;
 2. when it returns `Pending`, suppress a capture-induced re-poll if needed;

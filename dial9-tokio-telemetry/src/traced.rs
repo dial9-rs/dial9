@@ -14,14 +14,6 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-#[cfg(feature = "taskdump")]
-type MaybeTaskDumped<F> = crate::task_dumped::TaskDumped<F>;
-
-#[cfg(not(feature = "taskdump"))]
-type MaybeTaskDumped<F> = F;
-
-type InstrumentedFuture<F> = WakeTraced<MaybeTaskDumped<F>>;
-
 pin_project! {
     /// Future wrapper produced by `spawn_with` for custom spawn APIs.
     ///
@@ -30,8 +22,12 @@ pin_project! {
     /// Tokio task context, it runs as a transparent passthrough without wake
     /// tracking or task dumps.
     pub struct TracedFuture<F> {
+        // Never moves once the task is pinned: instrumentation is set up next
+        // to it on first poll instead of by wrapping it, which would copy the
+        // whole future out of the task and back.
         #[pin]
-        state: TracedFutureState<F>,
+        inner: F,
+        state: TracedState,
         // Carried to the first poll, where the task id becomes resolvable.
         spawn_loc: &'static Location<'static>,
     }
@@ -66,10 +62,11 @@ impl<F> TracedFuture<F> {
             None => HandleSource::Passthrough,
         };
         Self {
+            inner,
+            state: TracedState::Init(source),
             // The spawn site, resolved through the `#[track_caller]` chain from
             // the public spawn helpers. Stands in for `TaskMeta::spawned_at()`.
             spawn_loc: Location::caller(),
-            state: TracedFutureState::Init { inner, source },
         }
     }
 
@@ -77,59 +74,93 @@ impl<F> TracedFuture<F> {
     #[track_caller]
     pub(crate) fn new_lazy(inner: F) -> Self {
         Self {
+            inner,
+            state: TracedState::Init(HandleSource::Lazy),
             spawn_loc: Location::caller(),
-            state: TracedFutureState::Init {
-                inner,
-                source: HandleSource::Lazy,
-            },
         }
     }
 }
 
-pin_project! {
-    #[project = TracedFutureStateProj]
-    #[project_replace = TracedFutureStateProjReplace]
-    enum TracedFutureState<F> {
-        Init {
-            inner: F,
-            source: HandleSource,
-        },
-        Passthrough {
-            #[pin]
-            inner: F,
-        },
-        Instrumented {
-            #[pin]
-            inner: InstrumentedFuture<F>,
-        },
-        Empty,
+/// Instrumentation of a [`TracedFuture`], kept beside its future.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "lives inside the task allocation; boxing the variant would add an allocation per task"
+)]
+enum TracedState {
+    /// Not polled yet.
+    Init(HandleSource),
+    /// Polls the future directly, without instrumentation.
+    Passthrough,
+    Instrumented(Instrumentation),
+}
+
+impl TracedState {
+    /// Decides on first poll whether and how to instrument. Independent of the
+    /// future's type, so it is compiled once rather than per spawned future.
+    fn resolve(source: HandleSource) -> Self {
+        // Resolve the recording handle. `Lazy` reads the polling thread's
+        // current dial9 runtime (set on the worker's thread-local), so a task
+        // spawned from off-runtime via `spawn_in` still instruments here.
+        let handle = match source {
+            HandleSource::Eager(handle) => Some(handle),
+            HandleSource::Passthrough => None,
+            HandleSource::Lazy => crate::telemetry::recorder::traced_runtime_handle(),
+        };
+        let Some(handle) = handle else {
+            return Self::Passthrough;
+        };
+        let Some(task_id) = tokio::task::try_id().map(TaskId::from) else {
+            rate_limited!(Duration::from_secs(60), {
+                tracing::warn!(
+                    "Traced future polled outside a Tokio task context; running future without instrumentation"
+                );
+            });
+            return Self::Passthrough;
+        };
+        Self::Instrumented(Instrumentation {
+            #[cfg(feature = "taskdump")]
+            task_dump: crate::task_dumped::TaskDumpState::new(handle.clone(), task_id),
+            wake: WakeTracer::new(handle, task_id),
+        })
     }
 }
 
-pin_project! {
-    /// Future wrapper that captures wake events for a known Tokio task.
-    pub(crate) struct WakeTraced<F> {
-        #[pin]
-        inner: F,
-        waker_data: Arc<TracedWakerData>, // reused across polls to avoid a per-poll Arc allocation
-        // The runtime this task runs on, when dial9 is attached to it. `None`
-        // means nothing to attribute polls to, so this wrapper records none.
-        runtime_ctx: Option<Arc<RuntimeContext>>,
-        // Spawn site for the poll events this wrapper emits in place of
-        // tokio's poll hooks (`pin_project!` takes no `#[cfg]` on fields, so
-        // it is carried unconditionally).
+/// Wake tracking and, with the `taskdump` feature, task dumps for one task.
+struct Instrumentation {
+    wake: WakeTracer,
+    #[cfg(feature = "taskdump")]
+    task_dump: crate::task_dumped::TaskDumpState,
+}
+
+impl Instrumentation {
+    fn poll<F: Future>(
+        &mut self,
+        inner: Pin<&mut F>,
+        cx: &mut Context<'_>,
         spawn_loc: &'static Location<'static>,
+    ) -> Poll<F::Output> {
+        #[cfg(feature = "taskdump")]
+        let task_dump = &mut self.task_dump;
+        self.wake.poll(cx, spawn_loc, |cx| {
+            #[cfg(feature = "taskdump")]
+            return task_dump.poll(inner, cx);
+            #[cfg(not(feature = "taskdump"))]
+            return inner.poll(cx);
+        })
     }
 }
 
-impl<F> WakeTraced<F> {
-    pub(crate) fn new(
-        inner: F,
-        handle: Dial9Handle,
-        task_id: TaskId,
-        spawn_loc: &'static Location<'static>,
-    ) -> Self {
-        // Tokio's poll hooks cover every poll under the flag, so the wrapper
+/// Captures wake events for a known Tokio task.
+struct WakeTracer {
+    waker_data: Arc<TracedWakerData>, // reused across polls to avoid a per-poll Arc allocation
+    // The runtime this task runs on, when dial9 is attached to it. `None`
+    // means nothing to attribute polls to, so this tracer records none.
+    runtime_ctx: Option<Arc<RuntimeContext>>,
+}
+
+impl WakeTracer {
+    fn new(handle: Dial9Handle, task_id: TaskId) -> Self {
+        // Tokio's poll hooks cover every poll under the flag, so the tracer
         // never records and has nothing to resolve.
         #[cfg(tokio_unstable)]
         let runtime_ctx = None;
@@ -138,13 +169,11 @@ impl<F> WakeTraced<F> {
         let waker_data = Arc::new(TracedWakerData {
             inner: AtomicWaker::new(),
             woken_task_id: task_id,
-            handle: handle.clone(),
+            handle,
         });
         Self {
-            inner,
             waker_data,
             runtime_ctx,
-            spawn_loc,
         }
     }
 }
@@ -195,114 +224,67 @@ fn make_traced_waker(data: Arc<TracedWakerData>) -> Waker {
     arc_waker(data)
 }
 
-fn make_instrumented<F>(
-    inner: F,
-    handle: Dial9Handle,
-    task_id: TaskId,
-    spawn_loc: &'static std::panic::Location<'static>,
-) -> InstrumentedFuture<F>
-where
-    F: Future,
-{
-    #[cfg(feature = "taskdump")]
-    let inner = crate::task_dumped::TaskDumped::new(inner, handle.clone(), task_id);
-
-    WakeTraced::new(inner, handle, task_id, spawn_loc)
-}
-
 impl<F: Future> Future for TracedFuture<F> {
     type Output = F::Output;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        let spawn_loc = *this.spawn_loc;
-        let mut state = this.state;
-
-        loop {
-            match state.as_mut().project() {
-                TracedFutureStateProj::Init { .. } => {}
-                TracedFutureStateProj::Passthrough { inner } => return inner.poll(cx),
-                TracedFutureStateProj::Instrumented { inner } => return inner.poll(cx),
-                TracedFutureStateProj::Empty => {
-                    unreachable!("TracedFutureState::Empty is only used during state transitions")
-                }
+        if let TracedState::Init(source) = this.state {
+            let source = std::mem::replace(source, HandleSource::Passthrough);
+            *this.state = TracedState::resolve(source);
+        }
+        match this.state {
+            TracedState::Passthrough => this.inner.poll(cx),
+            TracedState::Instrumented(instrumentation) => {
+                instrumentation.poll(this.inner, cx, this.spawn_loc)
             }
-
-            let TracedFutureStateProjReplace::Init { inner, source } =
-                state.as_mut().project_replace(TracedFutureState::Empty)
-            else {
-                unreachable!("Init was matched immediately before project_replace")
-            };
-
-            // Resolve the recording handle. `Lazy` reads the polling thread's
-            // current dial9 runtime (set on the worker's thread-local), so a task
-            // spawned from off-runtime via `spawn_in` still instruments here.
-            let handle = match source {
-                HandleSource::Eager(handle) => Some(handle),
-                HandleSource::Passthrough => None,
-                HandleSource::Lazy => crate::telemetry::recorder::traced_runtime_handle(),
-            };
-
-            let Some(handle) = handle else {
-                state.set(TracedFutureState::Passthrough { inner });
-                continue;
-            };
-
-            let Some(task_id) = tokio::task::try_id().map(TaskId::from) else {
-                rate_limited!(Duration::from_secs(60), {
-                    tracing::warn!(
-                        "Traced future polled outside a Tokio task context; running future without instrumentation"
-                    );
-                });
-                state.set(TracedFutureState::Passthrough { inner });
-                continue;
-            };
-
-            let inner = make_instrumented(inner, handle, task_id, spawn_loc);
-            state.set(TracedFutureState::Instrumented { inner });
+            TracedState::Init(_) => unreachable!("resolved above"),
         }
     }
 }
 
-impl<F: Future> Future for WakeTraced<F> {
-    type Output = F::Output;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.project();
-
-        if !this.waker_data.handle.is_enabled() {
-            return this.inner.poll(cx);
+impl WakeTracer {
+    /// Runs `poll_inner` with a context whose waker records wake events, and
+    /// records the poll itself when dial9 owns poll events for this runtime.
+    fn poll<T>(
+        &self,
+        cx: &mut Context<'_>,
+        spawn_loc: &'static Location<'static>,
+        poll_inner: impl FnOnce(&mut Context<'_>) -> Poll<T>,
+    ) -> Poll<T> {
+        if !self.waker_data.handle.is_enabled() {
+            return poll_inner(cx);
         }
 
         // Store (or replace) the executor's waker so that when our custom
         // waker fires it can forward the notification to the correct waker,
         // even if the task has been moved to a different executor thread
         // between polls.
-        this.waker_data.inner.register(cx.waker());
+        self.waker_data.inner.register(cx.waker());
 
-        let traced_waker = make_traced_waker(this.waker_data.clone());
+        let traced_waker = make_traced_waker(self.waker_data.clone());
         let mut traced_cx = Context::from_waker(&traced_waker);
 
-        // Only record polls this wrapper owns: a task on a runtime dial9 is not
+        // Only record polls this tracer owns: a task on a runtime dial9 is not
         // attached to has nothing to attribute them to, and poll events claim
         // worker occupancy, so emitting inside an open span (tokio's hooks, or
         // an outer wrapper) would claim the same time twice.
-        let Some(ctx) = this
+        let Some(ctx) = self
             .runtime_ctx
             .as_deref()
             .filter(|_| !crate::telemetry::recorder::poll_span_open())
         else {
-            return this.inner.poll(&mut traced_cx);
+            return poll_inner(&mut traced_cx);
         };
         // Closes the span on the way out, panic or not. A panicking future
         // unwinds past the rest of this function and tokio catches it above us.
         let _guard = PollSpanGuard { ctx };
-        ctx.record_poll_start(this.spawn_loc, this.waker_data.woken_task_id, None);
-        this.inner.poll(&mut traced_cx)
+        ctx.record_poll_start(spawn_loc, self.waker_data.woken_task_id, None);
+        poll_inner(&mut traced_cx)
     }
 }
 
-/// Closes the poll span its wrapper opened. `record_poll_end` clears the
+/// Closes the poll span its tracer opened. `record_poll_end` clears the
 /// thread's span marker unconditionally: a buffer disabled at drop time must
 /// not leave the marker set.
 struct PollSpanGuard<'a> {
@@ -330,6 +312,26 @@ mod tests {
     use std::task::Context;
     use tempfile::TempDir;
 
+    /// Bytes `TracedFuture` adds to the future it wraps. Every spawned task
+    /// carries them, and the future never moves past them, so growth here is
+    /// a per-task cost worth noticing.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn traced_future_overhead_does_not_grow() {
+        async fn holds<const N: usize>() {
+            let buf = std::hint::black_box([0u8; N]);
+            tokio::task::yield_now().await;
+            std::hint::black_box(&buf);
+        }
+        fn overhead<F>(_: F) -> usize {
+            std::mem::size_of::<TracedFuture<F>>() - std::mem::size_of::<F>()
+        }
+        let expected = if cfg!(feature = "taskdump") { 288 } else { 32 };
+        assert_eq!(overhead(holds::<64>()), expected);
+        assert_eq!(overhead(holds::<4096>()), expected);
+        assert_eq!(overhead(std::future::ready(0u64)), expected);
+    }
+
     #[test]
     fn traced_future_falls_back_after_missing_task_context() {
         let rec = recorder(MemoryBuffer::new(16 * 1024 * 1024).unwrap()).build();
@@ -340,19 +342,13 @@ mod tests {
         let mut cx = Context::from_waker(&waker);
 
         assert!(Pin::new(&mut future).poll(&mut cx).is_pending());
-        assert!(matches!(
-            future.state,
-            TracedFutureState::Passthrough { .. }
-        ));
+        assert!(matches!(future.state, TracedState::Passthrough));
 
         // This is important to ensure the missing-task fallback is one-way:
         // after the first failed task-id lookup, later polls go straight
         // through without retrying `try_id()` or warning again.
         assert!(Pin::new(&mut future).poll(&mut cx).is_pending());
-        assert!(matches!(
-            future.state,
-            TracedFutureState::Passthrough { .. }
-        ));
+        assert!(matches!(future.state, TracedState::Passthrough));
     }
 
     /// Verify that the wake-tracking wrapper records a `WakeEvent` whose `woken_task_id`
