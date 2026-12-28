@@ -55,7 +55,7 @@ pub struct MemoryProfilingConfig {
 
     /// Whether to track the liveset for leak detection. Default `false`.
     ///
-    /// When enabled, a producer-side `scc::HashIndex` tracks sampled
+    /// When enabled, a producer-side `scc::HashMap` tracks sampled
     /// allocations. On dealloc, only addresses present in the liveset
     /// (i.e. previously sampled) produce a `RawFree` — ~99.9% of deallocs
     /// are filtered on the producer side with no queue contention.

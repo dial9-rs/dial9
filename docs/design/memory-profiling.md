@@ -605,7 +605,7 @@ k²N/8000² second-order self-samples. The geometric series converges fast;
 steady-state self-pollution is ~0.01% of trace events.
 
 **Same-thread reentrancy from `scc`.** When the liveset is on, the
-allocator hook calls into `scc::HashIndex` (`insert`/`entry`) which can
+allocator hook calls into `scc::HashMap` (`upsert`/`remove`) which can
 in turn allocate (bucket resizes) or free (epoch-reclamation of retired
 buckets). Those re-enter the same hook on the same thread. Both
 `on_alloc` and `on_dealloc` defend against this with a per-thread
@@ -774,13 +774,14 @@ guard.graceful_shutdown(Duration::from_secs(5))?;
 ## 7. Liveset tracking
 
 When `track_liveset = true`, the **producer-side liveset** maintains a
-concurrent `scc::HashIndex<u64, (u64, u64)>` mapping each sampled
-allocation address to its `(size, timestamp_ns)`:
+concurrent `scc::HashMap<u64, (u64, u64)>` mapping each sampled
+allocation address to its `(size, timestamp_ns)`, wrapped in `Liveset`
+together with the free-path filter described below:
 
 ```rust
 // Shared across all producer threads via Arc. Only present when
 // track_liveset is true; None otherwise (zero overhead).
-liveset: Option<Arc<scc::HashIndex<u64, (u64, u64)>>>
+liveset: Option<Arc<Liveset>>
 ```
 
 ### Producer-side filtering
@@ -796,6 +797,36 @@ the liveset:
   push, no contention. This is the key performance win: the old design
   pushed every dealloc into the free queue and filtered on the consolidator,
   causing ~84% CPU in the profiler under contention.
+
+A map lookup still costs tens of nanoseconds on a miss: `scc` pins an epoch
+guard (a full memory barrier) before it hashes and scans a bucket. So a 64 KiB
+counting filter sits in front of the map (`liveset.rs`). Each one-byte slot
+is incremented before an insert and decremented after a removal, so it never
+counts fewer than the entries whose address hashes to it; a slot that reaches
+255 stays set. A zero slot proves the address has no entry, so the free returns
+after the shutdown check and one relaxed load, before any `scc` access. A
+nonzero slot falls through to the lookup above. `realloc` checks the old
+pointer the same way. The shutdown check stays first: it is what registers
+the teardown guard (see the init-order invariant below).
+
+**Why a locking map.** The map was an `scc::HashIndex` until the filter
+landed. `HashIndex` lookups are lock-free because a removed entry keeps its
+slot until the `sdd` epoch has advanced past the removal (`scc` 3.9.2-3.9.6,
+which a consumer can resolve within the `3.8.4` requirement, wait until the
+whole bucket has gone three epoch advances with no removal). The epoch only
+advances as threads drop guards, and once the filter let most frees skip the
+map, few threads dropped guards: in a workload shaped like a production
+service's, with eight busy workers, the epoch advanced about five times a
+second while each bucket saw a removal every few milliseconds. No slot was
+ever reclaimed, every sampled allocation added to its bucket's overflow
+chain, and every insert and filter false positive walked the whole chain.
+`scc::HashMap` frees a slot as soon as its entry is removed and unlinks an
+emptied overflow link at once, so a chain only ever holds live entries,
+whatever the epoch does; only the memory of an unlinked link or a
+resized-away array waits for the epoch. `take` and `insert` take the bucket's
+exclusive lock and `peek` a shared one; only sampled frees and filter false
+positives reach the map. The map also keeps a minimum capacity, so emptying
+it does not retire its bucket array to the epoch either.
 
 ### OPT_OUT TLS sentinel
 
@@ -835,9 +866,8 @@ Skipping the check during teardown could access a destroyed collector.
 
 ### Stale-entry handling on `on_alloc`
 
-`scc::HashIndex::insert_sync` returns `Err` and does **not** overwrite when the
-key already exists. Address space is recycled by the OS allocator, so a
-stale entry can land on `on_alloc`'s insert in two cases:
+Address space is recycled by the OS allocator, so a stale entry can be in
+the map when `on_alloc` inserts, in two cases:
 
 1. **Shutdown skip** (see "Shutdown drain" below): the matching dealloc
    pushed a flagged `RawFree` and the consolidator hasn't drained yet, OR
@@ -850,31 +880,11 @@ Without explicit handling, the new allocation's `(size, ts_ns)` would be
 silently dropped and a future `FreeEvent` would carry the *old*
 allocation's data — a hard-to-detect correctness bug.
 
-The hot path stays on the cheap lock-free `insert`. On the rare `Err`
-(stale entry), we fall through to `scc::HashIndex::entry_sync` and overwrite
-atomically inside the bucket lock:
-
-```rust
-let key = ptr as u64;
-let val = (size as u64, timestamp_ns);
-if let Err((k, v)) = liveset.insert_sync(key, val) {
-    use scc::hash_index::Entry;
-    match liveset.entry_sync(k) {
-        Entry::Occupied(mut o) => o.update(v),
-        Entry::Vacant(ve) => {
-            // A concurrent dealloc removed the stale entry between our
-            // `insert` and `entry` — fine, treat as a fresh insert.
-            let _ = ve.insert_entry(v);
-        }
-    }
-}
-```
-
-The `entry()` API was chosen over the simpler "remove + re-insert" pair
-because it eliminates the brief transient-absence window that the
-remove/insert pattern had between the two calls. Concurrent readers
-either see the old `(size, ts_ns)` or the new one — never `None` — so a
-concurrent `peek_with` from `on_dealloc` can't miss the entry mid-update.
+`Liveset::insert` uses `upsert_sync`, which overwrites a stale entry
+atomically inside the bucket lock and returns it, so the filter can give back
+the stale entry's count. Unlike a remove followed by an insert, this leaves no
+window in which the address is absent: a concurrent lookup sees the old
+`(size, ts_ns)` or the new one, never `None`.
 
 ### Shutdown drain (consolidator-side cleanup)
 
@@ -900,13 +910,21 @@ Protocol:
 2. **Consolidator (`MemoryProfileSource::handle_free`):** for shutdown-
    flagged frees, do the lookup here:
    ```rust
-   let Some((size, alloc_ts_ns)) = liveset.peek_with(&f.addr, |_, v| *v) else {
+   // Sampling is suppressed across the lookup, as in the hooks: a map read
+   // can help a rehash that allocates under a bucket lock.
+   let mut found = None;
+   with_sampling_disabled(|| {
+       found = liveset.peek(f.addr);
+       if let Some((_, alloc_ts_ns)) = found && alloc_ts_ns < f.ts_ns {
+           liveset.remove(f.addr);
+       }
+   });
+   let Some((size, alloc_ts_ns)) = found else {
        return; // already cleaned, or never sampled
    };
    if alloc_ts_ns >= f.ts_ns {
        return; // race or timestamp tie: leave entry for the new alloc
    }
-   liveset.remove_sync(&f.addr);
    enc.encode(&FreeEvent { ts_ns: f.ts_ns, addr: f.addr, size, alloc_ts_ns, .. });
    ```
 
@@ -962,9 +980,9 @@ Tracked as a follow-up.
 
 ### Memory cost
 
-~64 bytes per entry in `scc::HashIndex`. At default 512 KiB sample rate
+~64 bytes per entry in `scc::HashMap`. At default 512 KiB sample rate
 and 1 GiB live heap: ~2K entries → ~128 KiB. At 10 GiB live heap: ~20K
-entries → ~1.3 MiB.
+entries → ~1.3 MiB. The free-path filter adds a fixed 64 KiB.
 
 ### Performance
 
@@ -976,6 +994,8 @@ entries → ~1.3 MiB.
 | Sampled dealloc cost | ~9.3 ns + consolidator lookup | ~25 ns (peek + remove + push) |
 
 The throughput improvement comes from eliminating 99.9% of queue pushes.
+The free-path filter (see Producer-side filtering) later removed the map
+miss from most unsampled deallocs, and the map became an `scc::HashMap`.
 Single-threaded per-op cost is higher (due to epoch-based reclamation
 bookkeeping), but under contention the reduction in CAS retries at the
 queue tail dominates.

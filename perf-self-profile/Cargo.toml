@@ -77,6 +77,9 @@ dial9-core = { workspace = true, features = ["test-util"] }
 dial9-trace-format = { workspace = true, features = ["serde-deserialize"] }
 gungraun = { workspace = true }
 rstest = { version = "0.27", default-features = false }
+# Must resolve to the same `scc` (and so the same `sdd` epoch) as the normal
+# dependency: the liveset reclaim test holds an epoch guard through it.
+scc = "3.8.4"
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
