@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.14](https://github.com/dial9-rs/dial9/compare/dial9-v0.5.13...dial9-v0.5.14) - 2026-12-29
+
+### Fixed
+
+- *(core)* pace retries of failed disk segments ([#1243](https://github.com/dial9-rs/dial9/pull/1243))
+
 ## [0.5.13](https://github.com/dial9-rs/dial9/compare/dial9-v0.5.12...dial9-v0.5.13) - 2026-12-28
 
 ### Added
