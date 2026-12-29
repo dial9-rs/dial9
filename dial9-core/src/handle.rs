@@ -271,7 +271,7 @@ impl Dial9Handle {
             let mut done = 0;
             let mut failure = None;
             for source in sources.iter_mut() {
-                match source.on_thread_start() {
+                match crate::source::start_tracking_thread(source.as_mut()) {
                     Ok(()) => done += 1,
                     Err(e) => {
                         failure = Some(e);
@@ -282,9 +282,7 @@ impl Dial9Handle {
             match failure {
                 // Leave the thread untracked rather than half-tracked.
                 Some(e) => {
-                    for source in &mut sources[..done] {
-                        source.on_thread_stop();
-                    }
+                    crate::source::stop_tracking_thread(&mut sources[..done]);
                     Err(e)
                 }
                 None => Ok(()),
@@ -319,7 +317,8 @@ impl Dial9Handle {
     /// Run `f` against this recorder's source of type `T`.
     ///
     /// `None` when the handle is disabled, no `T` is registered, or the source
-    /// lock is poisoned.
+    /// lock is poisoned. A panic in `f` reaches the caller; the recorder keeps
+    /// recording, with the source as `f` left it.
     pub fn with_source<T: Source, R>(&self, f: impl FnOnce(&mut T) -> R) -> Option<R> {
         let inner = self.inner.as_ref()?;
         inner
@@ -332,7 +331,8 @@ impl Dial9Handle {
     /// `make` builds if there is not one yet.
     ///
     /// `None` when the handle is disabled, the recorder has shut down, or the
-    /// source lock is poisoned.
+    /// source lock is poisoned. Panics in `make` or `f` are handled as in
+    /// [`with_source`](Self::with_source).
     pub fn with_source_or_insert<T: Source, R>(
         &self,
         make: impl FnOnce() -> T,

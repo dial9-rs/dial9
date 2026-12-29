@@ -39,11 +39,7 @@ impl Drop for ThreadTrackingGuard {
         let Some(shared) = self.handle.shared() else {
             return;
         };
-        let stopped = shared.with_sources_mut(|sources| {
-            for source in sources.iter_mut() {
-                source.on_thread_stop();
-            }
-        });
+        let stopped = shared.with_sources_mut(crate::source::stop_tracking_thread);
         if stopped.is_none() {
             crate::rate_limited!(std::time::Duration::from_secs(60), {
                 tracing::warn!("sources lock poisoned, thread left tracked");
@@ -211,6 +207,65 @@ mod tests {
         assert_eq!(err.to_string(), "no room for this thread");
         // The one that did start was stopped again: no half-tracked thread.
         assert_eq!(counts.started.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.stopped.load(Ordering::SeqCst), 1);
+    }
+
+    /// Panics in `on_thread_stop`, and in `on_thread_start` when told to.
+    struct PanickingSource {
+        panic_on_start: bool,
+    }
+
+    impl Source for PanickingSource {
+        fn flush(&mut self, _ctx: &FlushContext<'_>) {}
+
+        fn name(&self) -> &'static str {
+            "panicking"
+        }
+
+        fn on_thread_start(&mut self) -> std::io::Result<()> {
+            assert!(!self.panic_on_start, "intentional on_thread_start panic");
+            Ok(())
+        }
+
+        fn on_thread_stop(&mut self) {
+            panic!("intentional on_thread_stop panic");
+        }
+    }
+
+    #[test]
+    fn a_source_panicking_on_start_rolls_back_the_started_ones() {
+        let counts = Arc::new(Counts::default());
+        let rec = recorder(MemoryBuffer::new(64 * 1024).expect("writer"))
+            .source(CountingSource {
+                counts: Arc::clone(&counts),
+                fails: false,
+            })
+            .source(PanickingSource {
+                panic_on_start: true,
+            })
+            .build();
+
+        rec.handle()
+            .track_current_thread()
+            .expect_err("second source panics");
+        assert_eq!(counts.started.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.stopped.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_source_panicking_on_stop_does_not_skip_the_others() {
+        let counts = Arc::new(Counts::default());
+        let rec = recorder(MemoryBuffer::new(64 * 1024).expect("writer"))
+            .source(PanickingSource {
+                panic_on_start: false,
+            })
+            .source(CountingSource {
+                counts: Arc::clone(&counts),
+                fails: false,
+            })
+            .build();
+
+        drop(rec.handle().track_current_thread().expect("track"));
         assert_eq!(counts.stopped.load(Ordering::SeqCst), 1);
     }
 

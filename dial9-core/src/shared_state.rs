@@ -137,7 +137,7 @@ impl SharedState {
             &self,
             f: impl FnOnce(&mut [Box<dyn crate::source::Source>]) -> R,
         ) -> Option<R> {
-            self.sources.lock().ok().map(|mut sources| f(&mut sources))
+            self.with_sources_vec(|sources| f(sources))
         }
     }
 
@@ -156,11 +156,21 @@ impl SharedState {
 
     /// Like [`with_sources_mut`](Self::with_sources_mut), but `f` receives the
     /// list itself so it can register sources too.
+    ///
+    /// `f` can run user code. If it panics, the lock is released before the
+    /// panic reaches the caller: unwinding through the guard would poison it,
+    /// and the flush thread needs it every cycle.
     pub(crate) fn with_sources_vec<R>(
         &self,
         f: impl FnOnce(&mut Vec<Box<dyn crate::source::Source>>) -> R,
     ) -> Option<R> {
-        self.sources.lock().ok().map(|mut sources| f(&mut sources))
+        let mut sources = self.sources.lock().ok()?;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut sources)));
+        drop(sources);
+        match result {
+            Ok(value) => Some(value),
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
 
     /// Trace-start `CLOCK_MONOTONIC` timestamp.
