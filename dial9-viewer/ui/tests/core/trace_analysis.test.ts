@@ -271,6 +271,77 @@ describe("buildWorkerSpans", () => {
     ).toBe(true);
   });
 
+  describe("active periods at the trace edges", () => {
+    // cpuTime is only recorded on parks and unparks; the parser leaves it 0 on polls.
+    const ev = (type: string, timestamp: number, cpuTime = 0): any => ({
+      eventType: EVENT_TYPES[type], timestamp, workerId: 0, cpuTime, localQueue: 0, taskId: 1,
+    });
+    const polls = (from: number, to: number) => {
+      const out: any[] = [];
+      for (let t = from; t < to; t += 10) out.push(ev("PollStart", t), ev("PollEnd", t + 10));
+      return out;
+    };
+    const lane = (events: any[], maxTs = 100, gaps: any[] = []) =>
+      buildWorkerSpans(events, [0], maxTs, gaps).workerSpans[0];
+
+    it("a worker that never parks is active for the whole trace", () => {
+      expect(lane(polls(0, 100)).actives).toEqual([{ start: 0, end: 100, ratio: null }]);
+    });
+
+    it("the time before the first park and after the last unpark is active", () => {
+      const { actives, parks } = lane([
+        ...polls(0, 20), ev("WorkerPark", 20, 5),
+        ev("WorkerUnpark", 40, 5), ...polls(40, 60), ev("WorkerPark", 60, 15),
+        ev("WorkerUnpark", 70, 15), ...polls(70, 100),
+      ]);
+      expect(actives).toEqual([
+        { start: 0, end: 20, ratio: null },
+        { start: 40, end: 60, ratio: 0.5 },
+        { start: 70, end: 100, ratio: null },
+      ]);
+      expect(parks.map((p: any) => [p.start, p.end])).toEqual([[20, 40], [60, 70]]);
+    });
+
+    // Another worker's event, so the trace starts at 5.
+    const traceStart = { ...ev("WorkerPark", 5), workerId: 1 };
+
+    it("a poll already running at the start makes its worker active from there", () => {
+      const { workerSpans: ws } = buildWorkerSpans(
+        [traceStart, ev("PollEnd", 30), ev("WorkerPark", 30)], [0, 1], 100,
+      );
+      expect(ws[0].actives).toEqual([{ start: 5, end: 30, ratio: null }]);
+    });
+
+    it("a worker parked at both edges is parked there, not active", () => {
+      const { workerSpans: ws } = buildWorkerSpans(
+        [traceStart, ev("WorkerUnpark", 30, 0), ...polls(30, 50), ev("WorkerPark", 50, 20)],
+        [0, 1], 100,
+      );
+      expect(ws[0].actives).toEqual([{ start: 30, end: 50, ratio: 1 }]);
+      expect(ws[0].parks.map((p: any) => [p.start, p.end])).toEqual([[5, 30], [50, 100]]);
+    });
+
+    it("a worker is not active before its runtime starts or after it stops", () => {
+      const { workerSpans: ws } = buildWorkerSpans(
+        // The shutdown wakes the parked worker, which exits without parking.
+        [traceStart, ...polls(30, 40), ev("WorkerPark", 40), ev("WorkerUnpark", 60)],
+        [0, 1], 100,
+      );
+      expect(ws[0].actives).toEqual([{ start: 30, end: 40, ratio: null }]);
+    });
+
+    it("a poll cut by the trace end is dropped but its worker stays active", () => {
+      const { actives, polls: kept } = lane([ev("WorkerUnpark", 10, 0), ev("PollStart", 20)]);
+      expect(kept).toEqual([]);
+      expect(actives).toEqual([{ start: 10, end: 100, ratio: null }]);
+    });
+
+    it("still drops an edge period that crosses a block-in-place gap", () => {
+      const gaps = [{ workerId: 0, fromTid: 1, toTid: 2, startNs: 30, endNs: 60 }];
+      expect(lane(polls(0, 100), 100, gaps).actives).toEqual([]);
+    });
+  });
+
   it("all polls have start <= end", () => {
     const offenders: string[] = [];
     for (const w of workerIds) {
@@ -948,6 +1019,13 @@ describe("filterPointsOfInterest off-cpu-active", () => {
     const onCpu = lanes({ actives: [{ start: 0, end: 10e6, ratio: 1 }] });
     expect(
       filterPointsOfInterest("off-cpu-active", onCpu, [0], [], { hasWorkerCpuTime: true }),
+    ).toEqual([]);
+  });
+
+  it("skips a period whose CPU ratio is unknown", () => {
+    const edge = lanes({ actives: [{ start: 0, end: 10e6, ratio: null }] });
+    expect(
+      filterPointsOfInterest("off-cpu-active", edge, [0], [], { hasWorkerCpuTime: true }),
     ).toEqual([]);
   });
 

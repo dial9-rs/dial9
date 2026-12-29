@@ -258,7 +258,7 @@ export function probeAnalysis(trace: ParsedTrace): void {
       if (park.schedWait != null && park.schedWait > 100) void park.end;
     }
     for (const a of lane.actives) {
-      const ratio: number = a.ratio; // gap-crossing actives are discarded
+      const ratio: number | null = a.ratio; // gap-crossing actives are discarded
       void ratio;
     }
   }

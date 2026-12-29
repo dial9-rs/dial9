@@ -108,11 +108,11 @@ export interface ParkLike {
   end: number;
   schedWait?: number | null;
 }
-/** An active (on-CPU) span with its cpu/wall ratio. */
+/** An active (on-CPU) span with its cpu/wall ratio, null when unknown. */
 export interface ActiveView {
   start: number;
   end: number;
-  ratio: number;
+  ratio: number | null;
 }
 
 /** A runnable-to-poll scheduling delay (feeds the wake-delay POI). `poll` is
@@ -289,6 +289,7 @@ class WorkerPollColumns {
   // Active spans: start/end + cpu/wall ratio.
   activeStart: Float64Array;
   activeEnd: Float64Array;
+  /** NaN encodes null (a period cut by a trace edge has no CPU time). */
   activeRatio: Float64Array;
 
   // cpu/sched samples per poll, as CSR (compressed sparse row) over the sample
@@ -408,7 +409,7 @@ export class ColumnarWorkerSpans {
       for (let i = 0; i < actives.length; i++) {
         cols.activeStart[i] = actives[i]!.start;
         cols.activeEnd[i] = actives[i]!.end;
-        cols.activeRatio[i] = actives[i]!.ratio;
+        cols.activeRatio[i] = actives[i]!.ratio ?? NaN;
       }
       store.byWorker.set(w, cols);
     }
@@ -654,7 +655,7 @@ export class ColumnarWorkerSpans {
           // Ranked by off-CPU time, with no "busy for 1ms" or "under 50%
           // on-CPU" gate: those hid a 900us period that was 95% descheduled
           // behind a 2ms one that was 49%. Fully on-CPU scores 0, which is not
-          // a point of interest.
+          // a point of interest. Neither is NaN, an unknown ratio.
           const offCpu = (1 - ratio) * (end - start);
           if (offCpu > 0) {
             add({ time: start, worker: w, type: "off-cpu-active", value: offCpu, span: { start, end } });
@@ -990,7 +991,8 @@ export class ColumnarWorkerSpans {
   activeAt(w: number, i: number): ActiveView | undefined {
     const c = this.byWorker.get(w);
     if (!c || i < 0 || i >= c.nActives) return undefined;
-    return { start: c.activeStart[i]!, end: c.activeEnd[i]!, ratio: c.activeRatio[i]! };
+    const ratio = c.activeRatio[i]!;
+    return { start: c.activeStart[i]!, end: c.activeEnd[i]!, ratio: Number.isNaN(ratio) ? null : ratio };
   }
 
   /**
@@ -1157,7 +1159,8 @@ class WorkerColBuilder {
  * materializing fat {start,end,...} span objects: the reconstruction pushes
  * scalars into per-worker number[] columns (~200 MB transient for 5.3M spans vs
  * 1.9 GB of objects), frozen to typed arrays in finish(). Spawn strings are
- * interned into the store's shared table. Parks with a null schedWait push NaN.
+ * interned into the store's shared table. Parks with a null schedWait and actives
+ * with a null ratio push NaN.
  */
 export class ColumnarWorkerSpansBuilder {
   private readonly builders = new Map<number, WorkerColBuilder>();
@@ -1183,9 +1186,9 @@ export class ColumnarWorkerSpansBuilder {
     const b = this.col(w);
     b.kStart.push(start); b.kEnd.push(end); b.kWait.push(schedWait == null ? NaN : schedWait);
   }
-  pushActive(w: number, start: number, end: number, ratio: number): void {
+  pushActive(w: number, start: number, end: number, ratio: number | null): void {
     const b = this.col(w);
-    b.aStart.push(start); b.aEnd.push(end); b.aRatio.push(ratio);
+    b.aStart.push(start); b.aEnd.push(end); b.aRatio.push(ratio ?? NaN);
   }
 
   finish(): ColumnarWorkerSpans {

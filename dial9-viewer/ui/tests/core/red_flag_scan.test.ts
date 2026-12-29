@@ -21,7 +21,7 @@ interface CustomEvent {
   singleEventSpan?: Record<string, unknown>;
 }
 
-interface Active { start: number; end: number; ratio: number }
+interface Active { start: number; end: number; ratio: number | null }
 interface WorkerEvent { eventType: number; workerId: number; timestamp: number; cpuTime: number }
 
 const { spanChecks, cpuContentionChecks } = require(scanJsPath) as {
@@ -133,6 +133,12 @@ describe("red_flag_scan cpu-contention check", () => {
     const w0 = worker(0, timed);
     const findings = cpuContentionChecks({ events: w0.events }, [0], { 0: w0 });
     expect(findings.map((f) => [f.severity, f.check])).toEqual([["warning", "cpu-contention"]]);
+  });
+
+  it("does not count a period with no CPU ratio as contention", () => {
+    const w0 = worker(0, timed);
+    const actives = w0.actives.map((a) => ({ ...a, ratio: null }));
+    expect(cpuContentionChecks({ events: w0.events }, [0], { 0: { actives } })).toEqual([]);
   });
 
   it("does not check a worker whose events carry no CPU time, and says so", () => {

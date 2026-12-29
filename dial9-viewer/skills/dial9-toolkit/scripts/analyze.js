@@ -246,11 +246,11 @@ function accumulateTrace(acc, trace, sourceFile) {
   // Per-worker stats
   for (const w of workerIds) {
     const ws = acc.workerStats[w] || (acc.workerStats[w] = {
-      activeNs: 0, parkNs: 0, ratioSum: 0, activeCount: 0,
+      activeNs: 0, parkNs: 0, ratioSum: 0, ratioCount: 0, activeCount: 0,
       pollCount: 0, parkCount: 0, schedWaits: [],
     });
     const s = spans.workerSpans[w];
-    for (const a of s.actives) { ws.activeNs += a.end - a.start; ws.ratioSum += a.ratio; ws.activeCount++; }
+    for (const a of s.actives) { ws.activeNs += a.end - a.start; ws.activeCount++; if (a.ratio != null) { ws.ratioSum += a.ratio; ws.ratioCount++; } }
     for (const p of s.parks) { ws.parkNs += p.end - p.start; ws.parkCount++; if (p.schedWait > 0) ws.schedWaits.push(p.schedWait); }
     ws.pollCount += s.polls.length;
 
@@ -354,13 +354,13 @@ function finalizeAccumulator(acc) {
   const workerIds = [...acc.workerIds].sort((a, b) => a - b);
   const workerSpans = {};
   for (const w of workerIds) {
-    const ws = acc.workerStats[w] || { activeNs: 0, parkNs: 0, ratioSum: 0, activeCount: 0, pollCount: 0, parkCount: 0, schedWaits: [] };
+    const ws = acc.workerStats[w] || { activeNs: 0, parkNs: 0, ratioSum: 0, ratioCount: 0, activeCount: 0, pollCount: 0, parkCount: 0, schedWaits: [] };
     const total = ws.activeNs + ws.parkNs;
     ws.schedWaits.sort((a, b) => b - a);
     workerSpans[w] = {
       utilization: total > 0 ? ws.activeNs / total : 0,
-      avgCpuRatio: ws.activeCount > 0 ? ws.ratioSum / ws.activeCount : 0,
-      pollCount: ws.pollCount, parkCount: ws.parkCount, activeCount: ws.activeCount,
+      avgCpuRatio: ws.ratioCount > 0 ? ws.ratioSum / ws.ratioCount : 0,
+      pollCount: ws.pollCount, parkCount: ws.parkCount, activeCount: ws.activeCount, ratioCount: ws.ratioCount,
       schedWaits: ws.schedWaits,
     };
   }
@@ -428,7 +428,7 @@ function reportAnalysis(a, label) {
     const ws = a.workerSpans[w];
     const total = ws.utilization;
     const util = (total * 100).toFixed(1);
-    const avgCpu = ws.activeCount > 0 ? ws.avgCpuRatio.toFixed(3) : 'N/A';
+    const avgCpu = ws.ratioCount > 0 ? ws.avgCpuRatio.toFixed(3) : 'N/A';
     console.log(`  Worker ${w}: ${util}% active, ${ws.pollCount} polls, ${ws.parkCount} parks, avg CPU ratio: ${avgCpu}`);
   }
 
@@ -882,10 +882,11 @@ function mergePartial(acc, p) {
   // Worker stats
   for (const [w, ws] of Object.entries(p.workerStats)) {
     const dst = acc.workerStats[w] || (acc.workerStats[w] = {
-      activeNs: 0, parkNs: 0, ratioSum: 0, activeCount: 0, pollCount: 0, parkCount: 0, schedWaits: [],
+      activeNs: 0, parkNs: 0, ratioSum: 0, ratioCount: 0, activeCount: 0, pollCount: 0, parkCount: 0, schedWaits: [],
     });
     dst.activeNs += ws.activeNs; dst.parkNs += ws.parkNs;
-    dst.ratioSum += ws.ratioSum; dst.activeCount += ws.activeCount;
+    dst.ratioSum += ws.ratioSum; dst.ratioCount += ws.ratioCount;
+    dst.activeCount += ws.activeCount;
     dst.pollCount += ws.pollCount; dst.parkCount += ws.parkCount;
     for (const sw of ws.schedWaits) dst.schedWaits.push(sw);
   }
@@ -1116,8 +1117,8 @@ function analyzeWorkerMain(cachePath) {
 
   for (const w of wids) {
     const s = spans.workerSpans[w];
-    const ws = { activeNs: 0, parkNs: 0, ratioSum: 0, activeCount: 0, pollCount: s.polls.length, parkCount: s.parks.length, schedWaits: [] };
-    for (const a of s.actives) { ws.activeNs += a.end - a.start; ws.ratioSum += a.ratio; ws.activeCount++; }
+    const ws = { activeNs: 0, parkNs: 0, ratioSum: 0, ratioCount: 0, activeCount: 0, pollCount: s.polls.length, parkCount: s.parks.length, schedWaits: [] };
+    for (const a of s.actives) { ws.activeNs += a.end - a.start; ws.activeCount++; if (a.ratio != null) { ws.ratioSum += a.ratio; ws.ratioCount++; } }
     for (const p of s.parks) { ws.parkNs += p.end - p.start; if (p.schedWait > 0) ws.schedWaits.push(p.schedWait); }
     partial.workerStats[w] = ws;
     for (const p of s.polls) {

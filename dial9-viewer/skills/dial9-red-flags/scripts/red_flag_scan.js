@@ -80,7 +80,8 @@ function cpuContentionChecks(trace, workerIds, workerSpans) {
   const findings = [];
   let untimed = 0;
   for (const w of workerIds) {
-    const actives = workerSpans[w].actives;
+    // A period cut by a trace edge has no ratio to check.
+    const actives = workerSpans[w].actives.filter(a => a.ratio != null);
     if (actives.length > 10) {
       if (!timed.has(w)) { untimed++; continue; }
       const lowRatio = actives.filter(a => a.ratio < 0.5 && (a.end - a.start) > 1e6);

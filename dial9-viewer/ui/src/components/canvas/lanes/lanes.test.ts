@@ -171,6 +171,32 @@ describe("renderLanes: pixel-bounded fills (downsample+coalesce)", () => {
     },
   );
 
+  it.each(["object", "columnar"] as const)(
+    "tints an active period only when its CPU ratio is known (%s)",
+    (representation) => {
+      const lane = {
+        ...emptyLane(),
+        actives: [
+          { start: 0, end: 400, ratio: null },
+          { start: 500, end: 900, ratio: 1 },
+        ],
+      };
+      const workerSpans = representation === "columnar"
+        ? ColumnarWorkerSpans.fromWorkerSpans({ 0: lane }).workerLanes()
+        : { 0: lane };
+      const rec = recordingCtx();
+      renderLanes(
+        rec.ctx,
+        baseInput({ workerSpans, hasCpuTime: true }),
+        { time: layout(0, 1000, 100), height: 60 },
+      );
+      const tints = rec.fillRectCalls.filter((c) =>
+        ["#1a2a1a", "#2a2a1a", "#2a1a1a"].includes(c.fill),
+      );
+      expect(tints.map((c) => [c.fill, c.w])).toEqual([["#1a2a1a", 40]]);
+    },
+  );
+
   it("draws O(width) fillRects for a million polls, not O(polls)", () => {
     const drawW = 200;
     const n = 1_000_000;

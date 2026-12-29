@@ -113,7 +113,7 @@ function referenceCount(
   // Derived independently: without them this would compare a live detector
   // against a disabled one.
   const hasWorkerCpuTime = workerIds.some((w) =>
-    workerSpans[w]!.actives.some((a) => a.ratio > 0),
+    workerSpans[w]!.actives.some((a) => a.ratio != null && a.ratio > 0),
   );
   let matched = 0;
   filterPointsOfInterest(filter, workerSpans, workerIds, schedDelays, {

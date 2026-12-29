@@ -10,6 +10,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 import { parseTraceBuffer } from "./load.js";
 import { buildWorkerSpans } from "./analysis.js";
 import { deriveWorkerIds } from "./derived.js";
+import { buildWorkerSpansColumnarStore } from "./worker-spans-columnar.js";
 import { ColumnarEvents, EVT, capacityForBytes } from "./columnar-events.js";
 import type { EventLike } from "./columnar-events.js";
 
@@ -99,6 +100,53 @@ describe("buildWorkerSpans columnar parity", () => {
     expect(wakeFields(b.wakesByWorker, WORKER_WAKE_FIELDS)).toStrictEqual(
       a.wakesByWorker,
     );
+  });
+
+  it("matches on workers that are awake at the trace edges", () => {
+    const ev = (eventType: number, workerId: number, timestamp: number, cpuTime = 0) =>
+      mk({ eventType, workerId, timestamp, cpuTime });
+    const events = [
+      // Worker 0 never parks.
+      ev(EVT.PollStart, 0, 0), ev(EVT.PollEnd, 0, 100),
+      // Worker 1 is awake at both ends and parks twice in between.
+      ev(EVT.PollEnd, 1, 10), ev(EVT.WorkerPark, 1, 20, 5),
+      ev(EVT.WorkerUnpark, 1, 40, 5), ev(EVT.WorkerPark, 1, 60, 15),
+      ev(EVT.WorkerUnpark, 1, 70, 15), ev(EVT.PollStart, 1, 80),
+      // Worker 2 is parked at both ends.
+      ev(EVT.WorkerUnpark, 2, 30, 0), ev(EVT.WorkerPark, 2, 50, 20),
+      // Worker 3's only period crosses a block-in-place gap.
+      ev(EVT.PollStart, 3, 5), ev(EVT.PollEnd, 3, 95),
+      // Worker 4's runtime starts late and shuts down early.
+      ev(EVT.PollStart, 4, 30), ev(EVT.WorkerPark, 4, 40), ev(EVT.WorkerUnpark, 4, 60),
+    ];
+    const gaps = [{ workerId: 3, fromTid: 1, toTid: 2, startNs: 30, endNs: 60 }];
+    const store = new ColumnarEvents();
+    for (const e of events) store.push(e);
+
+    const ids = [0, 1, 2, 3, 4];
+    const fat = buildWorkerSpans(events, ids, 100, gaps).workerSpans;
+    const columnar = buildWorkerSpans(store as never, ids, 100, gaps).workerSpans;
+    const direct = buildWorkerSpansColumnarStore(store, ids, 100, gaps).store;
+
+    expect(columnar).toStrictEqual(fat);
+    for (const w of ids) {
+      const lane = direct.laneView(w);
+      expect([...lane.actives], `worker ${w}`).toEqual(fat[w]!.actives);
+      expect([...lane.parks].map((p) => [p.start, p.end]), `worker ${w}`)
+        .toEqual(fat[w]!.parks.map((p) => [p.start, p.end]));
+    }
+    expect(fat[2]!.parks.map((p) => [p.start, p.end])).toEqual([[0, 30], [50, 100]]);
+    expect(ids.map((w) => fat[w]!.actives)).toEqual([
+      [{ start: 0, end: 100, ratio: null }],
+      [
+        { start: 0, end: 20, ratio: null },
+        { start: 40, end: 60, ratio: 0.5 },
+        { start: 70, end: 100, ratio: null },
+      ],
+      [{ start: 30, end: 50, ratio: 1 }],
+      [],
+      [{ start: 30, end: 40, ratio: null }],
+    ]);
   });
 });
 

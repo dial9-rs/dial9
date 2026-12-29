@@ -51,7 +51,7 @@ const { buildWorkerSpans, attachCpuSamples, computeSchedulingDelays } =
       workerIds: number[],
       maxTs: number,
     ) => {
-      workerSpans: Record<number, { polls: unknown[] }>;
+      workerSpans: Record<number, { polls: unknown[]; actives: { ratio: number | null }[] }>;
       wakesByTask: unknown;
     };
     attachCpuSamples: (
@@ -527,12 +527,15 @@ describe("directory parsing", { timeout: 120_000 }, () => {
     const groupKeys = ["cpuGroups", "schedGroups", "inPollGroups"] as const;
     const frameKey = (f: Frame) => JSON.stringify([f.symbol, f.location]);
 
-    let single: StackGroups;
-    let fromDir: StackGroups;
+    interface WorkerStats { avgCpuRatio: number; activeCount: number; ratioCount: number }
+    interface Analysis extends StackGroups { workerSpans: Record<number, WorkerStats> }
+
+    let single: Analysis;
+    let fromDir: Analysis;
     let dir: string;
     beforeAll(async () => {
       const { analyzeTraces } = require(analyzeJsPath) as {
-        analyzeTraces: (p: string) => Promise<StackGroups>;
+        analyzeTraces: (p: string) => Promise<Analysis>;
       };
       single = await analyzeTraces(demoPath);
       dir = setupDir(1);
@@ -543,6 +546,24 @@ describe("directory parsing", { timeout: 120_000 }, () => {
     it("directory analysis reports the same stack groups as a single file", () => {
       expect(single.cpuGroups.length, "demo trace has on-CPU stacks").toBeGreaterThan(0);
       for (const k of groupKeys) expect(fromDir[k], k).toEqual(single[k]);
+    });
+
+    it("averages the CPU ratio over the active periods that have one", async () => {
+      const trace = await parseTrace(demoPath);
+      const ids = Object.keys(single.workerSpans).map(Number);
+      const { workerSpans } = buildWorkerSpans(trace.events, ids, trace.maxTs);
+      expect(
+        ids.flatMap((w) => workerSpans[w]!.actives).some((a) => a.ratio == null),
+        "demo trace has a worker awake at an edge",
+      ).toBe(true);
+      for (const w of ids) {
+        const { actives } = workerSpans[w]!;
+        const ratios = actives.flatMap((a) => (a.ratio == null ? [] : [a.ratio]));
+        for (const { avgCpuRatio, activeCount, ratioCount } of [single.workerSpans[w]!, fromDir.workerSpans[w]!]) {
+          expect([activeCount, ratioCount]).toEqual([actives.length, ratios.length]);
+          expect(avgCpuRatio).toBeCloseTo(ratios.reduce((s, r) => s + r, 0) / ratios.length, 9);
+        }
+      }
     });
 
     it("analyze worker writes each distinct frame once", () => {
