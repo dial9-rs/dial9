@@ -371,6 +371,42 @@ async fn object_serves_uncompressed_bytes() {
     check!(body.as_ref() == data);
 }
 
+/// An S3 object carries its ETag, a matching `If-None-Match` gets a bodiless
+/// 304, and a rewritten key is served fresh.
+#[tokio::test]
+async fn object_revalidates_with_etag() {
+    let (s3, base, _dir) = setup_s3_test("obj-bucket", Some("obj-bucket".into()), None).await;
+    let client = reqwest::Client::new();
+    let url = format!("{base}/api/object?key=seg.bin");
+    put_object(&s3, "obj-bucket", "seg.bin", b"v1").await;
+
+    let resp = client.get(&url).send().await.unwrap();
+    check!(resp.status().as_u16() == 200);
+    check!(resp.headers()["cache-control"] == "private, max-age=86400, immutable");
+    let etag = resp.headers()["etag"].clone();
+
+    let resp = client
+        .get(&url)
+        .header("if-none-match", &etag)
+        .send()
+        .await
+        .unwrap();
+    check!(resp.status().as_u16() == 304);
+    check!(resp.headers()["cache-control"] == "private, max-age=86400, immutable");
+    check!(resp.bytes().await.unwrap().is_empty());
+
+    put_object(&s3, "obj-bucket", "seg.bin", b"v2").await;
+    let resp = client
+        .get(&url)
+        .header("if-none-match", &etag)
+        .send()
+        .await
+        .unwrap();
+    check!(resp.status().as_u16() == 200);
+    check!(resp.headers()["etag"] != etag);
+    check!(resp.bytes().await.unwrap().as_ref() == b"v2");
+}
+
 /// A large object must stream back byte-for-byte intact. Because the handler
 /// now uses `Body::from_stream` instead of buffering, this exercises the
 /// multi-chunk path: the s3s fake delivers the body in several `ByteStream`
@@ -1255,6 +1291,8 @@ async fn local_object_serves_raw_bytes() {
         .await
         .unwrap();
     check!(resp.status().as_u16() == 200);
+    // Local files have no ETag, so nothing tells the browser to cache them.
+    check!(resp.headers().get("cache-control").is_none());
     let body = resp.bytes().await.unwrap();
     // The on-disk file is gzip(b"trace seg 0"); served verbatim.
     check!(body.as_ref() == gzip_bytes(b"trace seg 0").as_slice());
