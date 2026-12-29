@@ -343,6 +343,17 @@ impl MemFs {
         notified.await;
     }
 
+    /// Like [`wait_for_wakeup`](Self::wait_for_wakeup), but already queued
+    /// segments don't count: the windowed drain leaves non-matching ones in
+    /// the ring. A push since the last wait left a permit, so none is missed.
+    #[cfg(feature = "pipeline")]
+    pub(super) async fn wait_for_push(&self) {
+        let ch = &self.channel;
+        if !ch.writer_done.load(Ordering::Acquire) {
+            ch.notify.notified().await;
+        }
+    }
+
     #[cfg(feature = "pipeline")]
     fn has_pending(&self) -> bool {
         !self.channel.queue.lock().unwrap().segments.is_empty()
