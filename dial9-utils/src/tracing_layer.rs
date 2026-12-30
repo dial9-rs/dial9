@@ -18,6 +18,14 @@
 //! Events carry the current Tokio task ID when available; outside a Tokio task,
 //! the task ID is explicitly absent.
 //!
+//! # Parents
+//!
+//! An enter event carries the span's parent as `parent_span_id`: the explicit
+//! one (`span!(parent: &x, ..)`) if there is one, otherwise the span that was
+//! current when the span was created, as `#[instrument]` produces it. A span
+//! guard held over an `.await` makes that current span wrong, see
+//! <https://chesedo.me/blog/rust-tracing-incorrect-parent-spans-async-futures-joinset/>.
+//!
 //! # High-frequency spans
 //!
 //! Every span enter and exit produces a trace event. If you instrument tight
@@ -298,16 +306,16 @@ where
             values: &mut field_values,
         });
 
+        let Some(span) = ctx.span(id) else { return };
         let data = SpanData {
             meta: attrs.metadata(),
             schemas: self.get_schemas(attrs.metadata()),
-            parent_id: attrs.parent().cloned(),
+            // The registry resolved the parent at creation: the explicit one
+            // if given, otherwise the span that was current.
+            parent_id: span.parent().map(|parent| parent.id()),
             field_values,
         };
-
-        if let Some(span) = ctx.span(id) {
-            span.extensions_mut().insert(data);
-        }
+        span.extensions_mut().insert(data);
     }
 
     fn on_record(&self, id: &span::Id, values: &span::Record<'_>, ctx: Context<'_, S>) {
@@ -342,11 +350,6 @@ where
 
             let schemas = &data.schemas;
 
-            // We only use explicit parents (span!(parent: &x, ..)), not contextual
-            // parents (ctx.current_span()), because contextual parenting is
-            // unreliable across tasks on the same worker thread. See:
-            // https://chesedo.me/blog/rust-tracing-incorrect-parent-spans-async-futures-joinset/
-            // The viewer infers nesting from timestamp containment instead.
             let parent_span_id = data.parent_id.as_ref().map(|id| id.into_u64());
             let span_name = data.meta.name();
 
