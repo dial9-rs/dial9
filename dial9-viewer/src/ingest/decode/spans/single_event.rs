@@ -24,7 +24,7 @@ pub(crate) struct SingleEventResolution {
 /// Resolve completed annotated events into span rows.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_single_event_spans(
-    events: &[SingleEventSpanEvent],
+    events: Vec<SingleEventSpanEvent>,
     poll_timeline: &PollTimeline,
     source_key: &str,
     boot_id: &str,
@@ -82,19 +82,19 @@ pub(crate) fn resolve_single_event_spans(
             }
         }
 
-        let instance_id = synthetic_instance_id(source_key, event);
+        let instance_id = synthetic_instance_id(source_key, &event);
         let candidate = SpanCandidate {
             boot_id: boot_id.to_string(),
             instance_id,
-            kind: event.span_type.clone(),
-            name: event.name.clone(),
-            type_name: Some(event.schema_name.clone()),
+            kind: event.span_type,
+            name: event.name,
+            type_name: Some(event.schema_name),
             target: String::new(),
             callsite_file: None,
             callsite_line: None,
             start_mono: start,
             end_mono: end,
-            intervals: intervals.clone(),
+            intervals,
             unmatched_exits: 0,
             unmatched_enters: 0,
             first_clock_sync_mono,
@@ -105,8 +105,8 @@ pub(crate) fn resolve_single_event_spans(
             scheduler_delay_ns: None,
             attribution_flags,
             parent_span_uid: None,
-            attribute_units: event.attribute_units.clone(),
-            attributes: event.attributes.clone(),
+            attribute_units: event.attribute_units,
+            attributes: event.attributes,
             source_key: source_key.to_string(),
             host: host.to_string(),
             service: service.to_string(),
@@ -235,7 +235,7 @@ mod tests {
             attributes: Vec::new(),
         };
         let resolution = resolve_single_event_spans(
-            &[event],
+            vec![event],
             &PollTimeline::reconstruct(&[]),
             "source",
             "boot",
@@ -273,7 +273,7 @@ mod tests {
             attributes: Vec::new(),
         };
         let resolution = resolve_single_event_spans(
-            &[
+            vec![
                 event("work:FirstMetrics", 0),
                 event("work:SecondMetrics", 1),
             ],
@@ -346,7 +346,7 @@ mod tests {
         };
 
         let resolution = resolve_single_event_spans(
-            &[event],
+            vec![event],
             &timeline,
             "source",
             "boot",
@@ -410,7 +410,7 @@ mod tests {
             };
 
             let resolution = resolve_single_event_spans(
-                &[event],
+                vec![event],
                 &timeline,
                 "source",
                 "boot",
@@ -458,7 +458,7 @@ mod tests {
         };
 
         let resolution = resolve_single_event_spans(
-            &[event],
+            vec![event],
             &timeline,
             "source",
             "boot",
